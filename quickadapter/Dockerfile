@@ -3,7 +3,7 @@ FROM freqtradeorg/freqtrade:stable_freqai AS runtime
 ARG optuna_version=5.1.0
 ARG optuna_dashboard_version=0.21.0
 ARG optunahub_version=0.5.0
-ARG scikit_learn_extra_version=0.3.0
+ARG scikit_learn_extra_version=0.3.1
 ARG scikit_image_version=0.26.0
 ARG ngboost_version=0.6.1
 ARG catboost_version=1.2.10
