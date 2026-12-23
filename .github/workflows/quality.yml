@@ -50,6 +50,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - name: Build QA image
         run: >-
           docker build --pull --target qa
@@ -65,12 +67,15 @@ jobs:
             --project "${{ matrix.project }}"
       - name: Run runtime regressions with coverage
         run: |
+          mkdir -p coverage-output
           docker run --rm \
             --mount "type=bind,src=${GITHUB_WORKSPACE},dst=/workspace,readonly" \
+            --mount "type=bind,src=${GITHUB_WORKSPACE}/coverage-output,dst=/coverage-output" \
             --workdir /workspace \
             --env PYTHONPATH=/workspace/${{ matrix.context }}/user_data/strategies \
             --env COVERAGE_RCFILE=/workspace/${{ matrix.context }}/.coveragerc \
             --env COVERAGE_FILE=/tmp/.coverage \
+            --env COVERAGE_XML=/coverage-output/${{ matrix.context }}.xml \
             --entrypoint sh \
             "${{ matrix.image }}" \
             /workspace/scripts/run-coverage.sh -s "${{ matrix.context }}/tests" -v
@@ -85,6 +90,25 @@ jobs:
             --entrypoint python \
             "${{ matrix.image }}" \
             -m unittest discover -s "${{ matrix.context }}/tests" -v
+      - name: SonarQube Scan
+        if: >-
+          github.ref == 'refs/heads/main' ||
+          (github.event_name == 'pull_request' &&
+           github.event.pull_request.head.repo.fork == false)
+        uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          args: >-
+            -Dsonar.projectKey=freqai-strategies-${{ matrix.project }}
+            -Dsonar.organization=sap-1
+            -Dsonar.projectName=${{ matrix.name }}
+            -Dsonar.sources=${{ matrix.context }}/user_data
+            -Dsonar.tests=${{ matrix.context }}/tests
+            -Dsonar.python.coverage.reportPaths=coverage-output/${{ matrix.context }}.xml
+            -Dsonar.exclusions=**/__pycache__/**,**/*.pyc
+            -Dsonar.qualitygate.wait=true
+            -Dsonar.qualitygate.timeout=300
 
   reward-space-analysis:
     name: Reward space analysis

@@ -396,3 +396,5 @@ config.json
 .sisyphus/**
 */.sisyphus
 */.sisyphus/**
+coverage-output
+coverage-output/**
