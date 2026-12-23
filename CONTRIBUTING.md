@@ -189,7 +189,7 @@ to them.
 Prerequisites:
 
 - Repository secret `SONAR_TOKEN`: a scoped organization token for organization
-  `sap-1` with the "Execute Analysis" permission.
+  `jerome-benoit` with the "Execute Analysis" permission.
 - Projects `freqai-strategies-reforcexy` and `freqai-strategies-quickadapter`
   created in the organization and bound to this repository through the GitHub App.
 
