@@ -67,7 +67,7 @@ jobs:
             --project "${{ matrix.project }}"
       - name: Run runtime regressions with coverage
         run: |
-          mkdir -p coverage-output
+          mkdir -p coverage-output && chmod a+w coverage-output
           docker run --rm \
             --mount "type=bind,src=${GITHUB_WORKSPACE},dst=/workspace,readonly" \
             --mount "type=bind,src=${GITHUB_WORKSPACE}/coverage-output,dst=/coverage-output" \
