@@ -178,29 +178,3 @@ The BasedPyright, type-stub and coverage versions are pinned in each project's
 The Freqtrade base images intentionally follow their rolling `stable_freqai`
 and `stable_freqairl` tags, so record the resolved image digests when a
 reproducible audit is required.
-
-## SonarQube Cloud
-
-The Quality workflow runs one SonarQube Cloud analysis per strategy (`quickadapter`
-and `ReforceXY`) after the coverage run, on pushes to `main` and on non-fork pull
-requests. Fork pull requests skip the scan because GitHub does not expose secrets
-to them.
-
-Prerequisites:
-
-- Repository secret `SONAR_TOKEN`: a scoped organization token for organization
-  `jerome-benoit` with the "Execute Analysis" permission.
-- Projects `freqai-strategies-reforcexy` and `freqai-strategies-quickadapter`
-  created in the organization and bound to this repository through the GitHub App.
-
-The coverage run emits a Cobertura report when `COVERAGE_XML` is set. `run-coverage.sh`
-writes it to `coverage-output/<context>.xml`; the scanner reads it through
-`sonar.python.coverage.reportPaths`. Both the report path and `sonar.sources` are
-relative to the repository root.
-
-Local checks with the Sonar CLI:
-
-```shell
-sonar analyze secrets                     # scan for hardcoded secrets
-sonar quality-gate status freqai-strategies-quickadapter
-```
