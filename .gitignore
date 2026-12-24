@@ -396,7 +396,5 @@ config.json
 .sisyphus/**
 */.sisyphus
 */.sisyphus/**
-coverage-output
 .scannerwork
 .scannerwork/**
-coverage-output/**

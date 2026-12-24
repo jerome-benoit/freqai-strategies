@@ -66,11 +66,13 @@ jobs:
             /workspace/scripts/check_basedpyright.py \
             --project "${{ matrix.project }}"
       - name: Run runtime regressions with coverage
+        id: coverage
         run: |
-          mkdir -p coverage-output && chmod a+w coverage-output
+          coverage_dir="$(mktemp -d "${RUNNER_TEMP}/coverage.XXXXXX")"
+          chmod a+rwx "$coverage_dir"
           docker run --rm \
             --mount "type=bind,src=${GITHUB_WORKSPACE},dst=/workspace,readonly" \
-            --mount "type=bind,src=${GITHUB_WORKSPACE}/coverage-output,dst=/coverage-output" \
+            --mount "type=bind,src=${coverage_dir},dst=/coverage-output" \
             --workdir /workspace \
             --env PYTHONPATH=/workspace/${{ matrix.context }}/user_data/strategies \
             --env COVERAGE_RCFILE=/workspace/${{ matrix.context }}/.coveragerc \
@@ -79,6 +81,7 @@ jobs:
             --entrypoint sh \
             "${{ matrix.image }}" \
             /workspace/scripts/run-coverage.sh -s "${{ matrix.context }}/tests" -v
+          printf 'xml_path=%s\n' "${coverage_dir}/${{ matrix.context }}.xml" >> "$GITHUB_OUTPUT"
       - name: Run runtime regressions with an alternate method ordering
         if: matrix.context == 'ReforceXY'
         run: |
@@ -92,9 +95,11 @@ jobs:
             -m unittest discover -s "${{ matrix.context }}/tests" -v
       - name: SonarQube Scan
         if: >-
-          github.ref == 'refs/heads/main' ||
-          (github.event_name == 'pull_request' &&
-           github.event.pull_request.head.repo.fork == false)
+          github.repository == 'jerome-benoit/freqai-strategies' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+           (github.event_name == 'pull_request' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            github.event.pull_request.head.repo.fork == false))
         uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
@@ -105,7 +110,7 @@ jobs:
             -Dsonar.projectName=${{ matrix.name }}
             -Dsonar.sources=${{ matrix.context }}/user_data
             -Dsonar.tests=${{ matrix.context }}/tests
-            -Dsonar.python.coverage.reportPaths=coverage-output/${{ matrix.context }}.xml
+            "-Dsonar.python.coverage.reportPaths=${{ steps.coverage.outputs.xml_path }}"
             -Dsonar.exclusions=**/__pycache__/**,**/*.pyc
             -Dsonar.qualitygate.wait=true
             -Dsonar.qualitygate.timeout=300
