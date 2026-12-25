@@ -52,6 +52,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Build QA image
         run: >-
           docker build --pull --target qa
@@ -69,7 +70,7 @@ jobs:
         id: coverage
         run: |
           coverage_dir="$(mktemp -d "${RUNNER_TEMP}/coverage.XXXXXX")"
-          chmod a+rwx "$coverage_dir"
+          setfacl -m u:1000:rwx "$coverage_dir"
           docker run --rm \
             --mount "type=bind,src=${GITHUB_WORKSPACE},dst=/workspace,readonly" \
             --mount "type=bind,src=${coverage_dir},dst=/coverage-output" \
@@ -96,6 +97,7 @@ jobs:
       - name: SonarQube Scan
         if: >-
           github.repository == 'jerome-benoit/freqai-strategies' &&
+          github.actor != 'dependabot[bot]' &&
           ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
            (github.event_name == 'pull_request' &&
             github.event.pull_request.head.repo.full_name == github.repository &&
