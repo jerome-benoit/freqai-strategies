@@ -106,7 +106,14 @@ coverage's actual statement and branch denominators with default exclusions enab
 and disabled. QuickAdapter permits only its existing import-only `TYPE_CHECKING`
 block; its runtime fallback remains measured. The shared `scripts/run-coverage.sh`
 runner is exercised with real passing and failing coverage reports and a failing
-test suite; checks assert process exit status, not workflow token spelling.
+test suite; checks assert process exit status, not workflow token spelling. When
+`COVERAGE_XML` is set, they also assert the Cobertura XML exists at that exact path
+with real line and branch hits on success, and is absent on any failing run.
+
+CI passes that XML to SonarCloud via `sonar.python.coverage.reportPaths` with
+`sonar.qualitygate.wait=true`. The `Sonar way` gate adds `new_coverage<80` on new
+code since the `sonar-baseline-*` version; local 68%/70% floors guard the full tree
+and do not imply 80% on new code.
 
 Import guards require one registration per resolved production file. QuickAdapter
 strategy modules use bare names and its model uses a dotted name; ReforceXY uses
