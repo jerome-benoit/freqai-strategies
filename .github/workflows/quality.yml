@@ -94,6 +94,11 @@ jobs:
             --entrypoint python \
             "${{ matrix.image }}" \
             -m unittest discover -s "${{ matrix.context }}/tests" -v
+      - name: Determine Sonar project version
+        id: sonar-version
+        run: |
+          version="$(git describe --tags --abbrev=0 --always --match 'sonar-baseline-*')"
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
       - name: SonarQube Scan
         if: >-
           github.repository == 'jerome-benoit/freqai-strategies' &&
@@ -108,6 +113,7 @@ jobs:
         with:
           args: >-
             -Dsonar.projectKey=freqai-strategies-${{ matrix.project }}
+            "-Dsonar.projectVersion=${{ steps.sonar-version.outputs.version }}"
             -Dsonar.organization=jerome-benoit
             -Dsonar.projectName=${{ matrix.name }}
             -Dsonar.sources=${{ matrix.context }}/user_data
