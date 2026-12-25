@@ -7,7 +7,7 @@ ARG scikit_learn_extra_version=0.3.1
 ARG scikit_image_version=0.26.0
 ARG ngboost_version=0.6.2
 ARG catboost_version=1.2.10
-ARG xgboost_version=3.4.1
+ARG xgboost_version=3.5.0
 ARG lightgbm_version=4.7.0
 
 USER root
