@@ -50,6 +50,9 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - name: Build QA image
         run: >-
           docker build --pull --target qa
@@ -64,16 +67,22 @@ jobs:
             /workspace/scripts/check_basedpyright.py \
             --project "${{ matrix.project }}"
       - name: Run runtime regressions with coverage
+        id: coverage
         run: |
+          coverage_dir="$(mktemp -d "${RUNNER_TEMP}/coverage.XXXXXX")"
+          setfacl -m u:1000:rwx "$coverage_dir"
           docker run --rm \
             --mount "type=bind,src=${GITHUB_WORKSPACE},dst=/workspace,readonly" \
+            --mount "type=bind,src=${coverage_dir},dst=/coverage-output" \
             --workdir /workspace \
             --env PYTHONPATH=/workspace/${{ matrix.context }}/user_data/strategies \
             --env COVERAGE_RCFILE=/workspace/${{ matrix.context }}/.coveragerc \
             --env COVERAGE_FILE=/tmp/.coverage \
+            --env COVERAGE_XML=/coverage-output/${{ matrix.context }}.xml \
             --entrypoint sh \
             "${{ matrix.image }}" \
             /workspace/scripts/run-coverage.sh -s "${{ matrix.context }}/tests" -v
+          printf 'xml_path=%s\n' "${coverage_dir}/${{ matrix.context }}.xml" >> "$GITHUB_OUTPUT"
       - name: Run runtime regressions with an alternate method ordering
         if: matrix.context == 'ReforceXY'
         run: |
@@ -85,6 +94,28 @@ jobs:
             --entrypoint python \
             "${{ matrix.image }}" \
             -m unittest discover -s "${{ matrix.context }}/tests" -v
+      - name: SonarQube Scan
+        if: >-
+          github.repository == 'jerome-benoit/freqai-strategies' &&
+          github.actor != 'dependabot[bot]' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+           (github.event_name == 'pull_request' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            github.event.pull_request.head.repo.fork == false))
+        uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          args: >-
+            -Dsonar.projectKey=freqai-strategies-${{ matrix.project }}
+            -Dsonar.organization=jerome-benoit
+            -Dsonar.projectName=${{ matrix.name }}
+            -Dsonar.sources=${{ matrix.context }}/user_data
+            -Dsonar.tests=${{ matrix.context }}/tests
+            "-Dsonar.python.coverage.reportPaths=${{ steps.coverage.outputs.xml_path }}"
+            -Dsonar.exclusions=**/__pycache__/**,**/*.pyc
+            -Dsonar.qualitygate.wait=true
+            -Dsonar.qualitygate.timeout=300
 
   reward-space-analysis:
     name: Reward space analysis

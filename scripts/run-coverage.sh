@@ -7,4 +7,7 @@ echo "::group::Coverage"
 status=0
 python -m coverage report || status=$?
 echo "::endgroup::"
+if [ "$status" -eq 0 ] && [ -n "${COVERAGE_XML:-}" ]; then
+  python -m coverage xml -o "${COVERAGE_XML}"
+fi
 exit "$status"
