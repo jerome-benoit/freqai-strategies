@@ -1816,11 +1816,10 @@ class ReforceXY(BaseReinforcementLearningModel):
                     best_model.replay_buffer = model.replay_buffer
                 return best_model
             except Exception as e:
-                logger.error(
+                logger.exception(
                     "Model [%s]: failed to load best model: %r",
                     dk.pair,
                     e,
-                    exc_info=True,
                 )
 
         logger.warning(
@@ -2605,12 +2604,11 @@ class ReforceXY(BaseReinforcementLearningModel):
             )
         except Exception as e:
             time_spent = time.time() - start_time
-            logger.error(
+            logger.exception(
                 "Hyperopt [%s]: optimization failed after %.2f secs: %r",
                 study_name,
                 time_spent,
                 e,
-                exc_info=True,
             )
             hyperopt_failed = True
         time_spent = time.time() - start_time
@@ -2722,12 +2720,11 @@ class ReforceXY(BaseReinforcementLearningModel):
         try:
             best_trial_params_path.rename(quarantine_path)
         except OSError as quarantine_error:
-            logger.error(
+            logger.exception(
                 "Hyperopt [%s]: best params %s quarantine failed: %r",
                 pair,
                 best_trial_params_path.name,
                 quarantine_error,
-                exc_info=True,
             )
             raise
         logger.warning(
@@ -2812,20 +2809,18 @@ class ReforceXY(BaseReinforcementLearningModel):
                 try:
                     temporary_path.unlink(missing_ok=True)
                 except OSError as cleanup_error:
-                    logger.error(
+                    logger.exception(
                         "Hyperopt [%s]: best params temporary file %s cleanup failed: %r",
                         pair,
                         temporary_path.name,
                         cleanup_error,
-                        exc_info=True,
                     )
             if isinstance(error, Exception):
-                logger.error(
+                logger.exception(
                     "Hyperopt [%s]: failed to save best params to %s: %r",
                     pair,
                     best_trial_params_path,
                     error,
-                    exc_info=True,
                 )
             raise
 
@@ -4827,11 +4822,10 @@ class InfoMetricsCallback(TensorboardCallback):
             try:
                 self.logger.record(key, value, exclude=exclude)
             except Exception as e:
-                logger.error(
+                logger.exception(
                     "Tensorboard [global]: logger.record retry failed at %r: %r",
                     key,
                     e,
-                    exc_info=True,
                 )
                 pass
 
@@ -5328,14 +5322,13 @@ class MaskableTrialEvalCallback(MaskableEvalCallback):
                         self.num_timesteps,
                     )
             except Exception as e:
-                logger.error(
+                logger.exception(
                     "Hyperopt [%s]: trial #%d logger.record failed (eval_idx=%s, timesteps=%s): %r",
                     self.trial.study.study_name,
                     self.trial.number,
                     self.eval_idx,
                     self.num_timesteps,
                     e,
-                    exc_info=True,
                 )
 
             try:
