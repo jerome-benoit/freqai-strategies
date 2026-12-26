@@ -50,8 +50,10 @@ def frame(index: pd.Index, **columns: object) -> pd.DataFrame:
 class IndexAlignmentTest(QaTestCase):
     def test_non_unique_unfiltered_index_is_refused(self):
         duplicated = pd.Index([0, 1, 1])
+        left = frame(duplicated)
+        right = frame(duplicated)
         with self.assertRaisesRegex(ValueError, "must be unique"):
-            QuickAdapterRegressorV3._validate_index_alignment(frame(duplicated), frame(duplicated))
+            QuickAdapterRegressorV3._validate_index_alignment(left, right)
 
     def test_filtered_index_outside_unfiltered_is_refused(self):
         with self.assertRaisesRegex(ValueError, "must be a subset"):
