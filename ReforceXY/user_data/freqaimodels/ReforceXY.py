@@ -1499,7 +1499,8 @@ class ReforceXY(BaseReinforcementLearningModel):
                     "persisted deployment coordinate/reward generation is missing or incompatible"
                 )
             if feature_pipeline is None:
-                assert prefix is not None
+                if prefix is None:
+                    raise ValueError("persisted feature pipeline requires a model prefix to load")
                 with Path(f"{prefix}_{FEATURE_PIPELINE}.pkl").open("rb") as fp:
                     feature_pipeline = cloudpickle.load(fp)
             if model is None:
