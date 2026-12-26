@@ -61,8 +61,9 @@ class OptunaStorageTest(QaTestCase):
                 self.assertEqual(other.best_value, 2.0)
                 self.assertEqual(len(other.trials), 1)
                 ReforceXY.delete_study("BTC/USDT", self.storage(backend))
+                storage = self.storage(backend)
                 with self.assertRaises(KeyError):
-                    optuna.load_study(study_name="BTC/USDT", storage=self.storage(backend))
+                    optuna.load_study(study_name="BTC/USDT", storage=storage)
                 ReforceXY.delete_study("BTC/USDT", self.storage(backend))
                 self.assertEqual(other.best_params, {"gamma": 0.83})
 

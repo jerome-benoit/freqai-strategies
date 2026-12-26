@@ -103,8 +103,9 @@ class TradingModeTest(QaTestCase):
         self.assertFalse(self._strategy(trading_mode="spot").is_short_allowed())
 
     def test_an_undeclared_trading_mode_is_refused_rather_than_defaulted(self):
+        strategy = self._strategy(trading_mode="margin-ish")
         with self.assertRaises(ValueError):
-            self._strategy(trading_mode="margin-ish").is_short_allowed()
+            strategy.is_short_allowed()
 
     def test_can_short_follows_the_mode(self):
         self.assertTrue(self._strategy(trading_mode="futures").can_short)
