@@ -764,7 +764,7 @@ class RegressorLabelConfigTest(QaTestCase):
         self.assertEqual(label_sampler, "nsgaiii")
         self.assertEqual(hp_allowed, frozenset({"tpe", "auto"}))
         self.assertEqual(label_allowed, frozenset({"tpe", "auto", "nsgaii", "nsgaiii"}))
-        self.assertTrue(hp_allowed < label_allowed)
+        self.assertLess(hp_allowed, label_allowed)
 
     def test_optuna_samplers_by_namespace_refuses_an_unknown_namespace(self):
         model = label_regressor(_optuna_config=optuna_config())

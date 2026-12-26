@@ -1499,11 +1499,13 @@ class ReforceXY(BaseReinforcementLearningModel):
                     "persisted deployment coordinate/reward generation is missing or incompatible"
                 )
             if feature_pipeline is None:
-                assert prefix is not None
+                if prefix is None:
+                    raise ValueError("persisted feature pipeline requires a model prefix to load")
                 with Path(f"{prefix}_{FEATURE_PIPELINE}.pkl").open("rb") as fp:
                     feature_pipeline = cloudpickle.load(fp)
             if model is None:
-                assert prefix is not None
+                if prefix is None:
+                    raise ValueError("persisted model requires a model prefix to load")
                 model = self.MODELCLASS.load(
                     Path(f"{prefix}_model"),
                     device=self.model_training_parameters.get("device", "auto"),
@@ -1620,7 +1622,6 @@ class ReforceXY(BaseReinforcementLearningModel):
             raw_data["test_features"] = raw_data["train_features"].iloc[:0].copy()
             raw_data["test_labels"] = raw_data["train_labels"].iloc[:0].copy()
             raw_data["test_weights"] = np.asarray(raw_data["train_weights"])[:0].copy()
-            raw_data["train_dates"] = raw_data["train_dates"]
             raw_data["test_dates"] = raw_data["train_dates"].iloc[:0]
         self.df_raw = copy.deepcopy(raw_data["train_features"])
         dk.fit_labels()
@@ -1816,11 +1817,10 @@ class ReforceXY(BaseReinforcementLearningModel):
                     best_model.replay_buffer = model.replay_buffer
                 return best_model
             except Exception as e:
-                logger.error(
+                logger.exception(
                     "Model [%s]: failed to load best model: %r",
                     dk.pair,
                     e,
-                    exc_info=True,
                 )
 
         logger.warning(
@@ -2605,12 +2605,11 @@ class ReforceXY(BaseReinforcementLearningModel):
             )
         except Exception as e:
             time_spent = time.time() - start_time
-            logger.error(
+            logger.exception(
                 "Hyperopt [%s]: optimization failed after %.2f secs: %r",
                 study_name,
                 time_spent,
                 e,
-                exc_info=True,
             )
             hyperopt_failed = True
         time_spent = time.time() - start_time
@@ -2722,12 +2721,11 @@ class ReforceXY(BaseReinforcementLearningModel):
         try:
             best_trial_params_path.rename(quarantine_path)
         except OSError as quarantine_error:
-            logger.error(
+            logger.exception(
                 "Hyperopt [%s]: best params %s quarantine failed: %r",
                 pair,
                 best_trial_params_path.name,
                 quarantine_error,
-                exc_info=True,
             )
             raise
         logger.warning(
@@ -2812,20 +2810,18 @@ class ReforceXY(BaseReinforcementLearningModel):
                 try:
                     temporary_path.unlink(missing_ok=True)
                 except OSError as cleanup_error:
-                    logger.error(
+                    logger.exception(
                         "Hyperopt [%s]: best params temporary file %s cleanup failed: %r",
                         pair,
                         temporary_path.name,
                         cleanup_error,
-                        exc_info=True,
                     )
             if isinstance(error, Exception):
-                logger.error(
+                logger.exception(
                     "Hyperopt [%s]: failed to save best params to %s: %r",
                     pair,
                     best_trial_params_path,
                     error,
-                    exc_info=True,
                 )
             raise
 
@@ -4133,7 +4129,7 @@ class MyRLEnv(Base5ActionRLEnv):
         unchanged_position = not self.is_tradesignal(action)
 
         # 2. Idle penalty
-        if base_reward is None and unchanged_position and self._position == Positions.Neutral:
+        if unchanged_position and self._position == Positions.Neutral:
             max_idle_duration = max(1, self.max_idle_duration_candles)
             idle_penalty_ratio = float(
                 model_reward_parameters.get(
@@ -4827,11 +4823,10 @@ class InfoMetricsCallback(TensorboardCallback):
             try:
                 self.logger.record(key, value, exclude=exclude)
             except Exception as e:
-                logger.error(
+                logger.exception(
                     "Tensorboard [global]: logger.record retry failed at %r: %r",
                     key,
                     e,
-                    exc_info=True,
                 )
                 pass
 
@@ -5328,14 +5323,13 @@ class MaskableTrialEvalCallback(MaskableEvalCallback):
                         self.num_timesteps,
                     )
             except Exception as e:
-                logger.error(
+                logger.exception(
                     "Hyperopt [%s]: trial #%d logger.record failed (eval_idx=%s, timesteps=%s): %r",
                     self.trial.study.study_name,
                     self.trial.number,
                     self.eval_idx,
                     self.num_timesteps,
                     e,
-                    exc_info=True,
                 )
 
             try:
