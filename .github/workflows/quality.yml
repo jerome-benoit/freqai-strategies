@@ -37,6 +37,13 @@ jobs:
     name: QA (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      RUN_SONAR_SCAN: >-
+        ${{ github.repository == 'jerome-benoit/freqai-strategies' &&
+        github.actor != 'dependabot[bot]' &&
+        ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+        (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository)) }}
     strategy:
       fail-fast: false
       matrix:
@@ -109,16 +116,12 @@ jobs:
             -m unittest discover -s "${{ matrix.context }}/tests" -v
       - name: Determine Sonar project version
         id: sonar-version
+        if: env.RUN_SONAR_SCAN == 'true'
         run: |
           version="$(git describe --tags --abbrev=0 --match 'sonar-baseline-*')"
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
       - name: SonarQube Scan
-        if: >-
-          github.repository == 'jerome-benoit/freqai-strategies' &&
-          github.actor != 'dependabot[bot]' &&
-          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-           (github.event_name == 'pull_request' &&
-            github.event.pull_request.head.repo.full_name == github.repository))
+        if: env.RUN_SONAR_SCAN == 'true'
         uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}

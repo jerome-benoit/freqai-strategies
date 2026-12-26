@@ -114,8 +114,8 @@ On pushes to `main` in `jerome-benoit/freqai-strategies` and same-repository
 non-Dependabot pull requests, the `SonarQube Scan` step sends that XML to
 SonarQube Cloud (`sonarcloud.io`). `Sonar way` adds `new_coverage<80` on new
 code; local 68%/70% floors guard the full tree and do not imply 80% on new code.
-CI requires a reachable `sonar-baseline-*` tag on `main` for its Sonar project
-version; see `.github/workflows/quality.yml`.
+Those scans require a reachable `sonar-baseline-*` tag on `main` to set
+`sonar.projectVersion`; see `.github/workflows/quality.yml`.
 
 Import guards require one registration per resolved production file. QuickAdapter
 strategy modules use bare names and its model uses a dotted name; ReforceXY uses
