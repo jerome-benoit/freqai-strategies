@@ -776,8 +776,9 @@ class RegressorOptunaStudyTest(QaTestCase):
     def test_has_best_trial_refuses_a_multi_objective_study(self):
         with temporary_directory() as tmp:
             model = regressor(tmp)
+            study = multi_study(model)
             with self.assertRaisesRegex(RuntimeError, "multi-objective"):
-                REGRESSOR.optuna_study_has_best_trial(multi_study(model))
+                REGRESSOR.optuna_study_has_best_trial(study)
 
     # -------------------------------------------------------------- save / load best params
 

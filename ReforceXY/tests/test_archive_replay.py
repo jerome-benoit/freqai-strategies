@@ -72,20 +72,15 @@ class ArchiveReplayTest(QaTestCase):
                 )
                 strategy.dp = DataProvider(replay, exchange=None)
                 model = ReforceXY(config=replay)
+                frame = pd.DataFrame(
+                    {
+                        "date": pd.date_range("2026-01-01", periods=8, freq="5min", tz="UTC"),
+                        "open": 100.0,
+                        "high": 101.0,
+                        "low": 99.0,
+                        "close": 100.0,
+                        "volume": 1.0,
+                    }
+                )
                 with self.assertRaisesRegex(ValueError, re.escape(source.name)):
-                    model.start(
-                        pd.DataFrame(
-                            {
-                                "date": pd.date_range(
-                                    "2026-01-01", periods=8, freq="5min", tz="UTC"
-                                ),
-                                "open": 100.0,
-                                "high": 101.0,
-                                "low": 99.0,
-                                "close": 100.0,
-                                "volume": 1.0,
-                            }
-                        ),
-                        {"pair": "BTC/USDT"},
-                        strategy,
-                    )
+                    model.start(frame, {"pair": "BTC/USDT"}, strategy)
