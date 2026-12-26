@@ -229,7 +229,7 @@ class CoverageFloorTest(QaTestCase):
         self.assertIsNotNone(found, result.stdout + result.stderr)
         self.assertEqual(COVERAGERC.resolve(), Path(found.group(1)).resolve())
 
-    def _run_coverage(self, floor, *, tests_pass=True, xml_path=None):
+    def _run_coverage(self, floor, *, tests_pass=True, xml_path=None, cwd=None):
         with temporary_directory() as directory:
             source = directory / "source"
             tests = directory / "tests"
@@ -260,7 +260,7 @@ class CoverageFloorTest(QaTestCase):
                 env["COVERAGE_XML"] = str(xml_path)
             return subprocess.run(
                 ["sh", str(COVERAGE_RUNNER), "-s", str(tests), "-v"],
-                cwd=directory,
+                cwd=cwd or directory,
                 env=env,
                 text=True,
                 capture_output=True,
@@ -284,7 +284,7 @@ class CoverageFloorTest(QaTestCase):
         # coverage.xml in the working directory leaves the scan without data.
         with temporary_directory() as output:
             xml = output / "ReforceXY.xml"
-            result = self._run_coverage(50, xml_path=xml)
+            result = self._run_coverage(50, xml_path=xml, cwd=output)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertTrue(xml.is_file(), result.stdout + result.stderr)
             self.assertFalse((output / "coverage.xml").exists())
@@ -300,11 +300,12 @@ class CoverageFloorTest(QaTestCase):
                 [("sample.py", "sample.py")],
             )
             lines = {
-                node.attrib["number"]: node.attrib["hits"]
-                for node in classes[0].findall("./lines/line")
+                node.attrib["number"]: node.attrib for node in classes[0].findall("./lines/line")
             }
-            self.assertEqual(lines["3"], "1")
-            self.assertEqual(lines["4"], "0")
+            self.assertEqual(lines["3"]["hits"], "1")
+            self.assertEqual(lines["4"]["hits"], "0")
+            self.assertEqual(lines["2"].get("branch"), "true")
+            self.assertEqual(lines["2"].get("condition-coverage"), "50% (1/2)")
 
     def test_the_runner_never_writes_the_xml_report_on_failure(self):
         # Stale or partial XML from a red run would be imported as current coverage.

@@ -114,13 +114,15 @@ On pushes to `main` in `jerome-benoit/freqai-strategies` and same-repository
 non-Dependabot pull requests, the `SonarQube Scan` step passes that XML to
 SonarQube Cloud (`sonarcloud.io`) via `sonar.python.coverage.reportPaths` with
 `sonar.qualitygate.wait=true`. Other pushes, forks and Dependabot runs skip the
-scan. Every `strategy-qa` run still executes `Determine Sonar project version`,
-whose `git describe --tags --abbrev=0 --match 'sonar-baseline-*'` sets
-`sonar.projectVersion` with no `--always` fallback. A matching `sonar-baseline-*`
-tag must be reachable from the checked-out commit, or the step fails. The
-`Sonar way` gate adds `new_coverage<80` on new code since the previous
-`sonar.projectVersion` (`sonar-baseline-*` tag); local 68%/70% floors guard the
-full tree and do not imply 80% on new code.
+scan. Every `strategy-qa` run executes `Determine Sonar project version`, whose
+`git describe --tags --abbrev=0 --match 'sonar-baseline-*'` sets
+`sonar.projectVersion` from the nearest reachable `sonar-baseline-*` tag; the
+step fails if no such tag is reachable from the checked-out commit. The
+`Sonar way` gate adds `new_coverage<80` on new code from the first analysis of
+the current `sonar.projectVersion`; local 68%/70% floors guard the full tree and
+do not imply 80% on new code. Creating a `sonar-baseline-*` tag on a newer
+accepted `main` commit starts a new `sonar.projectVersion` and advances the
+new-code period.
 
 Import guards require one registration per resolved production file. QuickAdapter
 strategy modules use bare names and its model uses a dotted name; ReforceXY uses
