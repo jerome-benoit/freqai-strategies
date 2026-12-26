@@ -1621,7 +1621,6 @@ class ReforceXY(BaseReinforcementLearningModel):
             raw_data["test_features"] = raw_data["train_features"].iloc[:0].copy()
             raw_data["test_labels"] = raw_data["train_labels"].iloc[:0].copy()
             raw_data["test_weights"] = np.asarray(raw_data["train_weights"])[:0].copy()
-            raw_data["train_dates"] = raw_data["train_dates"]
             raw_data["test_dates"] = raw_data["train_dates"].iloc[:0]
         self.df_raw = copy.deepcopy(raw_data["train_features"])
         dk.fit_labels()
