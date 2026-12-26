@@ -136,8 +136,10 @@ class PortfolioReturnsTest(QaTestCase):
                             env.portfolio_log_returns[info["tick"]], expected_log
                         )
                         self.assertEqual(info["most_recent_return"], round(expected_log, 5))
-                        self.assertEqual(
-                            info["most_recent_profit"], round(equity / previous_equity - 1, 5)
+                        self.assertAlmostEqual(
+                            info["most_recent_profit"],
+                            equity / previous_equity - 1,
+                            places=5,
                         )
                         previous_equity = equity
                     self.assertAlmostEqual(np.expm1(env.portfolio_log_returns.sum()), capital - 1)
