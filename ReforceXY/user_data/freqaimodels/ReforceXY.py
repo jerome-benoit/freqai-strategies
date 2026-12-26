@@ -1622,7 +1622,6 @@ class ReforceXY(BaseReinforcementLearningModel):
             raw_data["test_features"] = raw_data["train_features"].iloc[:0].copy()
             raw_data["test_labels"] = raw_data["train_labels"].iloc[:0].copy()
             raw_data["test_weights"] = np.asarray(raw_data["train_weights"])[:0].copy()
-            raw_data["train_dates"] = raw_data["train_dates"]
             raw_data["test_dates"] = raw_data["train_dates"].iloc[:0]
         self.df_raw = copy.deepcopy(raw_data["train_features"])
         dk.fit_labels()
@@ -4135,7 +4134,7 @@ class MyRLEnv(Base5ActionRLEnv):
         unchanged_position = not self.is_tradesignal(action)
 
         # 2. Idle penalty
-        if base_reward is None and unchanged_position and self._position == Positions.Neutral:
+        if unchanged_position and self._position == Positions.Neutral:
             max_idle_duration = max(1, self.max_idle_duration_candles)
             idle_penalty_ratio = float(
                 model_reward_parameters.get(
