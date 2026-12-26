@@ -54,10 +54,10 @@ class IndexAlignmentTest(QaTestCase):
             QuickAdapterRegressorV3._validate_index_alignment(frame(duplicated), frame(duplicated))
 
     def test_filtered_index_outside_unfiltered_is_refused(self):
+        filtered = frame(pd.Index([0, 9]))
+        unfiltered = frame(pd.Index([0, 1, 2]))
         with self.assertRaisesRegex(ValueError, "must be a subset"):
-            QuickAdapterRegressorV3._validate_index_alignment(
-                frame(pd.Index([0, 9])), frame(pd.Index([0, 1, 2]))
-            )
+            QuickAdapterRegressorV3._validate_index_alignment(filtered, unfiltered)
 
     def test_row_positions_are_the_unfiltered_row_ordinals(self):
         unfiltered = frame(pd.Index([10, 11, 12, 13]))
