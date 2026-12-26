@@ -4624,6 +4624,7 @@ class MyRLEnv(Base5ActionRLEnv):
                 left_on="tick",
                 right_index=True,
                 how="left",
+                validate="many_to_one",
                 sort=False,
             )
         except Exception as e:
