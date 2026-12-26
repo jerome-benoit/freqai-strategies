@@ -8,6 +8,7 @@ import sys
 import unittest
 from pathlib import Path
 from unittest import mock
+from xml.etree import ElementTree as ET
 
 from coverage.config import DEFAULT_EXCLUDE, DEFAULT_PARTIAL, DEFAULT_PARTIAL_ALWAYS, CoverageConfig
 from coverage.files import find_python_files
@@ -228,7 +229,7 @@ class CoverageFloorTest(QaTestCase):
         self.assertIsNotNone(found, result.stdout + result.stderr)
         self.assertEqual(COVERAGERC.resolve(), Path(found.group(1)).resolve())
 
-    def _run_coverage(self, floor, *, tests_pass=True):
+    def _run_coverage(self, floor, *, tests_pass=True, xml_path=None, cwd=None):
         with temporary_directory() as directory:
             source = directory / "source"
             tests = directory / "tests"
@@ -254,9 +255,12 @@ class CoverageFloorTest(QaTestCase):
                 "COVERAGE_RCFILE": str(rcfile),
                 "COVERAGE_FILE": str(directory / ".coverage"),
             }
+            env.pop("COVERAGE_XML", None)
+            if xml_path is not None:
+                env["COVERAGE_XML"] = str(xml_path)
             return subprocess.run(
                 ["sh", str(COVERAGE_RUNNER), "-s", str(tests), "-v"],
-                cwd=directory,
+                cwd=cwd or directory,
                 env=env,
                 text=True,
                 capture_output=True,
@@ -274,6 +278,43 @@ class CoverageFloorTest(QaTestCase):
     def test_the_runner_preserves_a_test_failure_even_above_the_coverage_floor(self):
         result = self._run_coverage(50, tests_pass=False)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+
+    def test_the_runner_writes_the_xml_report_at_coverage_xml(self):
+        # Sonar consumes the exact path named by COVERAGE_XML; a fallback to
+        # coverage.xml in the working directory leaves the scan without data.
+        with temporary_directory() as output:
+            xml = output / "ReforceXY.xml"
+            result = self._run_coverage(50, xml_path=xml, cwd=output)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue(xml.is_file(), result.stdout + result.stderr)
+            self.assertFalse((output / "coverage.xml").exists())
+            root = ET.parse(xml).getroot()
+            self.assertEqual(root.tag, "coverage")
+            self.assertEqual(root.attrib["lines-valid"], "4")
+            self.assertEqual(root.attrib["lines-covered"], "3")
+            self.assertEqual(root.attrib["branches-valid"], "2")
+            self.assertEqual(root.attrib["branches-covered"], "1")
+            classes = root.findall("./packages/package/classes/class")
+            self.assertEqual(
+                [(node.attrib["name"], node.attrib["filename"]) for node in classes],
+                [("sample.py", "sample.py")],
+            )
+            lines = {
+                node.attrib["number"]: node.attrib for node in classes[0].findall("./lines/line")
+            }
+            self.assertEqual(lines["3"]["hits"], "1")
+            self.assertEqual(lines["4"]["hits"], "0")
+            self.assertEqual(lines["2"].get("branch"), "true")
+            self.assertEqual(lines["2"].get("condition-coverage"), "50% (1/2)")
+
+    def test_the_runner_never_writes_the_xml_report_on_failure(self):
+        # Stale or partial XML from a red run would be imported as current coverage.
+        for floor, tests_pass, expected_status in ((100, True, 2), (50, False, 1)):
+            with self.subTest(floor=floor, tests_pass=tests_pass), temporary_directory() as output:
+                xml = output / "ReforceXY.xml"
+                result = self._run_coverage(floor, tests_pass=tests_pass, xml_path=xml)
+                self.assertEqual(result.returncode, expected_status, result.stdout + result.stderr)
+                self.assertFalse(xml.exists(), result.stdout + result.stderr)
 
     def test_the_source_is_the_measured_tree(self):
         self.assertEqual(

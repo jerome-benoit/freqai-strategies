@@ -21,6 +21,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
@@ -35,6 +37,13 @@ jobs:
     name: QA (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      RUN_SONAR_SCAN: >-
+        ${{ github.repository == 'jerome-benoit/freqai-strategies' &&
+        github.actor != 'dependabot[bot]' &&
+        ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+        (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository)) }}
     strategy:
       fail-fast: false
       matrix:
@@ -61,6 +70,8 @@ jobs:
       - name: Check types
         run: |
           docker run --rm \
+            --network=none \
+            --security-opt=no-new-privileges \
             --mount "type=bind,src=${GITHUB_WORKSPACE},dst=/workspace,readonly" \
             --entrypoint python \
             "${{ matrix.image }}" \
@@ -70,8 +81,15 @@ jobs:
         id: coverage
         run: |
           coverage_dir="$(mktemp -d "${RUNNER_TEMP}/coverage.XXXXXX")"
-          setfacl -m u:1000:rwx "$coverage_dir"
+          qa_uid="$(docker run --rm --network=none --security-opt=no-new-privileges \
+            --entrypoint id "${{ matrix.image }}" -u)"
+          case "$qa_uid" in
+            ''|*[!0-9]*) echo "invalid QA image UID: $qa_uid" >&2; exit 1 ;;
+          esac
+          setfacl -m "u:${qa_uid}:rwx" "$coverage_dir"
           docker run --rm \
+            --network=none \
+            --security-opt=no-new-privileges \
             --mount "type=bind,src=${GITHUB_WORKSPACE},dst=/workspace,readonly" \
             --mount "type=bind,src=${coverage_dir},dst=/coverage-output" \
             --workdir /workspace \
@@ -87,6 +105,8 @@ jobs:
         if: matrix.context == 'ReforceXY'
         run: |
           docker run --rm \
+            --network=none \
+            --security-opt=no-new-privileges \
             --mount "type=bind,src=${GITHUB_WORKSPACE},dst=/workspace,readonly" \
             --workdir /workspace \
             --env PYTHONPATH=/workspace/ReforceXY/user_data/strategies \
@@ -96,17 +116,12 @@ jobs:
             -m unittest discover -s "${{ matrix.context }}/tests" -v
       - name: Determine Sonar project version
         id: sonar-version
+        if: env.RUN_SONAR_SCAN == 'true'
         run: |
-          version="$(git describe --tags --abbrev=0 --always --match 'sonar-baseline-*')"
+          version="$(git describe --tags --abbrev=0 --match 'sonar-baseline-*')"
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
       - name: SonarQube Scan
-        if: >-
-          github.repository == 'jerome-benoit/freqai-strategies' &&
-          github.actor != 'dependabot[bot]' &&
-          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-           (github.event_name == 'pull_request' &&
-            github.event.pull_request.head.repo.full_name == github.repository &&
-            github.event.pull_request.head.repo.fork == false))
+        if: env.RUN_SONAR_SCAN == 'true'
         uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
@@ -115,13 +130,12 @@ jobs:
             -Dsonar.projectKey=freqai-strategies-${{ matrix.project }}
             "-Dsonar.projectVersion=${{ steps.sonar-version.outputs.version }}"
             -Dsonar.organization=jerome-benoit
-            -Dsonar.projectName=${{ matrix.name }}
+            "-Dsonar.projectName=${{ matrix.name }}"
             -Dsonar.sources=${{ matrix.context }}/user_data
             -Dsonar.tests=${{ matrix.context }}/tests
             "-Dsonar.python.coverage.reportPaths=${{ steps.coverage.outputs.xml_path }}"
             -Dsonar.exclusions=**/__pycache__/**,**/*.pyc
             -Dsonar.qualitygate.wait=true
-            -Dsonar.qualitygate.timeout=300
 
   reward-space-analysis:
     name: Reward space analysis
@@ -130,6 +144,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
