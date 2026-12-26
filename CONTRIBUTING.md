@@ -120,9 +120,9 @@ scan. Every `strategy-qa` run executes `Determine Sonar project version`, whose
 step fails if no such tag is reachable from the checked-out commit. The
 `Sonar way` gate adds `new_coverage<80` on new code from the first analysis of
 the current `sonar.projectVersion`; local 68%/70% floors guard the full tree and
-do not imply 80% on new code. Creating a `sonar-baseline-*` tag on a newer
-accepted `main` commit starts a new `sonar.projectVersion` and advances the
-new-code period.
+do not imply 80% on new code. A `sonar-baseline-*` tag on a newer accepted
+`main` commit is selected by the next `strategy-qa` analysis. That analysis
+sets `sonar.projectVersion` from the tag and advances the new-code period.
 
 Import guards require one registration per resolved production file. QuickAdapter
 strategy modules use bare names and its model uses a dotted name; ReforceXY uses
