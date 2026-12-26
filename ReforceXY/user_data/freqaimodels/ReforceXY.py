@@ -1504,7 +1504,8 @@ class ReforceXY(BaseReinforcementLearningModel):
                 with Path(f"{prefix}_{FEATURE_PIPELINE}.pkl").open("rb") as fp:
                     feature_pipeline = cloudpickle.load(fp)
             if model is None:
-                assert prefix is not None
+                if prefix is None:
+                    raise ValueError("persisted model requires a model prefix to load")
                 model = self.MODELCLASS.load(
                     Path(f"{prefix}_model"),
                     device=self.model_training_parameters.get("device", "auto"),
