@@ -161,7 +161,7 @@ class RegressorLabelConfigTest(QaTestCase):
                     if record.levelname == "WARNING"
                     and "label_horizon_candles" in record.getMessage()
                 ]
-                self.assertEqual(1, len(horizon_warnings))
+                self.assertEqual(len(horizon_warnings), 1)
                 params = dict(model.get_optuna_params(pairs[1], _OPTUNA_NAMESPACES.label))
                 params["label_period_candles"] = 13
                 model.set_optuna_params(pairs[1], _OPTUNA_NAMESPACES.label, params)
