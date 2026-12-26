@@ -9,8 +9,6 @@ import pandas as pd
 from freqtrade.constants import LongShort
 from freqtrade.enums import RunMode
 from freqtrade.freqai.RL.Base5ActionRLEnv import Actions
-
-# import talib.abstract as ta
 from freqtrade.persistence import Trade
 from freqtrade.resolvers.iresolver import PathModifier
 from freqtrade.strategy import IStrategy
@@ -89,13 +87,6 @@ class RLAgentStrategy(IStrategy):
                 "each with a 'method' string."
             )
         return custom_protections
-
-    # def feature_engineering_expand_all(
-    #     self, dataframe: DataFrame, period: int, metadata: dict[str, Any], **kwargs
-    # ) -> DataFrame:
-    #     dataframe["%-rsi-period"] = ta.RSI(dataframe, timeperiod=period)
-
-    #     return dataframe
 
     def feature_engineering_expand_basic(
         self, dataframe: DataFrame, metadata: dict[str, Any], **kwargs

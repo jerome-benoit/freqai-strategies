@@ -1083,23 +1083,23 @@
     },
     {
       "endCharacter": 17,
-      "endLine": 76,
+      "endLine": 74,
       "file": "ReforceXY/user_data/strategies/RLAgentStrategy.py",
       "message": "\"can_short\" overrides symbol of same name in class \"IStrategy\"\n  \"property\" is not assignable to \"bool\"",
       "rule": "reportIncompatibleVariableOverride",
       "severity": "error",
       "startCharacter": 8,
-      "startLine": 76
+      "startLine": 74
     },
     {
       "endCharacter": 19,
-      "endLine": 80,
+      "endLine": 78,
       "file": "ReforceXY/user_data/strategies/RLAgentStrategy.py",
       "message": "\"protections\" overrides symbol of same name in class \"IStrategy\"\n  \"property\" is not assignable to \"list[Unknown]\"",
       "rule": "reportIncompatibleVariableOverride",
       "severity": "error",
       "startCharacter": 8,
-      "startLine": 80
+      "startLine": 78
     }
   ],
   "filesAnalyzed": 4,
