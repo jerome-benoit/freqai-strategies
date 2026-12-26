@@ -321,8 +321,10 @@ class LabelTransformerTest(QaTestCase):
         )
 
     def test_an_unknown_normalization_name_is_refused_at_fit_with_the_canonical_message(self):
+        matrix = label_matrix()
+        candidate = transformer("none", "softmax")
         with self.assertRaises(ValueError) as caught:
-            transformer("none", "softmax").fit(label_matrix())
+            candidate.fit(matrix)
         self.assertEqual(
             str(caught.exception),
             enum_error_message("normalization", "softmax", NORMALIZATION_TYPES),
