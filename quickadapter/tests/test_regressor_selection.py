@@ -1813,11 +1813,10 @@ class RegressorSelectionTest(QaTestCase):
     def test_the_metric_weights_support_gate_names_the_metrics_that_reject_weights(self):
         for metric in QuickAdapterRegressorV3._UNSUPPORTED_WEIGHTS_METRICS:
             with self.subTest(metric=metric):
-                self.assertEqual(
+                self.assertIsNone(
                     QuickAdapterRegressorV3._validate_metric_weights_support(
                         metric, ctx="label_distance_metric", mode=NONE
-                    ),
-                    None,
+                    )
                 )
                 with self.assertRaisesRegex(ValueError, "does not support custom weights"):
                     QuickAdapterRegressorV3._validate_metric_weights_support(
