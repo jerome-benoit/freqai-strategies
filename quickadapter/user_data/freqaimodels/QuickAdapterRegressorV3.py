@@ -739,6 +739,8 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
     OPTUNA_RESET_LABEL_STUDY_ON_SCHEMA_MISMATCH_DEFAULT: Final[bool] = True
     OPTUNA_VARY_MODEL_SEED_BY_TRIAL_DEFAULT: Final[bool] = True
 
+    _OPTUNA_HYPEROPT_CONTEXT: Final[str] = "freqai.optuna_hyperopt"
+
     _OPTUNA_BOOL_OPTIONS: Final[tuple[str, ...]] = (
         "enabled",
         "continuous",
@@ -1596,7 +1598,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             require_bool(
                 optuna_config[option],
                 option,
-                context="freqai.optuna_hyperopt",
+                context=QuickAdapterRegressorV3._OPTUNA_HYPEROPT_CONTEXT,
             )
         for option, (
             minimum,
@@ -1605,7 +1607,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             require_numeric(
                 optuna_config[option],
                 option,
-                context="freqai.optuna_hyperopt",
+                context=QuickAdapterRegressorV3._OPTUNA_HYPEROPT_CONTEXT,
                 minimum=minimum,
                 maximum=maximum,
                 require_int=True,
@@ -1613,7 +1615,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         require_numeric(
             optuna_config["space_fraction"],
             "space_fraction",
-            context="freqai.optuna_hyperopt",
+            context=QuickAdapterRegressorV3._OPTUNA_HYPEROPT_CONTEXT,
             minimum=0,
             maximum=1,
         )
