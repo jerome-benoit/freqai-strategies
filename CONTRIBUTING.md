@@ -111,18 +111,11 @@ test suite; checks assert process exit status, not workflow token spelling. When
 with real line and branch hits on success, and is not written on any failing run.
 
 On pushes to `main` in `jerome-benoit/freqai-strategies` and same-repository
-non-Dependabot pull requests, the `SonarQube Scan` step passes that XML to
-SonarQube Cloud (`sonarcloud.io`) via `sonar.python.coverage.reportPaths` with
-`sonar.qualitygate.wait=true`. Other pushes, forks and Dependabot runs skip the
-scan. Every `strategy-qa` run executes `Determine Sonar project version`, whose
-`git describe --tags --abbrev=0 --match 'sonar-baseline-*'` sets
-`sonar.projectVersion` from the nearest reachable `sonar-baseline-*` tag; the
-step fails if no such tag is reachable from the checked-out commit. The
-`Sonar way` gate adds `new_coverage<80` on new code from the first analysis of
-the current `sonar.projectVersion`; local 68%/70% floors guard the full tree and
-do not imply 80% on new code. A `sonar-baseline-*` tag on a newer accepted
-`main` commit is selected by the next `strategy-qa` analysis. That analysis
-sets `sonar.projectVersion` from the tag and advances the new-code period.
+non-Dependabot pull requests, the `SonarQube Scan` step sends that XML to
+SonarQube Cloud (`sonarcloud.io`). `Sonar way` adds `new_coverage<80` on new
+code; local 68%/70% floors guard the full tree and do not imply 80% on new code.
+CI requires a reachable `sonar-baseline-*` tag on `main` for its Sonar project
+version; see `.github/workflows/quality.yml`.
 
 Import guards require one registration per resolved production file. QuickAdapter
 strategy modules use bare names and its model uses a dotted name; ReforceXY uses
