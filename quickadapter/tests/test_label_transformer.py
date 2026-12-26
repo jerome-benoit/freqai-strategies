@@ -311,16 +311,20 @@ class LabelTransformerTest(QaTestCase):
                 np.testing.assert_array_equal(recovered, series)
 
     def test_an_unknown_standardization_name_is_refused_at_fit_with_the_canonical_message(self):
+        matrix = label_matrix()
+        candidate = transformer("zigzag")
         with self.assertRaises(ValueError) as caught:
-            transformer("zigzag").fit(label_matrix())
+            candidate.fit(matrix)
         self.assertEqual(
             str(caught.exception),
             enum_error_message("standardization", "zigzag", STANDARDIZATION_TYPES),
         )
 
     def test_an_unknown_normalization_name_is_refused_at_fit_with_the_canonical_message(self):
+        matrix = label_matrix()
+        candidate = transformer("none", "softmax")
         with self.assertRaises(ValueError) as caught:
-            transformer("none", "softmax").fit(label_matrix())
+            candidate.fit(matrix)
         self.assertEqual(
             str(caught.exception),
             enum_error_message("normalization", "softmax", NORMALIZATION_TYPES),

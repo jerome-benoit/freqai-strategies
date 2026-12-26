@@ -432,7 +432,7 @@ class UtilsConfigResolutionTest(QaTestCase):
             with self.subTest(rejected=rejected):
                 with recorded_warnings() as (logger, sink):
                     resolved = get_reversal_confirmation_config({"enabled": rejected}, logger)
-                self.assertIs(resolved["enabled"], True)
+                self.assertIs(True, resolved["enabled"])
                 self.assertTrue(any("reversal_confirmation" in message for message in sink))
 
     def test_disabled_entry_reversal_still_normalizes_numeric_constraints(self) -> None:
