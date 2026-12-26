@@ -108,12 +108,26 @@ block; its runtime fallback remains measured. The shared `scripts/run-coverage.s
 runner is exercised with real passing and failing coverage reports and a failing
 test suite; checks assert process exit status, not workflow token spelling. When
 `COVERAGE_XML` is set, they also assert the Cobertura XML exists at that exact path
-with real line and branch hits on success, and is absent on any failing run.
+with real line and branch hits on success, and is not written on any failing run.
 
-CI passes that XML to SonarCloud via `sonar.python.coverage.reportPaths` with
-`sonar.qualitygate.wait=true`. The `Sonar way` gate adds `new_coverage<80` on new
-code since the `sonar-baseline-*` version; local 68%/70% floors guard the full tree
-and do not imply 80% on new code.
+On pushes to `main` in `jerome-benoit/freqai-strategies` and same-repository
+non-Dependabot pull requests, the `SonarQube Scan` step passes that XML to
+SonarQube Cloud (`sonarcloud.io`) via `sonar.python.coverage.reportPaths` with
+`sonar.qualitygate.wait=true`. Other pushes, forks and Dependabot runs skip the
+scan. Every `strategy-qa` run still executes `Determine Sonar project version`,
+whose `git describe --tags --abbrev=0 --match 'sonar-baseline-*'` sets
+`sonar.projectVersion` with no `--always` fallback. A matching tag must be
+reachable from the checked-out commit, or the step fails with
+`fatal: No names found, cannot describe anything.` (exit 128). Keep a
+`sonar-baseline-*` tag on `main` at all times; the current tag is
+`sonar-baseline-2026-12-25` (`fcf1817`). To rotate the baseline, create and push
+a dated tag on an accepted `main` commit before CI runs on it, for example
+`git tag sonar-baseline-YYYY-MM-DD <commit>` then
+`git push origin sonar-baseline-YYYY-MM-DD`; keep earlier tags so past
+`sonar.projectVersion` analyses remain resolvable. The `Sonar way` gate adds
+`new_coverage<80` on new code since the previous `sonar.projectVersion`
+(`sonar-baseline-*` tag); local 68%/70% floors guard the full tree and do not
+imply 80% on new code.
 
 Import guards require one registration per resolved production file. QuickAdapter
 strategy modules use bare names and its model uses a dotted name; ReforceXY uses
