@@ -447,7 +447,7 @@ class UtilsConfigResolutionTest(QaTestCase):
                 },
                 logger,
             )
-        self.assertIs(resolved["enabled"], False)
+        self.assertIs(False, resolved["enabled"])
         self.assertGreaterEqual(resolved["lookback_period_candles"], 0)
         self.assertGreater(resolved["decay_fraction"], 0)
         self.assertLessEqual(resolved["decay_fraction"], 1)
