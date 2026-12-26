@@ -4133,7 +4133,7 @@ class MyRLEnv(Base5ActionRLEnv):
         unchanged_position = not self.is_tradesignal(action)
 
         # 2. Idle penalty
-        if base_reward is None and unchanged_position and self._position == Positions.Neutral:
+        if unchanged_position and self._position == Positions.Neutral:
             max_idle_duration = max(1, self.max_idle_duration_candles)
             idle_penalty_ratio = float(
                 model_reward_parameters.get(
