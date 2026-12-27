@@ -220,7 +220,7 @@ class SuiteContractTest(unittest.TestCase):
                     dirty()
                     raise RuntimeError("intentional setup-error")
 
-            def runTest(self):
+            def runTest(self):  # NOSONAR unittest runTest hook
                 self.observed.append(snapshot())
                 dirty()
                 if self.outcome == "body-failure":

@@ -2376,7 +2376,7 @@ class ReforceXY(BaseReinforcementLearningModel):
             journal_path.touch()
         try:
             return build_storage(journal_path)
-        except ReforceXY._JOURNAL_RECOVERABLE_ERRORS as exc:
+        except ReforceXY._JOURNAL_RECOVERABLE_ERRORS as exc:  # NOSONAR Exception-subclass tuple
             quarantined_path = ReforceXY._quarantine_journal(journal_path, exc)
             if quarantined_path is None:
                 raise
@@ -2720,7 +2720,7 @@ class ReforceXY(BaseReinforcementLearningModel):
             "policy_kwargs", {}
         ).get("shared_lstm", False):
             best_trial_params = {**best_trial_params, "enable_critic_lstm": False}
-        logger.info("Hyperopt [%s]: best params: %s", study_name, best_trial_params)
+        logger.info("Hyperopt [%s]: best params: %s", study_name, best_trial_params)  # NOSONAR
 
         self.save_best_trial_params(best_trial_params, dk.pair)
 
@@ -4181,7 +4181,7 @@ class MyRLEnv(Base5ActionRLEnv):
         )
 
         efficiency_coefficient = 1.0
-        if efficiency_weight != 0.0 and not np.isclose(pnl, 0.0):
+        if efficiency_weight != 0.0 and not np.isclose(pnl, 0.0):  # NOSONAR exact zero guard
             max_pnl = max(self.get_max_unrealized_profit(), pnl)
             min_pnl = min(self.get_min_unrealized_profit(), pnl)
             range_pnl = max_pnl - min_pnl
@@ -5058,7 +5058,7 @@ class InfoMetricsCallback(TensorboardCallback):
             exclude=("stdout", "log", "json", "csv"),
         )
 
-    def _on_step(self) -> bool:
+    def _on_step(self) -> bool:  # NOSONAR stop signalled via is_pruned
         if self.throttle > 1 and (self.num_timesteps % self.throttle) != 0:
             return True
 
