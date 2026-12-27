@@ -246,8 +246,9 @@ class RegressorLabelConfigTest(QaTestCase):
                 self.assertFalse(model._optuna_hyperopt)
 
     def test_unknown_label_method_is_rejected(self):
+        regressor = label_regressor()
         with self.assertRaises(ValueError):
-            label_regressor()._resolve_label_method_config("kde")
+            regressor._resolve_label_method_config("kde")
 
     def test_category_defaults_are_resolved_per_method(self):
         expected = {
