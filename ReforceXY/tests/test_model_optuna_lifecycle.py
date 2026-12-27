@@ -13,7 +13,7 @@ from optuna.storages import RDBStorage
 from optuna.trial import TrialState
 from qa_support import PAIR, QaTestCase, model_config
 
-from ReforceXY.user_data.freqaimodels.ReforceXY import ReforceXY
+from ReforceXY.user_data.freqaimodels.ReforceXY import MaskableTrialEvalCallback, ReforceXY
 
 PPO_PARAMS = {
     "learning_rate": 0.001,
@@ -274,6 +274,77 @@ class OptunaLifecycleTest(QaTestCase):
         self.assertEqual(result["gradient_steps"], 3)
         self.assertNotIn("subsample_steps", result)
         self.assertEqual(self.reopened(model).trials[0].state, TrialState.COMPLETE)
+
+
+class TrialEvalMonitoringTest(QaTestCase):
+    def callback(self, **attrs):
+        env = MaskableTrialEvalCallback.__new__(MaskableTrialEvalCallback)
+        env.is_pruned = False
+        env.eval_idx = 3
+        env.num_timesteps = 300
+        env.trial = mock.MagicMock()
+        env.last_mean_reward = 1.0
+        env.best_mean_reward = 0.5
+        for key, value in attrs.items():
+            setattr(env, key, value)
+        return env
+
+    def record_logger(self):
+        logger = mock.MagicMock()
+        patcher = mock.patch.object(
+            MaskableTrialEvalCallback, "logger", new_callable=mock.PropertyMock
+        )
+        property_mock = patcher.start()
+        property_mock.return_value = logger
+        self.addCleanup(patcher.stop)
+        return logger
+
+    def test_invalid_or_non_finite_last_mean_reward_prunes_the_trial(self):
+        for value in ("abc", float("nan")):
+            with self.subTest(value=value):
+                env = self.callback(last_mean_reward=value)
+                self.assertIsNone(env._finite_last_mean_reward())
+                self.assertTrue(env.is_pruned)
+
+    def test_trial_report_failure_prunes_the_trial(self):
+        env = self.callback()
+        env.trial.report.side_effect = RuntimeError("boom")
+        self.assertFalse(env._report_trial_metrics(1.0))
+        self.assertTrue(env.is_pruned)
+
+    def test_invalid_best_mean_reward_skips_the_best_record(self):
+        logger = self.record_logger()
+        env = self.callback(best_mean_reward="abc")
+        env._record_eval_metrics(1.0)
+        self.assertEqual(logger.record.call_count, 3)
+
+    def test_finite_best_mean_reward_is_recorded(self):
+        logger = self.record_logger()
+        env = self.callback(best_mean_reward=0.25)
+        env._record_eval_metrics(1.0)
+        recorded = [call.args[0] for call in logger.record.call_args_list]
+        self.assertEqual(
+            recorded,
+            ["eval/idx", "eval/num_timesteps", "eval/last_mean_reward", "eval/best_mean_reward"],
+        )
+
+    def test_logger_failure_never_aborts_the_step(self):
+        logger = self.record_logger()
+        logger.record.side_effect = RuntimeError("boom")
+        env = self.callback()
+        env._record_eval_metrics(1.0)
+        self.assertEqual(logger.record.call_count, 1)
+
+    def test_should_prune_decision_and_failure_stop_the_trial(self):
+        env = self.callback()
+        env.trial.should_prune.return_value = True
+        self.assertFalse(env._check_trial_pruning(1.0))
+        self.assertTrue(env.is_pruned)
+
+        env = self.callback()
+        env.trial.should_prune.side_effect = RuntimeError("boom")
+        self.assertFalse(env._check_trial_pruning(1.0))
+        self.assertTrue(env.is_pruned)
 
 
 if __name__ == "__main__":

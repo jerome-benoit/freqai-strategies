@@ -624,6 +624,36 @@ class TrainingObservationsTest(QaTestCase):
             self.assertEqual(dk.data["labels_mean"], {"&-s_close": 2.0})
             self.assertEqual(dk.data["labels_std"], {"&-s_close": 1.0})
 
+    def test_transform_split_rejects_row_misalignment(self):
+        model = ReforceXY.__new__(ReforceXY)
+        features = pd.DataFrame({"a": [1.0, 2.0, 3.0]})
+        labels = pd.DataFrame({"&-action": [1.0, 2.0, 3.0]})
+        weights = np.array([1.0, 1.0, 1.0])
+        dk = SimpleNamespace(
+            pair=PAIR,
+            feature_pipeline=SimpleNamespace(
+                fit_transform=lambda f, lbl, w: (f.iloc[:2], lbl.iloc[:2], w[:2]),
+                transform=lambda f, lbl, w: (f.iloc[:2], lbl.iloc[:2], w[:2]),
+            ),
+        )
+        data = {
+            "train_features": features,
+            "train_labels": labels,
+            "train_weights": weights,
+        }
+        with self.assertRaises(DependencyException):
+            model._transform_split("train", data, dk, None)
+
+    def test_augment_train_features_fits_the_noise_step(self):
+        model = ReforceXY.__new__(ReforceXY)
+        transformer = mock.MagicMock()
+        transformer.fit_transform.return_value = (np.zeros((2, 1)), None, None, None)
+        dk = SimpleNamespace(feature_pipeline=SimpleNamespace(steps=[("noise", transformer)]))
+        transformed = pd.DataFrame({"a": [1.0, 2.0]})
+        result = model._augment_train_features(transformed, dk)
+        transformer.fit_transform.assert_called_once()
+        pd.testing.assert_frame_equal(result, pd.DataFrame({"a": [0.0, 0.0]}))
+
     def test_native_bootstrap_append_and_restart_provenance(self):
         pair = PAIR
         marker = "_freqai_strategies_produced"
