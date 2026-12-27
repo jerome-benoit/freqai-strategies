@@ -183,7 +183,7 @@ class RegressorLabelConfigTest(QaTestCase):
                         self.assertIn(f"label_horizon_candles={horizon}", pair_message)
                 with self.assertLogs(REGRESSOR_LOGGER, level="WARNING") as runtime:
                     horizons = [model._label_horizon_candles(pair) for pair in pairs]
-                self.assertEqual([7, 13, 7], horizons)
+                self.assertEqual(horizons, [7, 13, 7])
                 self.assertEqual(3, len(runtime.records))
 
     def test_startup_reports_requested_hpo_separately_from_effective_activation(self):
