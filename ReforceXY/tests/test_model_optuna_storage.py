@@ -200,6 +200,20 @@ class OptunaStorageTest(QaTestCase):
         self.assertEqual(path.stat().st_mode & 0o777, 0o640)
         self.assertEqual(restarted.load_best_trial_params("ETH/USDT:USDT"), {"gamma": 0.91})
 
+    def test_ownership_preservation_survives_cross_uid_and_permission_errors(self):
+        model = self.model
+        model.save_best_trial_params({"gamma": 0.83}, PAIR)
+        mismatch = mock.MagicMock(st_uid=99_999, st_gid=88_888, st_mode=0o100_600)
+        with (
+            mock.patch(MODULE + ".os.fstat", return_value=mismatch),
+            mock.patch(
+                MODULE + ".os.fchown", side_effect=PermissionError(1, "Operation not permitted")
+            ) as fchown,
+        ):
+            model.save_best_trial_params({"gamma": 0.97}, PAIR)
+        fchown.assert_called_once()
+        self.assertEqual(model.load_best_trial_params(PAIR), {"gamma": 0.97})
+
     def test_invalid_identity_and_payloads_are_ignored_without_destroying_the_file(self):
         path = self.model._best_trial_params_path(PAIR)
         self.assertIsNone(self.model.load_best_trial_params(PAIR))

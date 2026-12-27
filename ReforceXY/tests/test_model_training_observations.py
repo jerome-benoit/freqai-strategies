@@ -602,6 +602,28 @@ class TrainingObservationsTest(QaTestCase):
                 drawer.attach_return_values_to_return_dataframe(pair, candles),
             )
 
+    def test_fit_live_predictions_skips_valueless_label_columns(self):
+        pair = PAIR
+        with tempfile.TemporaryDirectory() as temp:
+            config = model_config(temp)
+            config["freqai"]["fit_live_predictions_candles"] = 3
+            model = ReforceXY(config=config)
+            model.live = False
+            self.addCleanup(model.close_envs)
+            model.dd.historic_predictions[pair] = pd.DataFrame(
+                {
+                    "&-action": pd.Series(["a", "b"], dtype=object),
+                    "&-s_close": [1.0, 3.0],
+                }
+            )
+            dk = SimpleNamespace(
+                data={}, label_list=["&-action", "&-s_close", "&-missing"], unique_class_list=[]
+            )
+            model.fit_live_predictions(dk, pair)
+            # An all-NaN object column carries no finite statistics; missing columns are skipped.
+            self.assertEqual(dk.data["labels_mean"], {"&-s_close": 2.0})
+            self.assertEqual(dk.data["labels_std"], {"&-s_close": 1.0})
+
     def test_native_bootstrap_append_and_restart_provenance(self):
         pair = PAIR
         marker = "_freqai_strategies_produced"
