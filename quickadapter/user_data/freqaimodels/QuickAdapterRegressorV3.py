@@ -3809,10 +3809,9 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                     X,
                     y,
                     train_weights,
-                    X_validation,
-                    y_validation,
-                    validation_weights,
-                    validation_size,
+                    _ValidationSplit(
+                        X_validation, y_validation, validation_weights, validation_size
+                    ),
                     self.get_optuna_params(dk.pair, _OPTUNA_NAMESPACES.hp),
                     model_training_parameters,
                     self._optuna_config["space_reduction"],
@@ -6065,16 +6064,20 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             return False
 
 
+class _ValidationSplit(NamedTuple):
+    features: pd.DataFrame
+    labels: pd.DataFrame
+    weights: NDArray[np.floating]
+    size: float
+
+
 def hp_objective(
     trial: optuna.trial.Trial,
     regressor: Regressor,
     X: pd.DataFrame,
     y: pd.DataFrame,
     train_weights: NDArray[np.floating],
-    X_validation: pd.DataFrame,
-    y_validation: pd.DataFrame,
-    validation_weights: NDArray[np.floating],
-    validation_size: float,
+    validation: _ValidationSplit,
     model_training_best_parameters: dict[str, Any],
     model_training_parameters: dict[str, Any],
     space_reduction: bool,
@@ -6094,7 +6097,7 @@ def hp_objective(
     model_training_parameters = {**model_training_parameters, **study_model_parameters}
 
     eval_set, eval_weights = make_test_set_and_weights(
-        X_validation, y_validation, validation_weights, validation_size
+        validation.features, validation.labels, validation.weights, validation.size
     )
 
     model = fit_regressor(
@@ -6110,10 +6113,10 @@ def hp_objective(
         trial=trial,
         vary_model_seed_by_trial=vary_model_seed_by_trial,
     )
-    y_pred = model.predict(X_validation)
+    y_pred = model.predict(validation.features)
 
     return sklearn.metrics.root_mean_squared_error(
-        y_validation, y_pred, sample_weight=validation_weights
+        validation.labels, y_pred, sample_weight=validation.weights
     )
 
 
