@@ -21,6 +21,7 @@ from typing import (
     Final,
     Literal,
     NamedTuple,
+    TextIO,
     assert_never,
     cast,
 )
@@ -1838,6 +1839,24 @@ class ReforceXY(BaseReinforcementLearningModel):
         super().set_initial_historic_predictions(pred_df, dk, pair, strat_df)
         self.dd.historic_predictions[pair][_PRODUCED_COLUMN] = False
 
+    @staticmethod
+    def _label_finite_stats(raw_label: pd.Series) -> tuple[float, float] | None:
+        """Finite mean and std of one label column, or None when it carries no value."""
+        # Downtime filling can leave numeric predictions in object-typed columns.
+        pred_label = pd.to_numeric(raw_label, errors="coerce")
+        if raw_label.dtype == object and pred_label.isna().all():
+            return None
+        values = pred_label.to_numpy(dtype=float, na_value=np.nan)
+        values = values[np.isfinite(values)]
+        if values.size == 0:
+            return 0.0, 0.0
+        sample_mean = float(np.mean(values))
+        sample_std = float(np.std(values, ddof=0))
+        return (
+            sample_mean if np.isfinite(sample_mean) else 0.0,
+            sample_std if np.isfinite(sample_std) else 0.0,
+        )
+
     def fit_live_predictions(self, dk: FreqaiDataKitchen, pair: str) -> None:
         """Compute optional action statistics from prior prediction observations."""
         fit_live_predictions_candles = self.freqai_info.get("fit_live_predictions_candles", 0)
@@ -1855,25 +1874,46 @@ class ReforceXY(BaseReinforcementLearningModel):
             raw_label = pred_df.get(label_col)
             if raw_label is None:
                 continue
-            # Downtime filling can leave numeric predictions in object-typed columns.
-            pred_label = pd.to_numeric(raw_label, errors="coerce")
-            if raw_label.dtype == object and pred_label.isna().all():
+            stats = self._label_finite_stats(raw_label)
+            if stats is None:
                 continue
-            values = pred_label.to_numpy(dtype=float, na_value=np.nan)
-            values = values[np.isfinite(values)]
-            if values.size == 0:
-                f = (0.0, 0.0)
-            else:
-                sample_mean = float(np.mean(values))
-                sample_std = float(np.std(values, ddof=0))
-                f = (
-                    sample_mean if np.isfinite(sample_mean) else 0.0,
-                    sample_std if np.isfinite(sample_std) else 0.0,
+            dk.data["labels_mean"][label_col], dk.data["labels_std"][label_col] = stats
+
+    @staticmethod
+    def _preserve_best_trial_params_ownership(
+        write_file: TextIO,
+        existing_metadata: os.stat_result,
+        pair: str,
+    ) -> None:
+        """Preserve ownership and mode of an existing best-params file, best-effort."""
+        temporary_metadata = os.fstat(write_file.fileno())
+        if (
+            temporary_metadata.st_uid != existing_metadata.st_uid
+            or temporary_metadata.st_gid != existing_metadata.st_gid
+        ):
+            # Best-effort: a non-root process on a cross-uid bind
+            # mount lacks CAP_CHOWN; the previous in-place write
+            # never chowned, so a failure must not abort the save.
+            try:
+                os.fchown(
+                    write_file.fileno(),
+                    existing_metadata.st_uid
+                    if temporary_metadata.st_uid != existing_metadata.st_uid
+                    else -1,
+                    existing_metadata.st_gid
+                    if temporary_metadata.st_gid != existing_metadata.st_gid
+                    else -1,
                 )
-            dk.data["labels_mean"][label_col], dk.data["labels_std"][label_col] = (
-                f[0],
-                f[1],
-            )
+            except PermissionError as chown_error:
+                logger.debug(
+                    "Hyperopt [%s]: best params ownership preservation skipped: %r",
+                    pair,
+                    chown_error,
+                )
+        os.fchmod(
+            write_file.fileno(),
+            stat.S_IMODE(existing_metadata.st_mode),
+        )
 
     def get_state_info(self, pair: str) -> tuple[float, float, int]:
         """Read the live market side, unlevered profit ratio and candle duration.
@@ -2765,33 +2805,8 @@ class ReforceXY(BaseReinforcementLearningModel):
                     encoding="utf-8",
                 ) as write_file:
                     if existing_metadata is not None:
-                        temporary_metadata = os.fstat(write_file.fileno())
-                        if (
-                            temporary_metadata.st_uid != existing_metadata.st_uid
-                            or temporary_metadata.st_gid != existing_metadata.st_gid
-                        ):
-                            # Best-effort: a non-root process on a cross-uid bind
-                            # mount lacks CAP_CHOWN; the previous in-place write
-                            # never chowned, so a failure must not abort the save.
-                            try:
-                                os.fchown(
-                                    write_file.fileno(),
-                                    existing_metadata.st_uid
-                                    if temporary_metadata.st_uid != existing_metadata.st_uid
-                                    else -1,
-                                    existing_metadata.st_gid
-                                    if temporary_metadata.st_gid != existing_metadata.st_gid
-                                    else -1,
-                                )
-                            except PermissionError as chown_error:
-                                logger.debug(
-                                    "Hyperopt [%s]: best params ownership preservation skipped: %r",
-                                    pair,
-                                    chown_error,
-                                )
-                        os.fchmod(
-                            write_file.fileno(),
-                            stat.S_IMODE(existing_metadata.st_mode),
+                        ReforceXY._preserve_best_trial_params_ownership(
+                            write_file, existing_metadata, pair
                         )
                     json.dump(
                         {
