@@ -1896,15 +1896,16 @@ class RegressorSelectionTest(QaTestCase):
         for ctx, label, build, error, pattern in cases:
             with self.subTest(case=label):
                 n_objectives = 3 if label == "size" else 2
+                weights = build()
                 with self.assertRaisesRegex(error, pattern):
-                    QuickAdapterRegressorV3._validate_label_weights(build(), n_objectives, ctx=ctx)
+                    QuickAdapterRegressorV3._validate_label_weights(weights, n_objectives, ctx=ctx)
                 with self.assertLogs(LOGGER_NAME, "WARNING") as captured:
                     warned = QuickAdapterRegressorV3._validate_label_weights(
-                        build(), n_objectives, ctx=ctx, mode=WARN
+                        weights, n_objectives, ctx=ctx, mode=WARN
                     )
                 with self.assertNoLogs(LOGGER_NAME, "WARNING"):
                     silent = QuickAdapterRegressorV3._validate_label_weights(
-                        build(), n_objectives, ctx=ctx, mode=NONE
+                        weights, n_objectives, ctx=ctx, mode=NONE
                     )
                 np.testing.assert_allclose(
                     warned, np.full(n_objectives, 1.0 / n_objectives), rtol=DISTANCE_RTOL, atol=0.0
