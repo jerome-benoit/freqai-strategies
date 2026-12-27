@@ -478,6 +478,7 @@ class RegressorPredictionHistoryTest(QaTestCase):
         )
         dk = kitchen()
         dk.return_dataframe = dd.historic_predictions[PAIR].copy()
+        strategy_frame = self._strategy_frame()
 
         with (
             mock.patch.object(
@@ -488,7 +489,7 @@ class RegressorPredictionHistoryTest(QaTestCase):
             ),
             self.assertRaisesRegex(RuntimeError, "drawer unavailable"),
         ):
-            model.build_strategy_return_arrays(self._strategy_frame(), dk, PAIR, 0)
+            model.build_strategy_return_arrays(strategy_frame, dk, PAIR, 0)
 
         self.assertEqual(model._calibration_current_candles, {})
         self.assertEqual(
