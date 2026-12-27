@@ -1174,10 +1174,10 @@ class RegressorSelectionTest(QaTestCase):
                 self.assertIn("falling back to lowest trial number", captured.output[0])
 
     def test_a_distance_vector_that_does_not_cover_the_trials_is_refused(self):
+        candidates = trials(1, 2, 3)
+        distances = np.array([1.0, 2.0])
         with self.assertRaisesRegex(ValueError, "must match trials length"):
-            QuickAdapterRegressorV3._select_best_trial_by_distance(
-                trials(1, 2, 3), np.array([1.0, 2.0])
-            )
+            QuickAdapterRegressorV3._select_best_trial_by_distance(candidates, distances)
 
     # ------------------------------------------------------------------ cluster count
 
