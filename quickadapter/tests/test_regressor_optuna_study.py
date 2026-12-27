@@ -9,6 +9,7 @@ from unittest import mock
 
 import numpy as np
 import optuna
+import pandas as pd
 import Utils
 from EnumErrors import enum_error_message
 from optuna.distributions import FloatDistribution, IntDistribution
@@ -17,6 +18,8 @@ from qa_support import PAIR, QaTestCase, model_config, temporary_directory
 
 from quickadapter.user_data.freqaimodels.QuickAdapterRegressorV3 import (
     QuickAdapterRegressorV3,
+    _ValidationSplit,
+    hp_objective,
 )
 
 REGRESSOR = QuickAdapterRegressorV3
@@ -1114,6 +1117,45 @@ class RegressorOptunaStudyTest(QaTestCase):
                         {"schema_version": version}
                     )
                 )
+
+
+class HpObjectiveTest(QaTestCase):
+    def test_it_scores_the_validation_split_and_wires_it_into_the_fit(self):
+        features = pd.DataFrame({"a": [1.0, 2.0, 3.0], "b": [4.0, 5.0, 6.0]})
+        targets = pd.DataFrame({"&-s_close": [0.1, 0.2, 0.3]})
+        validation = _ValidationSplit(
+            features=pd.DataFrame({"a": [1.5], "b": [4.5]}),
+            labels=pd.DataFrame({"&-s_close": [0.15]}),
+            weights=np.array([1.0]),
+            size=0.5,
+        )
+        fitted = mock.MagicMock()
+        fitted.predict.return_value = np.array([[0.25]])
+        module = "quickadapter.user_data.freqaimodels.QuickAdapterRegressorV3"
+        with (
+            mock.patch(f"{module}.get_optuna_study_model_parameters", return_value={}),
+            mock.patch(f"{module}.fit_regressor", return_value=fitted) as fit_regressor,
+        ):
+            result = hp_objective(
+                trial=optuna.create_study().ask(),
+                regressor=Utils.DEFAULT_REGRESSOR,
+                X=features,
+                y=targets,
+                train_weights=np.array([1.0, 2.0, 3.0]),
+                validation=validation,
+                model_training_best_parameters={},
+                model_training_parameters={},
+                space_reduction=False,
+                space_fraction=1.0,
+            )
+
+        self.assertAlmostEqual(result, 0.1, delta=1e-6)
+        fit_regressor.assert_called_once()
+        eval_set = fit_regressor.call_args.kwargs["eval_set"]
+        pd.testing.assert_frame_equal(eval_set[0][0], validation.features)
+        pd.testing.assert_frame_equal(eval_set[0][1], validation.labels)
+        fitted.predict.assert_called_once()
+        pd.testing.assert_frame_equal(fitted.predict.call_args[0][0], validation.features)
 
 
 if __name__ == "__main__":
