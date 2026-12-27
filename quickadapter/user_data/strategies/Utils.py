@@ -248,7 +248,9 @@ def safe_divide(
     numerator_arr = np.asarray(numerator, dtype=float)
     denominator_arr = np.asarray(denominator, dtype=float)
     valid_mask = (
-        np.isfinite(numerator_arr) & np.isfinite(denominator_arr) & (denominator_arr != 0.0)
+        np.isfinite(numerator_arr)
+        & np.isfinite(denominator_arr)
+        & (denominator_arr != 0.0)  # NOSONAR exact zero guard against division
     )
     with np.errstate(divide="ignore", invalid="ignore"):
         result = np.divide(
@@ -362,7 +364,7 @@ class _EnumValidator:
     def __call__(self, value: Any) -> bool:
         return value in self.valid_values
 
-    def message(self, param: str) -> str:
+    def message(self, param: str) -> str:  # NOSONAR param required by validator interface
         return f"supported values are {', '.join(self.valid_values)}"
 
 
@@ -393,7 +395,7 @@ class _NumericValidator:
                 return False
         return True
 
-    def message(self, param: str) -> str:
+    def message(self, param: str) -> str:  # NOSONAR param required by validator interface
         parts = []
         if self.require_int:
             parts.append("must be an integer")
@@ -424,7 +426,7 @@ class _RangeValidator:
             return False
         return not (self.max_bound is not None and value[1] > self.max_bound)
 
-    def message(self, param: str) -> str:
+    def message(self, param: str) -> str:  # NOSONAR param required by validator interface
         if self.min_bound is not None and self.max_bound is not None:
             return f"must be (low, high) with {self.min_bound} <= low < high <= {self.max_bound}"
         return "must be (low, high) with low < high"
@@ -437,7 +439,7 @@ class _DictValidator:
     def __call__(self, value: Any) -> bool:
         return isinstance(value, dict)
 
-    def message(self, param: str) -> str:
+    def message(self, param: str) -> str:  # NOSONAR param required by validator interface
         return "must be a mapping"
 
 
@@ -446,7 +448,7 @@ class _BoolValidator:
     def __call__(self, value: Any) -> bool:
         return isinstance(value, bool)
 
-    def message(self, param: str) -> str:
+    def message(self, param: str) -> str:  # NOSONAR param required by validator interface
         return "must be a boolean"
 
 
@@ -2531,7 +2533,7 @@ def _gaussian_fill_weights(
         pivot_sigmas,
         strict=False,
     ):
-        if pivot_weight == 0.0:
+        if pivot_weight == 0.0:  # NOSONAR exact zero sentinel is intentional
             continue
         start = max(0, int(pivot) - support_radius)
         stop = min(n_values, int(pivot) + support_radius + 1)
@@ -2899,7 +2901,7 @@ def compute_label_weight_imputation_dependency_mask(
     release_index = -1
     if every_component_has_finite and first_finite_indices and min(first_finite_indices) >= 1:
         stable_length = min(first_finite_indices)
-        if bool(np.all(combined_weights[:stable_length] == 0.0)):
+        if bool(np.all(combined_weights[:stable_length] == 0.0)):  # NOSONAR zero sentinel
             leading_stable[:stable_length] = True
             release_index = max(first_finite_indices)
     return LabelWeightImputationMasks(dependency_mask, leading_stable, release_index)
@@ -5076,7 +5078,7 @@ def fit_regressor(
 
         _apply_verbosity_alias(model_training_parameters)
 
-        X_val = None
+        X_val = None  # NOSONAR sklearn X_val kwarg convention
         y_val = None
         if has_eval_set:
             X_val, y_val = eval_set[0]
@@ -5086,7 +5088,7 @@ def fit_regressor(
         if eval_weights is not None and len(eval_weights) > 0:
             sample_weight_val = eval_weights[0]
 
-        model = HistGradientBoostingRegressor(
+        model = HistGradientBoostingRegressor(  # NOSONAR learning_rate passed via **model_training_parameters
             early_stopping=early_stopping,
             scoring="neg_root_mean_squared_error",
             **model_training_parameters,
@@ -5095,9 +5097,9 @@ def fit_regressor(
             X=X,
             y=y.to_numpy().ravel(),
             sample_weight=train_weights,
-            X_val=X_val,
-            y_val=y_val,
-            sample_weight_val=sample_weight_val,
+            X_val=X_val,  # NOSONAR sklearn fit() accepts X_val
+            y_val=y_val,  # NOSONAR sklearn fit() accepts y_val
+            sample_weight_val=sample_weight_val,  # NOSONAR sklearn fit() accepts sample_weight_val
         )
     elif regressor == _REGRESSOR_SPECS.ngboost.name:
         from ngboost import NGBRegressor
@@ -5122,7 +5124,7 @@ def fit_regressor(
                 raise ValueError(message)
 
         X_val = None
-        Y_val = None
+        Y_val = None  # NOSONAR sklearn Y_val kwarg convention
         val_sample_weight = None
         if has_eval_set:
             X_val, Y_val = eval_set[0]
