@@ -66,8 +66,8 @@ class SuiteContractTest(unittest.TestCase):
             with self.subTest(module=src.name):
                 matches = [path for path in registered if path == src.resolve()]
                 self.assertEqual(
-                    1,
                     len(matches),
+                    1,
                     "a measured file under exactly one module name; a second registration is a "
                     "shadow copy carrying its own module state",
                 )
