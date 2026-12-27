@@ -1526,7 +1526,7 @@ class ReforceXY(BaseReinforcementLearningModel):
                 if list(expected) != list(actual):
                     raise ValueError(f"persisted {name} differ in names or order")
             if cached_model is None:
-                self._restore_replay(model, metadata, Path(previous["data_path"]), pair)
+                ReforceXY._restore_replay(model, metadata, Path(previous["data_path"]), pair)
             if cached_model is not None:
                 # SB3 archives preserve policy/optimizer state but exclude envs and loggers.
                 with BytesIO() as archive:
@@ -1538,7 +1538,7 @@ class ReforceXY(BaseReinforcementLearningModel):
                 if replay_buffer is not None and replay_buffer.size() > 0:
                     model.replay_buffer = copy.deepcopy(replay_buffer)
                 elif hasattr(model, "load_replay_buffer"):
-                    self._restore_replay(model, metadata, Path(previous["data_path"]), pair)
+                    ReforceXY._restore_replay(model, metadata, Path(previous["data_path"]), pair)
             state = model, copy.deepcopy(feature_pipeline)
         except Exception as exc:
             raise DependencyException(
@@ -1768,7 +1768,7 @@ class ReforceXY(BaseReinforcementLearningModel):
                     tensorboard_log=tensorboard_log_path,
                     **effective_params,
                 )
-            total_timesteps = self._align_model_budget(model, total_timesteps)
+            total_timesteps = ReforceXY._align_model_budget(model, total_timesteps)
 
             eval_freq = self.get_eval_freq(total_timesteps, model_params=effective_params)
             callbacks = self.get_callbacks(self.eval_env, eval_freq, str(dk.data_path))
@@ -1874,7 +1874,7 @@ class ReforceXY(BaseReinforcementLearningModel):
             raw_label = pred_df.get(label_col)
             if raw_label is None:
                 continue
-            stats = self._label_finite_stats(raw_label)
+            stats = ReforceXY._label_finite_stats(raw_label)
             if stats is None:
                 continue
             dk.data["labels_mean"][label_col], dk.data["labels_std"][label_col] = stats
@@ -2787,7 +2787,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         temporary_path: Path | None = None
         try:
             with self._locked_best_trial_params(best_trial_params_path, exclusive=True):
-                self._reject_best_trial_params_symlink(best_trial_params_path)
+                ReforceXY._reject_best_trial_params_symlink(best_trial_params_path)
                 try:
                     existing_metadata = best_trial_params_path.stat()
                 except FileNotFoundError:
@@ -2849,7 +2849,7 @@ class ReforceXY(BaseReinforcementLearningModel):
             return None
         malformed = False
         with self._locked_best_trial_params(best_trial_params_path, exclusive=False):
-            self._reject_best_trial_params_symlink(best_trial_params_path)
+            ReforceXY._reject_best_trial_params_symlink(best_trial_params_path)
             if not best_trial_params_path.is_file():
                 return None
             logger.info(
@@ -2864,14 +2864,14 @@ class ReforceXY(BaseReinforcementLearningModel):
                 malformed = True
         if malformed:
             with self._locked_best_trial_params(best_trial_params_path, exclusive=True):
-                self._reject_best_trial_params_symlink(best_trial_params_path)
+                ReforceXY._reject_best_trial_params_symlink(best_trial_params_path)
                 if not best_trial_params_path.is_file():
                     return None
                 try:
                     with best_trial_params_path.open("r", encoding="utf-8") as read_file:
                         best_trial_params = json.load(read_file)
                 except (json.JSONDecodeError, UnicodeDecodeError) as decode_error:
-                    quarantined = self._quarantine_corrupt_best_trial_params(
+                    quarantined = ReforceXY._quarantine_corrupt_best_trial_params(
                         best_trial_params_path, pair, decode_error
                     )
                     if quarantined is None:
@@ -3089,7 +3089,7 @@ class ReforceXY(BaseReinforcementLearningModel):
                 tensorboard_log=tensorboard_log_path,
                 **params,
             )
-            total_timesteps = self._align_model_budget(model, total_timesteps)
+            total_timesteps = ReforceXY._align_model_budget(model, total_timesteps)
             off_policy = hasattr(model, "replay_buffer")
             if off_policy and model.learning_starts >= total_timesteps:
                 raise TrialPruned(

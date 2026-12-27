@@ -498,8 +498,8 @@ class LabelTransformer(BaseTransform):
             state.robust_scaler.fit(values.reshape(-1, 1))
             return
         if method == STANDARDIZATION_TYPES[3]:  # mmad
-            state.median = self._median(values)
-            mad = self._median(np.abs(values - state.median))
+            state.median = LabelTransformer._median(values)
+            mad = LabelTransformer._median(np.abs(values - state.median))
             state.mad = mad if np.isfinite(mad) and not np.isclose(mad, 0.0) else 1.0
             return
         if method == STANDARDIZATION_TYPES[4]:  # power_yj
