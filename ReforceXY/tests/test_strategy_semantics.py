@@ -188,7 +188,7 @@ class LeverageTest(QaTestCase):
         strategy = self._strategy(float("nan"))
         with self.assertLogs(RLAgentStrategy.__module__, level="WARNING") as logs:
             for _ in range(3):
-                self.assertEqual(strategy.leverage(**self._arguments()), 2.0)
+                self.assertEqual(2.0, strategy.leverage(**self._arguments()))
             self.assertEqual(len(logs.records), 1)
             strategy.config["leverage"] = float("inf")
             self.assertEqual(strategy.leverage(**self._arguments()), 2.0)
