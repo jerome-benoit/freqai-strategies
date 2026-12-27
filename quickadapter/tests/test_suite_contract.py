@@ -52,7 +52,7 @@ class SuiteContractTest(QaTestCase):
         for src, expected in zip(_SOURCES, PRODUCTION_NAMES, strict=True):
             with self.subTest(module=src.name):
                 self.assertEqual(
-                    [expected], [name for name, path in registered if path == src.resolve()]
+                    [name for name, path in registered if path == src.resolve()], [expected]
                 )
 
     def test_no_package_marker_under_quickadapter(self):
