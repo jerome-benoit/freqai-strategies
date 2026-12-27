@@ -189,30 +189,30 @@ class LeverageTest(QaTestCase):
         with self.assertLogs(RLAgentStrategy.__module__, level="WARNING") as logs:
             for _ in range(3):
                 self.assertEqual(2.0, strategy.leverage(**self._arguments()))
-            self.assertEqual(len(logs.records), 1)
+            self.assertEqual(1, len(logs.records))
             strategy.config["leverage"] = float("inf")
-            self.assertEqual(strategy.leverage(**self._arguments()), 2.0)
-            self.assertEqual(len(logs.records), 2)
+            self.assertEqual(2.0, strategy.leverage(**self._arguments()))
+            self.assertEqual(2, len(logs.records))
             strategy.config["leverage"] = 0.5
             for _ in range(2):
-                self.assertEqual(strategy.leverage(**self._arguments()), 1.0)
-            self.assertEqual(len(logs.records), 3)
+                self.assertEqual(1.0, strategy.leverage(**self._arguments()))
+            self.assertEqual(3, len(logs.records))
             strategy.config["leverage"] = 2.5
-            self.assertEqual(strategy.leverage(**self._arguments()), 2.5)
+            self.assertEqual(2.5, strategy.leverage(**self._arguments()))
             strategy.config["leverage"] = float("nan")
-            self.assertEqual(strategy.leverage(**self._arguments()), 2.0)
-            self.assertEqual(len(logs.records), 4)
+            self.assertEqual(2.0, strategy.leverage(**self._arguments()))
+            self.assertEqual(4, len(logs.records))
 
     def test_missing_configuration_resets_warning_deduplication(self):
         strategy = self._strategy("invalid")
         with self.assertLogs(RLAgentStrategy.__module__, level="WARNING") as logs:
-            self.assertEqual(strategy.leverage(**self._arguments()), 2.0)
+            self.assertEqual(2.0, strategy.leverage(**self._arguments()))
             strategy.config.clear()
-            self.assertEqual(strategy.leverage(**self._arguments()), 2.0)
-            self.assertEqual(len(logs.records), 1)
+            self.assertEqual(2.0, strategy.leverage(**self._arguments()))
+            self.assertEqual(1, len(logs.records))
             strategy.config["leverage"] = "invalid"
-            self.assertEqual(strategy.leverage(**self._arguments()), 2.0)
-            self.assertEqual(len(logs.records), 2)
+            self.assertEqual(2.0, strategy.leverage(**self._arguments()))
+            self.assertEqual(2, len(logs.records))
 
 
 class EntrySignalTest(QaTestCase):
