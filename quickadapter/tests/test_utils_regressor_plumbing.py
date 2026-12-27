@@ -231,8 +231,9 @@ class UtilsRegressorPlumbingTest(QaTestCase):
         )
 
     def test_a_refit_rejects_an_unknown_regressor_with_the_canonical_enum_error(self):
+        model = _CatBoostModel(1)
         with self.assertRaises(ValueError) as caught:
-            get_refit_model_training_parameters("randomforest", _CatBoostModel(1), {})
+            get_refit_model_training_parameters("randomforest", model, {})
 
         self.assertEqual(
             str(caught.exception),
