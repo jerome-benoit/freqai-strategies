@@ -142,6 +142,45 @@ class RewardContractsTest(QaTestCase):
         self.assertTrue(math.isclose(actual, expected, rel_tol=1e-4, abs_tol=0.0))
         self.assertEqual(env._compute_time_attenuation_coefficient(1e18, params), 0.0)
 
+    def test_every_attenuation_mode_reaches_its_kernel(self):
+        env = self.env()
+        ratio = 3.0
+        cases = (
+            ("sqrt", "sqrt", {}, 1.0 / math.sqrt(4.0)),
+            ("half_life", "half_life", {"exit_half_life": 2.0}, math.pow(2.0, -1.5)),
+            ("half_life_zero_guard", "half_life", {"exit_half_life": 0.0}, 1.0),
+        )
+        for label, mode, extra, expected in cases:
+            with self.subTest(label=label):
+                params = {"exit_attenuation_mode": mode, "exit_plateau": False, **extra}
+                self.assertAlmostEqual(
+                    env._compute_time_attenuation_coefficient(ratio, params), expected
+                )
+
+    def test_invalid_or_failing_attenuation_parameters_fall_back_to_linear(self):
+        env = self.env()
+        ratio = 3.0
+        # The default slope is 1.0, so every fallback yields K(3) = 1 / (1 + 3) = 0.25.
+        cases = (
+            {"exit_attenuation_mode": "bogus", "exit_plateau": False},
+            {
+                "exit_attenuation_mode": "linear",
+                "exit_linear_slope": -1.0,
+                "exit_plateau": False,
+            },
+            {"exit_attenuation_mode": "power", "exit_plateau": False},
+            {
+                "exit_attenuation_mode": "half_life",
+                "exit_half_life": "abc",
+                "exit_plateau": False,
+            },
+        )
+        for params in cases:
+            with self.subTest(params=params):
+                self.assertAlmostEqual(
+                    env._compute_time_attenuation_coefficient(ratio, params), 0.25
+                )
+
     def test_native_evaluation_preserves_base_ranking_without_losing_training_shaping(self):
         for ratio in (0.4, 1e16):
             for stacking in (0, 2):
