@@ -1552,6 +1552,51 @@ class ReforceXY(BaseReinforcementLearningModel):
         )
         return state
 
+    def _transform_split(
+        self,
+        split: str,
+        data_dictionary: dict[str, Any],
+        dk: FreqaiDataKitchen,
+        deployment_state: tuple[Any, Pipeline] | None,
+    ) -> tuple[pd.DataFrame, pd.DataFrame, NDArray[np.float64]]:
+        """Fit or apply the feature pipeline on one split, preserving row alignment."""
+        features = data_dictionary[f"{split}_features"]
+        labels = data_dictionary[f"{split}_labels"]
+        weights = data_dictionary[f"{split}_weights"]
+        transform = (
+            dk.feature_pipeline.fit_transform
+            if split == "train" and deployment_state is None
+            else dk.feature_pipeline.transform
+        )
+        transformed, transformed_labels, transformed_weights = transform(
+            features.copy(), labels.copy(), weights.copy()
+        )
+        transformed = cast("pd.DataFrame", transformed)
+        transformed_labels = cast("pd.DataFrame", transformed_labels)
+        transformed_weights = cast("NDArray[np.float64]", np.asarray(transformed_weights))
+        if len(transformed) != len(features) or len(transformed_weights) != len(features):
+            raise DependencyException(
+                f"Training [{dk.pair}]: RL preprocessing must preserve chronological rows "
+                "and their alignment with raw prices."
+            )
+        # DataSieve reconstructs frames with RangeIndex while retaining row order.
+        transformed.index = features.index
+        transformed_labels.index = labels.index
+        return transformed, transformed_labels, transformed_weights
+
+    def _augment_train_features(
+        self, transformed: pd.DataFrame, dk: FreqaiDataKitchen
+    ) -> pd.DataFrame:
+        """Fit the noise augmentation step on the training split, when deploying."""
+        # Noise.transform is a no-op; only augmentation may be fitted.
+        for name, transformer in dk.feature_pipeline.steps:
+            if name == "noise":
+                noisy, _, _, _ = transformer.fit_transform(transformed.to_numpy(copy=True))
+                transformed = pd.DataFrame(
+                    noisy, columns=transformed.columns, index=transformed.index
+                )
+        return transformed
+
     def _apply_training_pipeline(
         self,
         data_dictionary: dict[str, Any],
@@ -1567,37 +1612,13 @@ class ReforceXY(BaseReinforcementLearningModel):
         )
         for split in ("train", "test"):
             features = data_dictionary[f"{split}_features"]
-            labels = data_dictionary[f"{split}_labels"]
-            weights = data_dictionary[f"{split}_weights"]
             if split == "test" and features.empty:
                 continue
-            transform = (
-                dk.feature_pipeline.fit_transform
-                if split == "train" and deployment_state is None
-                else dk.feature_pipeline.transform
+            transformed, transformed_labels, transformed_weights = self._transform_split(
+                split, data_dictionary, dk, deployment_state
             )
-            transformed, transformed_labels, transformed_weights = transform(
-                features.copy(), labels.copy(), weights.copy()
-            )
-            transformed = cast("pd.DataFrame", transformed)
-            transformed_labels = cast("pd.DataFrame", transformed_labels)
-            transformed_weights = cast("NDArray[np.float64]", np.asarray(transformed_weights))
-            if len(transformed) != len(features) or len(transformed_weights) != len(features):
-                raise DependencyException(
-                    f"Training [{dk.pair}]: RL preprocessing must preserve chronological rows "
-                    "and their alignment with raw prices."
-                )
-            # DataSieve reconstructs frames with RangeIndex while retaining row order.
-            transformed.index = features.index
-            transformed_labels.index = labels.index
             if split == "train" and deployment_state is not None:
-                # Noise.transform is a no-op; only augmentation may be fitted.
-                for name, transformer in dk.feature_pipeline.steps:
-                    if name == "noise":
-                        noisy, _, _, _ = transformer.fit_transform(transformed.to_numpy(copy=True))
-                        transformed = pd.DataFrame(
-                            noisy, columns=transformed.columns, index=transformed.index
-                        )
+                transformed = self._augment_train_features(transformed, dk)
             dd[f"{split}_features"] = transformed
             dd[f"{split}_labels"] = transformed_labels
             dd[f"{split}_weights"] = transformed_weights
@@ -5256,6 +5277,126 @@ class MaskableTrialEvalCallback(MaskableEvalCallback):
         self.eval_idx = 0
         self.is_pruned = False
 
+    def _finite_last_mean_reward(self) -> float | None:
+        """Read the trial's last mean reward, pruning on invalid or non-finite values."""
+        try:
+            last_mean_reward = float(getattr(self, "last_mean_reward", np.nan))
+        except Exception as e:
+            logger.warning(
+                "Hyperopt [%s]: trial #%d invalid last_mean_reward (eval_idx=%s, timesteps=%s): %r",
+                self.trial.study.study_name,
+                self.trial.number,
+                self.eval_idx,
+                self.num_timesteps,
+                e,
+                exc_info=True,
+            )
+            self.is_pruned = True
+            return None
+
+        if not np.isfinite(last_mean_reward):
+            logger.warning(
+                "Hyperopt [%s]: trial #%d non-finite last_mean_reward (eval_idx=%s, timesteps=%s)",
+                self.trial.study.study_name,
+                self.trial.number,
+                self.eval_idx,
+                self.num_timesteps,
+            )
+            self.is_pruned = True
+            return None
+        return last_mean_reward
+
+    def _report_trial_metrics(self, last_mean_reward: float) -> bool:
+        """Report the evaluation reward to the Optuna trial; False when the report fails."""
+        try:
+            self.trial.report(last_mean_reward, self.num_timesteps)
+        except Exception as e:
+            logger.warning(
+                "Hyperopt [%s]: trial #%d trial.report failed (eval_idx=%s, timesteps=%s): %r",
+                self.trial.study.study_name,
+                self.trial.number,
+                self.eval_idx,
+                self.num_timesteps,
+                e,
+                exc_info=True,
+            )
+            self.is_pruned = True
+            return False
+        return True
+
+    def _record_eval_metrics(self, last_mean_reward: float) -> None:
+        """Record evaluation scalars to the SB3 logger; failures never abort training."""
+        try:
+            best_mean_reward = float(getattr(self, "best_mean_reward", np.nan))
+        except Exception as e:
+            logger.warning(
+                "Hyperopt [%s]: trial #%d invalid best_mean_reward (eval_idx=%s, timesteps=%s): %r",
+                self.trial.study.study_name,
+                self.trial.number,
+                self.eval_idx,
+                self.num_timesteps,
+                e,
+                exc_info=True,
+            )
+            best_mean_reward = np.nan
+
+        try:
+            logger_exclude = ("stdout", "log", "json", "csv")
+            self.logger.record("eval/idx", self.eval_idx, exclude=logger_exclude)
+            self.logger.record("eval/num_timesteps", self.num_timesteps, exclude=logger_exclude)
+            self.logger.record("eval/last_mean_reward", last_mean_reward, exclude=logger_exclude)
+            if np.isfinite(best_mean_reward):
+                self.logger.record(
+                    "eval/best_mean_reward",
+                    best_mean_reward,
+                    exclude=logger_exclude,
+                )
+            else:
+                logger.warning(
+                    "Hyperopt [%s]: trial #%d non-finite best_mean_reward (eval_idx=%s, timesteps=%s)",
+                    self.trial.study.study_name,
+                    self.trial.number,
+                    self.eval_idx,
+                    self.num_timesteps,
+                )
+        except Exception as e:
+            logger.exception(
+                "Hyperopt [%s]: trial #%d logger.record failed (eval_idx=%s, timesteps=%s): %r",
+                self.trial.study.study_name,
+                self.trial.number,
+                self.eval_idx,
+                self.num_timesteps,
+                e,
+            )
+
+    def _check_trial_pruning(self, last_mean_reward: float) -> bool:
+        """Ask the Optuna trial whether to prune; False when pruned or the check fails."""
+        try:
+            if self.trial.should_prune():
+                logger.info(
+                    "Hyperopt [%s]: trial #%d pruned (eval_idx=%s, timesteps=%s, score=%.5f)",
+                    self.trial.study.study_name,
+                    self.trial.number,
+                    self.eval_idx,
+                    self.num_timesteps,
+                    last_mean_reward,
+                )
+                self.is_pruned = True
+                return False
+        except Exception as e:
+            logger.warning(
+                "Hyperopt [%s]: trial #%d should_prune failed (eval_idx=%s, timesteps=%s): %r",
+                self.trial.study.study_name,
+                self.trial.number,
+                self.eval_idx,
+                self.num_timesteps,
+                e,
+                exc_info=True,
+            )
+            self.is_pruned = True
+            return False
+        return True
+
     def _on_step(self) -> bool:
         if self.is_pruned:
             return False
@@ -5266,116 +5407,13 @@ class MaskableTrialEvalCallback(MaskableEvalCallback):
 
         if self.eval_freq > 0 and self.n_calls % self.eval_freq == 0:
             self.eval_idx += 1
-
-            try:
-                last_mean_reward = float(getattr(self, "last_mean_reward", np.nan))
-            except Exception as e:
-                logger.warning(
-                    "Hyperopt [%s]: trial #%d invalid last_mean_reward (eval_idx=%s, timesteps=%s): %r",
-                    self.trial.study.study_name,
-                    self.trial.number,
-                    self.eval_idx,
-                    self.num_timesteps,
-                    e,
-                    exc_info=True,
-                )
-                self.is_pruned = True
+            last_mean_reward = self._finite_last_mean_reward()
+            if last_mean_reward is None:
                 return False
-
-            if not np.isfinite(last_mean_reward):
-                logger.warning(
-                    "Hyperopt [%s]: trial #%d non-finite last_mean_reward (eval_idx=%s, timesteps=%s)",
-                    self.trial.study.study_name,
-                    self.trial.number,
-                    self.eval_idx,
-                    self.num_timesteps,
-                )
-                self.is_pruned = True
+            if not self._report_trial_metrics(last_mean_reward):
                 return False
-
-            try:
-                self.trial.report(last_mean_reward, self.num_timesteps)
-            except Exception as e:
-                logger.warning(
-                    "Hyperopt [%s]: trial #%d trial.report failed (eval_idx=%s, timesteps=%s): %r",
-                    self.trial.study.study_name,
-                    self.trial.number,
-                    self.eval_idx,
-                    self.num_timesteps,
-                    e,
-                    exc_info=True,
-                )
-                self.is_pruned = True
-                return False
-
-            try:
-                best_mean_reward = float(getattr(self, "best_mean_reward", np.nan))
-            except Exception as e:
-                logger.warning(
-                    "Hyperopt [%s]: trial #%d invalid best_mean_reward (eval_idx=%s, timesteps=%s): %r",
-                    self.trial.study.study_name,
-                    self.trial.number,
-                    self.eval_idx,
-                    self.num_timesteps,
-                    e,
-                    exc_info=True,
-                )
-                best_mean_reward = np.nan
-
-            try:
-                logger_exclude = ("stdout", "log", "json", "csv")
-                self.logger.record("eval/idx", self.eval_idx, exclude=logger_exclude)
-                self.logger.record("eval/num_timesteps", self.num_timesteps, exclude=logger_exclude)
-                self.logger.record(
-                    "eval/last_mean_reward", last_mean_reward, exclude=logger_exclude
-                )
-                if np.isfinite(best_mean_reward):
-                    self.logger.record(
-                        "eval/best_mean_reward",
-                        best_mean_reward,
-                        exclude=logger_exclude,
-                    )
-                else:
-                    logger.warning(
-                        "Hyperopt [%s]: trial #%d non-finite best_mean_reward (eval_idx=%s, timesteps=%s)",
-                        self.trial.study.study_name,
-                        self.trial.number,
-                        self.eval_idx,
-                        self.num_timesteps,
-                    )
-            except Exception as e:
-                logger.exception(
-                    "Hyperopt [%s]: trial #%d logger.record failed (eval_idx=%s, timesteps=%s): %r",
-                    self.trial.study.study_name,
-                    self.trial.number,
-                    self.eval_idx,
-                    self.num_timesteps,
-                    e,
-                )
-
-            try:
-                if self.trial.should_prune():
-                    logger.info(
-                        "Hyperopt [%s]: trial #%d pruned (eval_idx=%s, timesteps=%s, score=%.5f)",
-                        self.trial.study.study_name,
-                        self.trial.number,
-                        self.eval_idx,
-                        self.num_timesteps,
-                        last_mean_reward,
-                    )
-                    self.is_pruned = True
-                    return False
-            except Exception as e:
-                logger.warning(
-                    "Hyperopt [%s]: trial #%d should_prune failed (eval_idx=%s, timesteps=%s): %r",
-                    self.trial.study.study_name,
-                    self.trial.number,
-                    self.eval_idx,
-                    self.num_timesteps,
-                    e,
-                    exc_info=True,
-                )
-                self.is_pruned = True
+            self._record_eval_metrics(last_mean_reward)
+            if not self._check_trial_pruning(last_mean_reward):
                 return False
         return True
 
