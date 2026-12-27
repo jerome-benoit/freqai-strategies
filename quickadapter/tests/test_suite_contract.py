@@ -60,8 +60,8 @@ class SuiteContractTest(QaTestCase):
             path.relative_to(QUICKADAPTER).as_posix() for path in QUICKADAPTER.rglob("__init__.py")
         )
         self.assertEqual(
-            [],
             markers,
+            [],
             "a package marker makes the start directory a package, so the test modules lose "
             "top-level status and `from qa_support import ...` fails under -t discovery",
         )
