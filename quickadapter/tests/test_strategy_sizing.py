@@ -146,10 +146,12 @@ class DistanceTest(QaTestCase):
         for fraction in (-0.1, 1.1):
             with self.subTest(fraction=fraction):
                 model = strategy()
+                price_frame = frame()
+                trade_spec = trade()
                 with self.assertRaisesRegex(ValueError, "must be in range"):
-                    model.get_stoploss_distance(frame(), trade(), 100.0, fraction)
+                    model.get_stoploss_distance(price_frame, trade_spec, 100.0, fraction)
                 with self.assertRaisesRegex(ValueError, "must be in range"):
-                    model.get_take_profit_distance(frame(), trade(), fraction)
+                    model.get_take_profit_distance(price_frame, trade_spec, fraction)
 
     def test_both_distances_accept_the_closed_unit_interval(self):
         # BOTH helpers. This case only called the stoploss one, so the take-profit path's
