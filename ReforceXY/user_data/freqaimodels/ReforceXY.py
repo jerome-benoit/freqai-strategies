@@ -3602,6 +3602,13 @@ class MyRLEnv(Base5ActionRLEnv):
         )
         return math.tanh(x)
 
+    def _clamped_exit_potential_decay(self) -> float:
+        """Clamp the configured exit-potential decay to [0, 1], defaulting to 0."""
+        decay = self._exit_potential_decay
+        if not np.isfinite(decay) or decay < 0.0:
+            return 0.0
+        return min(decay, 1.0)
+
     def _compute_exit_potential(self, prev_potential: float, gamma: float) -> float:
         """Compute next potential Φ(s') for exit transitions based on exit potential mode.
 
@@ -3613,12 +3620,7 @@ class MyRLEnv(Base5ActionRLEnv):
             return 0.0
         # "progressive_release"
         if mode == ReforceXY._EXIT_POTENTIAL_MODES[2]:
-            decay = self._exit_potential_decay
-            if not np.isfinite(decay) or decay < 0.0:
-                decay = 0.0
-            if decay > 1.0:
-                decay = 1.0
-            next_potential = prev_potential * (1.0 - decay)
+            next_potential = prev_potential * (1.0 - self._clamped_exit_potential_decay())
         # "spike_cancel"
         elif mode == ReforceXY._EXIT_POTENTIAL_MODES[3]:
             if gamma <= 0.0 or not np.isfinite(gamma):
@@ -3842,6 +3844,39 @@ class MyRLEnv(Base5ActionRLEnv):
         self._last_exit_reward = 0.0
         return observation, history
 
+    def _exit_attenuation_sqrt(self, dr: float, params: Mapping[str, Any]) -> float:
+        """Time attenuation for the "sqrt" mode: 1 / sqrt(1 + duration_ratio)."""
+        return 1.0 / math.sqrt(1.0 + dr)
+
+    def _exit_attenuation_linear(self, dr: float, params: Mapping[str, Any]) -> float:
+        """Time attenuation for the "linear" mode: 1 / (1 + slope * duration_ratio)."""
+        slope = float(params.get("exit_linear_slope", ReforceXY.DEFAULT_EXIT_LINEAR_SLOPE))
+        if slope < 0.0:
+            logger.warning(
+                "PBRS [%s]: exit_linear_slope=%.2f invalid; defaulting to 1.0",
+                self.id,
+                slope,
+            )
+            slope = 1.0
+        return 1.0 / (1.0 + slope * dr)
+
+    def _exit_attenuation_power(self, dr: float, params: Mapping[str, Any]) -> float:
+        """Time attenuation for the "power" mode: (1 + duration_ratio) raised to -alpha."""
+        tau = params.get("exit_power_tau")
+        if isinstance(tau, (int, float, np.integer, np.floating)):
+            tau = float(tau)
+            alpha = -math.log(tau) / ReforceXY._LOG_2 if 0.0 < tau <= 1.0 else 1.0
+        else:
+            alpha = 1.0
+        return math.pow(1.0 + dr, -alpha)
+
+    def _exit_attenuation_half_life(self, dr: float, params: Mapping[str, Any]) -> float:
+        """Time attenuation for the "half_life" mode: 2 raised to -duration_ratio / half_life."""
+        hl = float(params.get("exit_half_life", ReforceXY.DEFAULT_EXIT_HALF_LIFE))
+        if np.isclose(hl, 0.0) or hl < 0.0:
+            return 1.0
+        return math.pow(2.0, -dr / hl)
+
     def _compute_time_attenuation_coefficient(
         self,
         duration_ratio: float,
@@ -3873,40 +3908,11 @@ class MyRLEnv(Base5ActionRLEnv):
             )
             exit_plateau_grace = 0.0
 
-        def _sqrt(dr: float, p: Mapping[str, Any]) -> float:
-            return 1.0 / math.sqrt(1.0 + dr)
-
-        def _linear(dr: float, p: Mapping[str, Any]) -> float:
-            slope = float(p.get("exit_linear_slope", ReforceXY.DEFAULT_EXIT_LINEAR_SLOPE))
-            if slope < 0.0:
-                logger.warning(
-                    "PBRS [%s]: exit_linear_slope=%.2f invalid; defaulting to 1.0",
-                    self.id,
-                    slope,
-                )
-                slope = 1.0
-            return 1.0 / (1.0 + slope * dr)
-
-        def _power(dr: float, p: Mapping[str, Any]) -> float:
-            tau = p.get("exit_power_tau")
-            if isinstance(tau, (int, float, np.integer, np.floating)):
-                tau = float(tau)
-                alpha = -math.log(tau) / ReforceXY._LOG_2 if 0.0 < tau <= 1.0 else 1.0
-            else:
-                alpha = 1.0
-            return math.pow(1.0 + dr, -alpha)
-
-        def _half_life(dr: float, p: Mapping[str, Any]) -> float:
-            hl = float(p.get("exit_half_life", ReforceXY.DEFAULT_EXIT_HALF_LIFE))
-            if np.isclose(hl, 0.0) or hl < 0.0:
-                return 1.0
-            return math.pow(2.0, -dr / hl)
-
         strategies: dict[str, Callable[[float, Mapping[str, Any]], float]] = {
-            ReforceXY._EXIT_ATTENUATION_MODES[0]: _sqrt,
-            ReforceXY._EXIT_ATTENUATION_MODES[1]: _linear,
-            ReforceXY._EXIT_ATTENUATION_MODES[2]: _power,
-            ReforceXY._EXIT_ATTENUATION_MODES[3]: _half_life,
+            ReforceXY._EXIT_ATTENUATION_MODES[0]: self._exit_attenuation_sqrt,
+            ReforceXY._EXIT_ATTENUATION_MODES[1]: self._exit_attenuation_linear,
+            ReforceXY._EXIT_ATTENUATION_MODES[2]: self._exit_attenuation_power,
+            ReforceXY._EXIT_ATTENUATION_MODES[3]: self._exit_attenuation_half_life,
         }
 
         if exit_plateau:
@@ -3926,7 +3932,7 @@ class MyRLEnv(Base5ActionRLEnv):
                 ReforceXY._EXIT_ATTENUATION_MODES[1],  # "linear"
                 ", ".join(ReforceXY._EXIT_ATTENUATION_MODES),
             )
-            strategy_fn = _linear
+            strategy_fn = self._exit_attenuation_linear
 
         try:
             time_attenuation_coefficient = strategy_fn(effective_dr, model_reward_parameters)
@@ -3940,7 +3946,9 @@ class MyRLEnv(Base5ActionRLEnv):
                 effective_dr,
                 exc_info=True,
             )
-            time_attenuation_coefficient = _linear(effective_dr, model_reward_parameters)
+            time_attenuation_coefficient = self._exit_attenuation_linear(
+                effective_dr, model_reward_parameters
+            )
 
         return time_attenuation_coefficient
 
