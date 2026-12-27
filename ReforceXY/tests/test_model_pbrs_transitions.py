@@ -52,6 +52,28 @@ class PbrsTransitionsTest(QaTestCase):
         env.reset()
         return env
 
+    def test_entry_hold_shaping_without_hold_potential_zeroes_shaping(self):
+        env = self.env(
+            hold_potential_enabled=False,
+            exit_potential_mode="non_canonical",
+            entry_additive_enabled=True,
+        )
+        next_potential, reward_shaping, entry_additive = env._compute_entry_hold_shaping(
+            True,
+            Positions.Long,
+            1.5,
+            2.0,
+            0.25,
+            0.1,
+            0.5,
+            0.2,
+            0.0,
+            0.8,
+        )
+        self.assertEqual(next_potential, 0.0)
+        self.assertEqual(reward_shaping, 0.0)
+        self.assertNotEqual(entry_additive, 0.0)
+
     def test_analysis_matches_real_rewards_across_modes_and_parameter_boundaries(self):
         """Compare independent rewards on real fills, marks and terminal liquidation.
 
