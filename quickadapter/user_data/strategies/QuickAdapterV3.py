@@ -2294,8 +2294,8 @@ class QuickAdapterV3(IStrategy):
             if not is_finite_number(threshold_k):
                 return unmeasurable_history_ok
 
-            if (side == QuickAdapterV3._TRADE_LONG and not (close_k > threshold_k)) or (
-                side == QuickAdapterV3._TRADE_SHORT and not (close_k < threshold_k)
+            if (side == QuickAdapterV3._TRADE_LONG and not (close_k > threshold_k)) or (  # NOSONAR
+                side == QuickAdapterV3._TRADE_SHORT and not (close_k < threshold_k)  # NOSONAR
             ):
                 logger.debug(
                     f"[{pair}] Denied {trade_direction} {order}: "

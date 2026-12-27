@@ -718,7 +718,7 @@ class UtilsZigzagTest(QaTestCase):
         # A second case is run to completion inside this one, so the restore is observed
         # without depending on the order unittest happens to run the methods in.
         class RegisteringCase(QaTestCase):
-            def runTest(self):
+            def runTest(self):  # NOSONAR unittest runTest hook
                 register_label_generator(FAKE_LABEL_COLUMN, two_positional_recorder([]))
                 self.assertIn(FAKE_LABEL_COLUMN, _LABEL_GENERATORS)
 

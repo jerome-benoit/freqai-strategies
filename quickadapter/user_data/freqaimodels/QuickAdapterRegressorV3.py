@@ -3239,7 +3239,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             validation_features,
             train_labels,
             validation_labels,
-        ) = train_test_split(
+        ) = train_test_split(  # NOSONAR temporal split: shuffle=False is intentional
             data_dictionary["train_features"],
             data_dictionary["train_labels"],
             test_size=validation_size,
@@ -3792,7 +3792,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         X_test = data_dictionary.get("test_features")
         y_test = data_dictionary.get("test_labels")
         test_weights = data_dictionary.get("test_weights")
-        X_validation = data_dictionary.get("validation_features")
+        X_validation = data_dictionary.get("validation_features")  # NOSONAR ML naming
         y_validation = data_dictionary.get("validation_labels")
         validation_weights = data_dictionary.get("validation_weights")
         validation_size = self._get_validation_size()
