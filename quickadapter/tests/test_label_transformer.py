@@ -144,8 +144,9 @@ class LabelTransformerTest(QaTestCase):
 
     def test_transform_before_fit_names_the_forward_verb(self):
         fitted = transformer()
+        matrix = label_matrix()
         with self.assertRaises(RuntimeError) as caught:
-            fitted.transform(label_matrix())
+            fitted.transform(matrix)
         self.assertIn("must be fitted before transform", str(caught.exception))
 
     def test_inverse_transform_before_fit_names_the_inverse_verb(self):
