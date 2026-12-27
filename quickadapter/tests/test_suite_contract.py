@@ -52,7 +52,7 @@ class SuiteContractTest(QaTestCase):
         for src, expected in zip(_SOURCES, PRODUCTION_NAMES, strict=True):
             with self.subTest(module=src.name):
                 self.assertEqual(
-                    [expected], [name for name, path in registered if path == src.resolve()]
+                    [name for name, path in registered if path == src.resolve()], [expected]
                 )
 
     def test_no_package_marker_under_quickadapter(self):
@@ -60,8 +60,8 @@ class SuiteContractTest(QaTestCase):
             path.relative_to(QUICKADAPTER).as_posix() for path in QUICKADAPTER.rglob("__init__.py")
         )
         self.assertEqual(
-            [],
             markers,
+            [],
             "a package marker makes the start directory a package, so the test modules lose "
             "top-level status and `from qa_support import ...` fails under -t discovery",
         )
