@@ -66,8 +66,8 @@ class SuiteContractTest(unittest.TestCase):
             with self.subTest(module=src.name):
                 matches = [path for path in registered if path == src.resolve()]
                 self.assertEqual(
-                    1,
                     len(matches),
+                    1,
                     "a measured file under exactly one module name; a second registration is a "
                     "shadow copy carrying its own module state",
                 )
@@ -114,8 +114,8 @@ class SuiteContractTest(unittest.TestCase):
             path.relative_to(TESTS_ROOT).as_posix() for path in TESTS_ROOT.rglob("__init__.py")
         )
         self.assertEqual(
-            [],
             markers,
+            [],
             "a package marker makes the start directory a package, so the test modules lose "
             "top-level status and `from qa_support import ...` fails under discovery",
         )

@@ -1896,15 +1896,16 @@ class RegressorSelectionTest(QaTestCase):
         for ctx, label, build, error, pattern in cases:
             with self.subTest(case=label):
                 n_objectives = 3 if label == "size" else 2
+                weights = build()
                 with self.assertRaisesRegex(error, pattern):
-                    QuickAdapterRegressorV3._validate_label_weights(build(), n_objectives, ctx=ctx)
+                    QuickAdapterRegressorV3._validate_label_weights(weights, n_objectives, ctx=ctx)
                 with self.assertLogs(LOGGER_NAME, "WARNING") as captured:
                     warned = QuickAdapterRegressorV3._validate_label_weights(
-                        build(), n_objectives, ctx=ctx, mode=WARN
+                        weights, n_objectives, ctx=ctx, mode=WARN
                     )
                 with self.assertNoLogs(LOGGER_NAME, "WARNING"):
                     silent = QuickAdapterRegressorV3._validate_label_weights(
-                        build(), n_objectives, ctx=ctx, mode=NONE
+                        weights, n_objectives, ctx=ctx, mode=NONE
                     )
                 np.testing.assert_allclose(
                     warned, np.full(n_objectives, 1.0 / n_objectives), rtol=DISTANCE_RTOL, atol=0.0
@@ -2088,15 +2089,17 @@ class RegressorSelectionTest(QaTestCase):
 
     def test_the_weights_gate_can_be_turned_into_a_hard_failure(self):
         for metric in QuickAdapterRegressorV3._UNSUPPORTED_WEIGHTS_METRICS:
+            weights = np.array([0.5, 0.5])
+            reference = unique_rows(4)
             with (
                 self.subTest(metric=metric),
                 self.assertRaisesRegex(ValueError, "does not support custom weights"),
             ):
                 QuickAdapterRegressorV3._prepare_distance_kwargs(
                     metric,
-                    weights=np.array([0.5, 0.5]),
+                    weights=weights,
                     mode=RAISE,
-                    reference_matrix=unique_rows(4),
+                    reference_matrix=reference,
                 )
 
     def test_a_minkowski_p_reaches_cdist_only_when_it_validates(self):
