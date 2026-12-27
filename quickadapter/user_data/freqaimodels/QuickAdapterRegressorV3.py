@@ -2170,14 +2170,16 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
 
     def _capture_model_metric(self, dk: FreqaiDataKitchen, pair: str) -> None:
         """Capture the model's metadata before calibration rewrites its returned extras."""
-        identity = self._kitchen_model_identity(dk)
+        identity = QuickAdapterRegressorV3._kitchen_model_identity(dk)
         if self._metric_model_identity.get(pair) == identity:
             return
         self._metric_model_identity[pair] = identity
         self._session_fitted_pairs.discard(pair)
         extras = dk.data.get("extra_returns_per_train", {})
         self._loaded_holdout_rmse[pair] = (
-            self._coerce_holdout_rmse(extras["holdout_rmse"]) if "holdout_rmse" in extras else None
+            QuickAdapterRegressorV3._coerce_holdout_rmse(extras["holdout_rmse"])
+            if "holdout_rmse" in extras
+            else None
         )
 
     def _ensure_history_schema(self, dk: FreqaiDataKitchen, pair: str) -> None:
@@ -2510,7 +2512,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             model = (
                 load(coin, kitchen)
                 if kitchen.live
-                else self._load_deployment_artifact(drawer, coin, kitchen)
+                else QuickAdapterRegressorV3._load_deployment_artifact(drawer, coin, kitchen)
             )
             if model is not None and not kitchen.live:
                 drawer.model_dictionary[coin] = model
@@ -3054,7 +3056,9 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                     model = self.dd.load_data(pair, previous_dk)
                 else:
                     previous_dk.live = False
-                    model = self._load_deployment_artifact(self.dd, pair, previous_dk)
+                    model = QuickAdapterRegressorV3._load_deployment_artifact(
+                        self.dd, pair, previous_dk
+                    )
                 metadata = previous_dk.data
                 feature_pipeline = previous_dk.feature_pipeline
                 label_pipeline = previous_dk.label_pipeline
@@ -3866,7 +3870,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         else:
             self._holdout_rmse[dk.pair] = np.inf
         self._session_fitted_pairs.add(dk.pair)
-        self._metric_model_identity[dk.pair] = self._kitchen_model_identity(dk)
+        self._metric_model_identity[dk.pair] = QuickAdapterRegressorV3._kitchen_model_identity(dk)
         self._loaded_holdout_rmse[dk.pair] = self._holdout_rmse[dk.pair]
         dk.data["extra_returns_per_train"]["holdout_rmse"] = self._holdout_rmse[dk.pair]
         if validation_size != 0:
@@ -4257,8 +4261,8 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                 holdout_values = history.loc[produced, "holdout_rmse"]
                 if not holdout_values.empty:
                     current_holdout_rmse = holdout_values.iloc[-1]
-        dk.data["extra_returns_per_train"]["holdout_rmse"] = self._coerce_holdout_rmse(
-            current_holdout_rmse
+        dk.data["extra_returns_per_train"]["holdout_rmse"] = (
+            QuickAdapterRegressorV3._coerce_holdout_rmse(current_holdout_rmse)
         )
         if self.live:
             self._ensure_history_schema(dk, pair)
