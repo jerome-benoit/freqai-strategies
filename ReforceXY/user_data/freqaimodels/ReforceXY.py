@@ -3728,7 +3728,6 @@ class MyRLEnv(Base5ActionRLEnv):
         reward_shaping = 0.0
         entry_additive = 0.0
         exit_additive = 0.0
-        next_potential = prev_potential
 
         if is_entry or is_hold:
             if self._hold_potential_enabled:
@@ -4829,7 +4828,6 @@ class InfoMetricsCallback(TensorboardCallback):
                     key,
                     e,
                 )
-                pass
 
     def _on_training_start(self) -> None:
         lr = getattr(self.model, "learning_rate", None)
@@ -5192,7 +5190,6 @@ class RolloutPlotCallback(BaseCallback):
                     e,
                     exc_info=True,
                 )
-                pass
         return True
 
     def _on_step(self) -> bool:
