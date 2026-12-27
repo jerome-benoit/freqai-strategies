@@ -4253,8 +4253,6 @@ def _zigzag(
         lows_log = np.where(np.isfinite(lows) & (lows > 0.0), np.log(lows), np.nan)
     volumes = df.get("volume").to_numpy()
 
-    state: TrendDirection = TrendDirection.NEUTRAL
-
     pivots_indices: list[int] = []
     pivots_values_log: list[float] = []
     pivots_directions: list[TrendDirection] = []
