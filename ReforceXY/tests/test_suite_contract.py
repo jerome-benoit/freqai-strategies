@@ -134,8 +134,8 @@ class SuiteContractTest(unittest.TestCase):
                 if not issubclass(cls, QaTestCase):
                     offenders.add(f"{name}.{cls.__qualname__}")
         self.assertEqual(
-            [],
             sorted(offenders),
+            [],
             "every TestCase except SuiteContractTest must derive from QaTestCase, or the "
             "process globals it restores leak between tests",
         )
