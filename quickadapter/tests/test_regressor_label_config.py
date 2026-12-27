@@ -701,8 +701,9 @@ class RegressorLabelConfigTest(QaTestCase):
             "label_p_order": {"label_p_order": float("nan")},
         }
         for name, ft_params in cases.items():
+            regressor = label_regressor(ft_params=ft_params)
             with self.subTest(field=name), self.assertRaises(ValueError):
-                label_regressor(ft_params=ft_params)._optuna_label_selection_metadata()
+                regressor._optuna_label_selection_metadata()
 
     def test_optuna_create_sampler_maps_every_enum_to_its_sampler(self):
         model = label_regressor(_optuna_config=optuna_config())
