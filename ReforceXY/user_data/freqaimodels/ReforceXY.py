@@ -2912,6 +2912,29 @@ class ReforceXY(BaseReinforcementLearningModel):
             return None
         return best_trial_params["params"]
 
+    def _make_vec_env(
+        self,
+        env_fns: list[Callable[[], BaseEnvironment]],
+        multiprocessing_enabled: bool,
+        n_envs: int,
+    ) -> VecEnv:
+        if multiprocessing_enabled and n_envs > 1:
+            return SubprocVecEnv(env_fns, start_method="spawn")
+        return _make_dummy_vec_env(env_fns)
+
+    def _stack_and_monitor_envs(
+        self, train_env: VecEnv, eval_env: VecEnv | None
+    ) -> tuple[VecEnv, VecEnv | None]:
+        if bool(self.frame_stacking) and self.frame_stacking > 1:
+            train_env = VecFrameStack(train_env, n_stack=self.frame_stacking)
+            if eval_env is not None:
+                eval_env = VecFrameStack(eval_env, n_stack=self.frame_stacking)
+
+        train_env = _RewardVecMonitor(train_env)
+        if eval_env is not None:
+            eval_env = _RewardVecMonitor(_SelectionRewardVecEnv(eval_env))
+        return train_env, eval_env
+
     def _get_train_and_eval_environments(
         self,
         dk: FreqaiDataKitchen,
@@ -2964,25 +2987,12 @@ class ReforceXY(BaseReinforcementLearningModel):
 
         train_env = eval_env = None
         try:
-            if self.multiprocessing and self.n_envs > 1:
-                train_env = SubprocVecEnv(train_fns, start_method="spawn")
-            else:
-                train_env = _make_dummy_vec_env(train_fns)
+            train_env = self._make_vec_env(train_fns, self.multiprocessing, self.n_envs)
             eval_env = None
             if eval_fns:
-                if self.eval_multiprocessing and self.n_eval_envs > 1:
-                    eval_env = SubprocVecEnv(eval_fns, start_method="spawn")
-                else:
-                    eval_env = _make_dummy_vec_env(eval_fns)
+                eval_env = self._make_vec_env(eval_fns, self.eval_multiprocessing, self.n_eval_envs)
 
-            if bool(self.frame_stacking) and self.frame_stacking > 1:
-                train_env = VecFrameStack(train_env, n_stack=self.frame_stacking)
-                if eval_env is not None:
-                    eval_env = VecFrameStack(eval_env, n_stack=self.frame_stacking)
-
-            train_env = _RewardVecMonitor(train_env)
-            if eval_env is not None:
-                eval_env = _RewardVecMonitor(_SelectionRewardVecEnv(eval_env))
+            train_env, eval_env = self._stack_and_monitor_envs(train_env, eval_env)
 
             return train_env, eval_env
         except BaseException:
@@ -3695,6 +3705,102 @@ class MyRLEnv(Base5ActionRLEnv):
         """
         return hold_potential_enabled and not add_state_info
 
+    def _classify_transition(
+        self, previous_position: Positions, next_position: Positions
+    ) -> tuple[bool, bool, bool]:
+        """Classify a transition as entry, exit, hold, or neutral self-loop."""
+        is_entry = previous_position == Positions.Neutral and next_position in (
+            Positions.Long,
+            Positions.Short,
+        )
+        is_exit = (
+            previous_position in (Positions.Long, Positions.Short)
+            and next_position == Positions.Neutral
+        )
+        is_hold = previous_position in (
+            Positions.Long,
+            Positions.Short,
+        ) and next_position in (Positions.Long, Positions.Short)
+        return is_entry, is_exit, is_hold
+
+    def _reset_pbrs_state(self, prev_potential: float) -> tuple[float, float, float]:
+        logger.debug("PBRS [%s]: all PBRS features disabled, returning zeros", self.id)
+        self._last_prev_potential = float(prev_potential)
+        self._last_next_potential = float(prev_potential)
+        self._last_entry_additive = 0.0
+        self._last_exit_additive = 0.0
+        self._last_reward_shaping = 0.0
+        return 0.0, 0.0, 0.0
+
+    def _compute_entry_hold_shaping(
+        self,
+        is_entry: bool,
+        next_position: Positions,
+        next_pnl: float,
+        pnl_target: float,
+        next_duration_ratio: float,
+        hold_potential_scale: float,
+        entry_pnl: float,
+        entry_additive_scale: float,
+        prev_potential: float,
+        gamma: float,
+    ) -> tuple[float, float, float]:
+        """Return ``(next_potential, reward_shaping, entry_additive)`` for entry/hold."""
+        if self._hold_potential_enabled:
+            next_potential = self._compute_hold_potential(
+                next_position,
+                next_pnl,
+                pnl_target,
+                next_duration_ratio,
+                hold_potential_scale,
+            )
+            reward_shaping = gamma * next_potential - prev_potential
+        else:
+            next_potential = 0.0
+            reward_shaping = 0.0
+
+        entry_additive = 0.0
+        if is_entry and self._entry_additive_enabled and not self.is_pbrs_invariant_mode():
+            entry_additive = self._compute_entry_additive(
+                entry_pnl,
+                pnl_target,
+                0.0,
+                entry_additive_scale,
+            )
+            self._total_entry_additive += float(entry_additive)
+        return next_potential, reward_shaping, entry_additive
+
+    def _compute_exit_shaping(
+        self,
+        prev_potential: float,
+        gamma: float,
+        current_pnl: float,
+        pnl_target: float,
+        trade_duration: float,
+        max_trade_duration: float,
+        exit_additive_scale: float,
+    ) -> tuple[float, float, float]:
+        """Return ``(next_potential, reward_shaping, exit_additive)`` for exits."""
+        if (
+            self._exit_potential_mode == ReforceXY._EXIT_POTENTIAL_MODES[0]  # "canonical"
+        ) or (
+            self._exit_potential_mode == ReforceXY._EXIT_POTENTIAL_MODES[1]  # "non_canonical"
+        ):
+            next_potential = 0.0
+            reward_shaping = -prev_potential
+        else:
+            next_potential = self._compute_exit_potential(prev_potential, gamma)
+            reward_shaping = gamma * next_potential - prev_potential
+
+        exit_additive = 0.0
+        if self._exit_additive_enabled and not self.is_pbrs_invariant_mode():
+            duration_ratio = trade_duration / max(1, max_trade_duration)
+            exit_additive = self._compute_exit_additive(
+                current_pnl, pnl_target, duration_ratio, exit_additive_scale
+            )
+            self._total_exit_additive += float(exit_additive)
+        return next_potential, reward_shaping, exit_additive
+
     def _compute_pbrs_components(
         self,
         *,
@@ -3735,84 +3841,48 @@ class MyRLEnv(Base5ActionRLEnv):
         if not self._hold_potential_enabled and not (
             self._entry_additive_enabled or self._exit_additive_enabled
         ):
-            logger.debug("PBRS [%s]: all PBRS features disabled, returning zeros", self.id)
-            self._last_prev_potential = float(prev_potential)
-            self._last_next_potential = float(prev_potential)
-            self._last_entry_additive = 0.0
-            self._last_exit_additive = 0.0
-            self._last_reward_shaping = 0.0
-            return 0.0, 0.0, 0.0
+            return self._reset_pbrs_state(prev_potential)
 
         if max_trade_duration <= 0:
             next_duration_ratio = 0.0
         else:
             next_duration_ratio = next_trade_duration / max_trade_duration
 
-        is_entry = previous_position == Positions.Neutral and next_position in (
-            Positions.Long,
-            Positions.Short,
-        )
-        is_exit = (
-            previous_position in (Positions.Long, Positions.Short)
-            and next_position == Positions.Neutral
-        )
-        is_hold = previous_position in (
-            Positions.Long,
-            Positions.Short,
-        ) and next_position in (Positions.Long, Positions.Short)
+        is_entry, is_exit, is_hold = self._classify_transition(previous_position, next_position)
 
         gamma = self._potential_gamma
 
-        reward_shaping = 0.0
-        entry_additive = 0.0
-        exit_additive = 0.0
-
         if is_entry or is_hold:
-            if self._hold_potential_enabled:
-                next_potential = self._compute_hold_potential(
-                    next_position,
-                    next_pnl,
-                    pnl_target,
-                    next_duration_ratio,
-                    hold_potential_scale,
-                )
-                reward_shaping = gamma * next_potential - prev_potential
-            else:
-                next_potential = 0.0
-                reward_shaping = 0.0
-
-            if is_entry and self._entry_additive_enabled and not self.is_pbrs_invariant_mode():
-                entry_additive = self._compute_entry_additive(
-                    entry_pnl,
-                    pnl_target,
-                    0.0,
-                    entry_additive_scale,
-                )
-                self._total_entry_additive += float(entry_additive)
-
+            next_potential, reward_shaping, entry_additive = self._compute_entry_hold_shaping(
+                is_entry,
+                next_position,
+                next_pnl,
+                pnl_target,
+                next_duration_ratio,
+                hold_potential_scale,
+                entry_pnl,
+                entry_additive_scale,
+                prev_potential,
+                gamma,
+            )
+            exit_additive = 0.0
         elif is_exit:
-            if (
-                self._exit_potential_mode == ReforceXY._EXIT_POTENTIAL_MODES[0]  # "canonical"
-            ) or (
-                self._exit_potential_mode == ReforceXY._EXIT_POTENTIAL_MODES[1]  # "non_canonical"
-            ):
-                next_potential = 0.0
-                reward_shaping = -prev_potential
-            else:
-                next_potential = self._compute_exit_potential(prev_potential, gamma)
-                reward_shaping = gamma * next_potential - prev_potential
-
-            if self._exit_additive_enabled and not self.is_pbrs_invariant_mode():
-                duration_ratio = trade_duration / max(1, max_trade_duration)
-                exit_additive = self._compute_exit_additive(
-                    current_pnl, pnl_target, duration_ratio, exit_additive_scale
-                )
-                self._total_exit_additive += float(exit_additive)
-
+            next_potential, reward_shaping, exit_additive = self._compute_exit_shaping(
+                prev_potential,
+                gamma,
+                current_pnl,
+                pnl_target,
+                trade_duration,
+                max_trade_duration,
+                exit_additive_scale,
+            )
+            entry_additive = 0.0
         else:
             # Neutral self-loop
             next_potential = prev_potential
             reward_shaping = gamma * next_potential - prev_potential
+            entry_additive = 0.0
+            exit_additive = 0.0
 
         self._last_potential = float(next_potential)
         self._last_prev_potential = float(prev_potential)
