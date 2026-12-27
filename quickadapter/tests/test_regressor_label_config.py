@@ -174,7 +174,7 @@ class RegressorLabelConfigTest(QaTestCase):
                         if record.levelname == "WARNING"
                         and "label_horizon_candles" in record.getMessage()
                     ]
-                    self.assertEqual(2, len(horizon_warnings))
+                    self.assertEqual(len(horizon_warnings), 2)
                     messages = [record.getMessage() for record in startup.records]
                     for pair, horizon in zip(pairs, (7, 13, 7), strict=True):
                         pair_message = next(
