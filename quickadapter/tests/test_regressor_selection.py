@@ -2089,15 +2089,17 @@ class RegressorSelectionTest(QaTestCase):
 
     def test_the_weights_gate_can_be_turned_into_a_hard_failure(self):
         for metric in QuickAdapterRegressorV3._UNSUPPORTED_WEIGHTS_METRICS:
+            weights = np.array([0.5, 0.5])
+            reference = unique_rows(4)
             with (
                 self.subTest(metric=metric),
                 self.assertRaisesRegex(ValueError, "does not support custom weights"),
             ):
                 QuickAdapterRegressorV3._prepare_distance_kwargs(
                     metric,
-                    weights=np.array([0.5, 0.5]),
+                    weights=weights,
                     mode=RAISE,
-                    reference_matrix=unique_rows(4),
+                    reference_matrix=reference,
                 )
 
     def test_a_minkowski_p_reaches_cdist_only_when_it_validates(self):
