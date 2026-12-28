@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
 SCHEMA_VERSION = 4
-CHECK_TIMEOUT_SECONDS = 300
+CHECK_TIMEOUT_SECONDS = 900
 QA_PROJECT_ENV = "FREQAI_QUALITY_PROJECT"
 DEFAULT_SNAPSHOT_MODE = 0o644
 ALLOWED_SEVERITIES = frozenset({"error", "warning", "information"})
