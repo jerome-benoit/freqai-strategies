@@ -1790,6 +1790,33 @@ class ReforceXY(BaseReinforcementLearningModel):
                 )
         return None
 
+    def _resolve_model_params(
+        self,
+        dk: FreqaiDataKitchen,
+        total_timesteps: int,
+        prices_train: DataFrame,
+        prices_test: DataFrame,
+    ) -> dict[str, Any]:
+        """Resolve model params via hyperopt when enabled, falling back to defaults."""
+        if not self.hyperopt:
+            return self.get_model_params()
+        best_params = self.optimize(dk, total_timesteps, prices_train, prices_test)
+        if best_params is None:
+            logger.error(
+                "Hyperopt [%s]: optimization failed, using default model params",
+                dk.pair,
+            )
+            return self.get_model_params()
+        return best_params
+
+    def _teardown_after_training(self, model: Any) -> None:
+        """End the progress bar and close environments after fitting, however it ended."""
+        if self.progressbar_callback:
+            self.progressbar_callback.on_training_end()
+        self.close_envs()
+        if model is not None and hasattr(model, "env") and model.env is not None:
+            model.env.close()
+
     def fit(
         self,
         data_dictionary: dict[str, Any],
@@ -1832,17 +1859,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         )
 
         start_time = time.time()
-        if self.hyperopt:
-            best_params = self.optimize(dk, total_timesteps, prices_train, prices_test)
-            if best_params is None:
-                logger.error(
-                    "Hyperopt [%s]: optimization failed, using default model params",
-                    dk.pair,
-                )
-                best_params = self.get_model_params()
-            model_params = best_params
-        else:
-            model_params = self.get_model_params()
+        model_params = self._resolve_model_params(dk, total_timesteps, prices_train, prices_test)
         if raw_data_dictionary is not None:
             data_dictionary = self._apply_training_pipeline(
                 raw_data_dictionary, dk, deployment_state=deployment_state
@@ -1895,11 +1912,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         except KeyboardInterrupt:
             logger.warning("Training [%s]: model fitting interrupted by user", dk.pair)
         finally:
-            if self.progressbar_callback:
-                self.progressbar_callback.on_training_end()
-            self.close_envs()
-            if model is not None and hasattr(model, "env") and model.env is not None:
-                model.env.close()
+            self._teardown_after_training(model)
         time_spent = time.time() - start_time
         self.dd.update_metric_tracker("fit_time", time_spent, dk.pair)
 

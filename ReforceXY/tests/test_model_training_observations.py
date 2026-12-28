@@ -602,6 +602,37 @@ class TrainingObservationsTest(QaTestCase):
                 drawer.attach_return_values_to_return_dataframe(pair, candles),
             )
 
+    def test_resolve_model_params_covers_hyperopt_disabled_and_fallback_paths(self):
+        with tempfile.TemporaryDirectory() as temp:
+            owner = ReforceXY(config=model_config(temp))
+            self.addCleanup(owner.close_envs)
+            dk_stub = SimpleNamespace(pair=PAIR)
+            owner.hyperopt = False
+            self.assertEqual(
+                owner._resolve_model_params(dk_stub, 0, None, None), owner.get_model_params()
+            )
+            owner.hyperopt = True
+            with mock.patch.object(owner, "optimize", return_value=None) as optimize:
+                self.assertEqual(
+                    owner._resolve_model_params(dk_stub, 0, None, None), owner.get_model_params()
+                )
+            optimize.assert_called_once()
+            with mock.patch.object(owner, "optimize", return_value={"gamma": 0.9}):
+                self.assertEqual(
+                    owner._resolve_model_params(dk_stub, 0, None, None), {"gamma": 0.9}
+                )
+
+    def test_teardown_after_training_ends_progressbar_and_closes_env(self):
+        with tempfile.TemporaryDirectory() as temp:
+            owner = ReforceXY(config=model_config(temp))
+            self.addCleanup(owner.close_envs)
+            progressbar = mock.Mock()
+            owner.progressbar_callback = progressbar
+            model = SimpleNamespace(env=SimpleNamespace(close=mock.Mock()))
+            owner._teardown_after_training(model)
+            progressbar.on_training_end.assert_called_once()
+            model.env.close.assert_called_once()
+
     def test_resolve_best_checkpoint_returns_none_when_archive_unreadable(self):
         with tempfile.TemporaryDirectory() as temp:
             owner = ReforceXY(config=model_config(temp))
