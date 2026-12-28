@@ -300,9 +300,9 @@ class PortfolioReturnsTest(QaTestCase):
         self.assertTrue(math.isnan(info["most_recent_return"]))
         self.assertTrue(math.isnan(info["most_recent_profit"]))
 
-    def test_plot_history_panel_skips_missing_series(self):
+    def test_plot_history_series_skips_missing_series(self):
         ax = mock.MagicMock()
-        self.assertFalse(MyRLEnv._plot_history_panel(ax, None, {}, "reward", "gray"))
+        self.assertFalse(MyRLEnv._plot_history_series(ax, None, {}, "reward", "gray"))
         ax.plot.assert_not_called()
 
 

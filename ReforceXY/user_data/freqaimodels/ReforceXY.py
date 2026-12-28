@@ -1454,8 +1454,10 @@ class ReforceXY(BaseReinforcementLearningModel):
             callbacks.append(self.optuna_eval_callback)
         return callbacks
 
-    def _deployment_window_is_stale(self, previous: Any, as_of_ts: int | None, pair: str) -> bool:
-        """True when the persisted artifact predates the current evaluation window."""
+    def _deployment_artifact_unbounded(
+        self, previous: Any, as_of_ts: int | None, pair: str
+    ) -> bool:
+        """True when the persisted artifact cannot be bounded to the evaluation window cutoff."""
         # The drawer timestamp may advance without saving a new policy.
         # Bound the actual artifact before loading policy, pipeline or replay.
         name, separator, timestamp = previous.get("model_filename", "").rpartition("_")
@@ -1548,7 +1550,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         previous = self.dd.pair_dict.get(pair, {})
         if model is None and not previous.get("model_filename"):
             return None
-        if not self.live and self._deployment_window_is_stale(previous, as_of_ts, pair):
+        if not self.live and self._deployment_artifact_unbounded(previous, as_of_ts, pair):
             return None
         try:
             model, metadata, feature_pipeline = self._load_persisted_artifacts(
@@ -4838,8 +4840,8 @@ class MyRLEnv(Base5ActionRLEnv):
         ax.legend(handles=markers_legend, loc="upper right", fontsize=8)
 
     @staticmethod
-    def _plot_history_panel(ax, ticks, history, series_name, color, label=None):
-        """Plot one history series on its panel; True when a non-empty series was drawn."""
+    def _plot_history_series(ax, ticks, history, series_name, color, label=None):
+        """Plot one history series; True when a non-empty series was drawn."""
         series = history.get(series_name)
         if series is not None and len(series) > 0:
             kwargs = {"linewidth": 1, "color": color}
@@ -4888,8 +4890,8 @@ class MyRLEnv(Base5ActionRLEnv):
                 MyRLEnv._plot_trade_markers(axs[0], fig, trades, history_type, history_price)
 
             axs[1].set_ylabel("pnl")
-            pnl_plotted = MyRLEnv._plot_history_panel(axs[1], ticks, history, "pnl", "gray", "pnl")
-            pre_pnl_plotted = MyRLEnv._plot_history_panel(
+            pnl_plotted = MyRLEnv._plot_history_series(axs[1], ticks, history, "pnl", "gray", "pnl")
+            pre_pnl_plotted = MyRLEnv._plot_history_series(
                 axs[1], ticks, history, "pre_pnl", "deepskyblue", "pre_pnl"
             )
             if pnl_plotted or pre_pnl_plotted:
@@ -4897,15 +4899,15 @@ class MyRLEnv(Base5ActionRLEnv):
             axs[1].axhline(y=0, label="0", alpha=0.33, color="gray")
 
             axs[2].set_ylabel("reward")
-            MyRLEnv._plot_history_panel(axs[2], ticks, history, "reward", "gray")
+            MyRLEnv._plot_history_series(axs[2], ticks, history, "reward", "gray")
             axs[2].axhline(y=0, label="0", alpha=0.33)
 
             axs[3].set_ylabel("total_profit")
-            MyRLEnv._plot_history_panel(axs[3], ticks, history, "total_profit", "gray")
+            MyRLEnv._plot_history_series(axs[3], ticks, history, "total_profit", "gray")
             axs[3].axhline(y=1, label="1", alpha=0.33)
 
             axs[4].set_ylabel("total_reward")
-            MyRLEnv._plot_history_panel(axs[4], ticks, history, "total_reward", "gray")
+            MyRLEnv._plot_history_series(axs[4], ticks, history, "total_reward", "gray")
             axs[4].axhline(y=0, label="0", alpha=0.33)
             axs[4].set_xlabel("tick")
 
