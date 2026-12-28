@@ -296,18 +296,14 @@ def _align_historic_predictions(history: pd.DataFrame, dataframe: pd.DataFrame) 
     return aligned
 
 
-def _install_date_pred_dedup_patch() -> None:
-    """Repair persisted prediction dates before Freqtrade's positional writes.
+def _resolve_dedup_patch_targets(
+    names: tuple[str, ...],
+) -> tuple[tuple[str, ...], tuple[Any, ...], list[bool], Any | None]:
+    """Resolve the drawer methods to patch and whether each still needs patching.
 
-    Normalize before upstream disk repair discards a provable duplicate, and
-    align the returned candles after writes. Both model copies of this global
-    patch must have identical behavior regardless of import order.
+    An async drawer method would break the synchronous write path, so the
+    patch refuses it before touching the drawer class.
     """
-    names = (
-        "set_initial_return_values",
-        "append_model_predictions",
-        "attach_return_values_to_return_dataframe",
-    )
     # Freqtrade 2026.7 has no per-frame disk-repair hook.
     original_repair = getattr(FreqaiDataDrawer, "_repair_historic_predictions", None)
     if original_repair is not None:
@@ -321,6 +317,22 @@ def _install_date_pred_dedup_patch() -> None:
         pending.append(not getattr(current, _DATE_PRED_DEDUP_SENTINEL, False))
         if iscoroutinefunction(original) or iscoroutinefunction(current):
             raise RuntimeError("FreqAI prediction repair requires synchronous drawer methods")
+    return names, originals, pending, original_repair
+
+
+def _install_date_pred_dedup_patch() -> None:
+    """Repair persisted prediction dates before Freqtrade's positional writes.
+
+    Normalize before upstream disk repair discards a provable duplicate, and
+    align the returned candles after writes. Both model copies of this global
+    patch must have identical behavior regardless of import order.
+    """
+    names = (
+        "set_initial_return_values",
+        "append_model_predictions",
+        "attach_return_values_to_return_dataframe",
+    )
+    names, originals, pending, original_repair = _resolve_dedup_patch_targets(names)
     if not any(pending):
         return
     original_set_initial, original_append, original_attach = originals[:3]
