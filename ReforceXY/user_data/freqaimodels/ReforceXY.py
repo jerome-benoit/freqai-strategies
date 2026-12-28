@@ -10,6 +10,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import wraps
 from inspect import iscoroutinefunction, unwrap
@@ -432,6 +433,144 @@ _StorageFactory = Callable[[Path], JournalStorage]
 class _Samplers(NamedTuple):
     tpe: Literal["tpe"] = "tpe"
     auto: Literal["auto"] = "auto"
+
+
+@dataclass
+class _PredictionRun:
+    """Mutable per-call state for ``ReforceXY.rl_model_predict``."""
+
+    model: Any
+    dk: FreqaiDataKitchen
+    np_dataframe: NDArray[np.float32]
+    window_size: int
+    frame_stacking: int
+    frame_stacking_enabled: bool
+    add_state_info: bool
+    inference_masking: bool
+    produced: NDArray[np.bool_]
+    frame_buffer: deque[NDArray[np.float32]]
+    frame_validity: deque[bool]
+    lstm_states: tuple[NDArray[np.float32], NDArray[np.float32]] | None
+    episode_start: NDArray[np.bool_]
+    zero_frame: NDArray[np.float32] | None = None
+    virtual_position: Positions = Positions.Neutral
+    virtual_trade_duration: int = 0
+
+
+def _update_virtual_position(action: int, position: Positions) -> Positions:
+    """Advance the backtest-only virtual position from a predicted action."""
+    if action == Actions.Long_enter.value and position == Positions.Neutral:
+        return Positions.Long
+    if action == Actions.Short_enter.value and position == Positions.Neutral:
+        return Positions.Short
+    if action == Actions.Long_exit.value and position == Positions.Long:
+        return Positions.Neutral
+    if action == Actions.Short_exit.value and position == Positions.Short:
+        return Positions.Neutral
+    return position
+
+
+def _update_virtual_trade_duration(
+    virtual_position: Positions,
+    previous_virtual_position: Positions,
+    current_virtual_trade_duration: int,
+) -> int:
+    """Count consecutive candles spent in the same virtual trade."""
+    if virtual_position != Positions.Neutral:
+        if previous_virtual_position == Positions.Neutral:
+            return 1
+        return current_virtual_trade_duration + 1
+    return 0
+
+
+def _resolve_prediction_dates(dk: FreqaiDataKitchen, n: int) -> pd.DatetimeIndex | None:
+    """Return aligned prediction dates, refusing a length mismatch."""
+    dates = getattr(dk, "data_dictionary", {}).get("prediction_dates")
+    dates = (
+        pd.DatetimeIndex(pd.to_datetime(dates["date"], utc=True)).as_unit("ns")
+        if dates is not None
+        else None
+    )
+    if dates is not None and len(dates) != n:
+        raise ValueError(
+            f"Predict [{dk.pair}]: prediction dates must align with feature rows: "
+            f"expected {n}, got {len(dates)}"
+        )
+    return dates
+
+
+def _stack_observations(
+    run: _PredictionRun, np_observation: NDArray[np.float32]
+) -> NDArray[np.float32]:
+    """Stack the retained frame window into the model observation shape."""
+    if run.frame_stacking_enabled:
+        run.frame_buffer.append(np_observation.copy())
+        if len(run.frame_buffer) < run.frame_stacking:
+            pad_count = run.frame_stacking - len(run.frame_buffer)
+            if run.zero_frame is None:
+                run.zero_frame = np.zeros_like(np_observation, dtype=np.float32)
+            padded = [run.zero_frame] * pad_count + list(run.frame_buffer)
+        else:
+            padded = list(run.frame_buffer)
+        stacked = np.concatenate(padded, axis=1)
+        return stacked.reshape(1, stacked.shape[0], stacked.shape[1])
+    return np_observation.reshape(1, np_observation.shape[0], np_observation.shape[1])
+
+
+def _reset_episode(run: _PredictionRun) -> None:
+    """Restart the recurrent episode after an invalid or non-predicted row."""
+    run.lstm_states = None
+    run.episode_start = np.array([True], dtype=bool)
+
+
+def _window_gap_requires_reset(
+    dates: pd.DatetimeIndex | None, start_idx: int, end: int, step: pd.Timedelta
+) -> bool:
+    """Whether a candle gap invalidates the live frame and recurrent state."""
+    return bool(dates is not None and start_idx > 0 and dates[end - 1] - dates[end - 2] != step)
+
+
+def _window_is_valid(
+    source_valid: NDArray[np.bool_], start_idx: int, end: int, contiguous: bool
+) -> bool:
+    """A row is writable only when its source and window dates are both valid."""
+    return bool(source_valid[start_idx:end].all() and contiguous)
+
+
+def _window_write_flag(
+    valid: bool, frame_stacking_enabled: bool, frame_validity: deque[bool]
+) -> int:
+    """Whether the prediction row may be written for this window."""
+    return int(valid and (not frame_stacking_enabled or all(frame_validity)))
+
+
+def _prediction_window_is_contiguous(
+    dates: pd.DatetimeIndex | None, start_idx: int, end: int, step: pd.Timedelta
+) -> bool:
+    """Whether one prediction window spans consecutive, non-null candle dates."""
+    if dates is None:
+        return True
+    window = dates[start_idx:end]
+    return bool(
+        not window.hasnans
+        and (np.diff(window.to_numpy(dtype="datetime64[ns]")) == step.to_timedelta64()).all()
+    )
+
+
+def _advance_virtual_tracking(
+    run: _PredictionRun, start_idx: int, window_size: int, action: int
+) -> None:
+    """Update backtest-only virtual position and trade duration for one row."""
+    previous_virtual_position = run.virtual_position
+    prediction_index = start_idx + window_size - 1
+    do_predict = getattr(run.dk, "do_predict", None)
+    if do_predict is None or do_predict[prediction_index] == 1:
+        run.virtual_position = _update_virtual_position(action, run.virtual_position)
+    run.virtual_trade_duration = _update_virtual_trade_duration(
+        run.virtual_position,
+        previous_virtual_position,
+        run.virtual_trade_duration,
+    )
 
 
 matplotlib.use("Agg")
@@ -2099,6 +2238,239 @@ class ReforceXY(BaseReinforcementLearningModel):
         finally:
             dk.data_dictionary.pop("prediction_dates", None)
 
+    def _initial_virtual_state(self, pair: str, add_state_info: bool) -> tuple[Positions, int]:
+        """Seed the virtual position and duration used before live state exists."""
+        if self.live and (add_state_info or (self.action_masking and self.inference_masking)):
+            position, _, trade_duration = self.get_state_info(pair)
+            return ReforceXY._normalize_position(position), trade_duration
+        return Positions.Neutral, 0
+
+    def _prepare_frame_validity(
+        self,
+        pair: str,
+        model: Any,
+        dates: pd.DatetimeIndex | None,
+        n: int,
+        window_size: int,
+        frame_stacking: int,
+        step: pd.Timedelta,
+    ) -> deque[bool]:
+        """Seed window validity and drop stale live caches for this pair."""
+        if not hasattr(self, "_observation_cache"):
+            self._observation_cache = {}
+        cached = self._observation_cache.get(pair)
+        adjacent = (
+            dates is not None
+            and len(dates) == n
+            and n == window_size
+            and cached is not None
+            and cached[0] is model
+            and dates[-1] - cached[1] == step
+        )
+        frame_validity: deque[bool] = deque(
+            cached[2] if adjacent and cached is not None else (),
+            maxlen=max(1, frame_stacking),
+        )
+        if not adjacent:
+            self._frame_buffers.pop(pair, None)
+            self._lstm_states_cache.pop(pair, None)
+        return frame_validity
+
+    def _prepare_lstm_states(
+        self, pair: str, model_id: int, n: int, window_size: int
+    ) -> tuple[
+        tuple[NDArray[np.float32], NDArray[np.float32]] | None,
+        NDArray[np.bool_],
+    ]:
+        """Return cached recurrent state or a fresh episode, logging both paths."""
+        cache_valid = (
+            self.live
+            and self.recurrent
+            and n == window_size
+            and pair in self._lstm_states_cache
+            and self._lstm_states_cache[pair][0] == model_id
+        )
+        if cache_valid:
+            _, lstm_states, episode_start = self._lstm_states_cache[pair]
+            logger.debug(
+                "Predict [%s]: using cached LSTM states (model_id=%d, episode_start=%s)",
+                pair,
+                model_id,
+                episode_start,
+                stacklevel=2,
+            )
+            return lstm_states, episode_start
+        logger.debug(
+            "Predict [%s]: initializing new LSTM states (cache_valid=%s, live=%s, recurrent=%s)",
+            pair,
+            cache_valid,
+            self.live,
+            self.recurrent,
+            stacklevel=2,
+        )
+        return None, np.array([True], dtype=bool)
+
+    def _build_state_observation(
+        self, run: _PredictionRun, np_observation: NDArray[np.float32]
+    ) -> tuple[NDArray[np.float32], Any]:
+        """Append the state block and resolve the action-mask position."""
+        if not run.add_state_info:
+            return np_observation, run.virtual_position
+        if self.live:
+            position, pnl, trade_duration = self.get_state_info(run.dk.pair)
+            position = ReforceXY._normalize_position(position)
+            state_block = np.tile(
+                np.array(
+                    [float(pnl), float(position.value), float(trade_duration)],
+                    dtype=np.float32,
+                ),
+                (np_observation.shape[0], 1),
+            )
+            action_mask_position = position
+        else:
+            state_block = np.tile(
+                np.array(
+                    [
+                        0.0,
+                        float(run.virtual_position.value),
+                        float(run.virtual_trade_duration),
+                    ],
+                    dtype=np.float32,
+                ),
+                (np_observation.shape[0], 1),
+            )
+            action_mask_position = run.virtual_position
+        return (
+            np.concatenate([np_observation, state_block], axis=1),
+            action_mask_position,
+        )
+
+    def _predict_recurrent(
+        self,
+        run: _PredictionRun,
+        observations: NDArray[np.float32],
+        action_masks_param: dict[str, Any],
+    ) -> int:
+        """Run the recurrent model and update the episode state in place."""
+        logger.debug(
+            "Predict [%s]: model.predict with LSTM (observations.shape=%s, episode_start=%s)",
+            run.dk.pair,
+            observations.shape,
+            run.episode_start,
+            stacklevel=3,
+        )
+        action, run.lstm_states = run.model.predict(
+            observations,
+            state=run.lstm_states,
+            episode_start=run.episode_start,
+            deterministic=True,
+            **action_masks_param,
+        )
+        run.episode_start[:] = False
+        action = int(action.item())
+        logger.debug(
+            "Predict [%s]: predicted action=%s (%d)",
+            run.dk.pair,
+            Actions(action).name,
+            action,
+            stacklevel=3,
+        )
+        return action
+
+    def _predict_feedforward(
+        self,
+        run: _PredictionRun,
+        observations: NDArray[np.float32],
+        action_masks_param: dict[str, Any],
+    ) -> int:
+        """Run a feedforward model and return the predicted action."""
+        logger.debug(
+            "Predict [%s]: model.predict (observations.shape=%s)",
+            run.dk.pair,
+            observations.shape,
+            stacklevel=3,
+        )
+        action, _ = run.model.predict(observations, deterministic=True, **action_masks_param)
+        action = int(action.item())
+        logger.debug(
+            "Predict [%s]: predicted action=%s (%d)",
+            run.dk.pair,
+            Actions(action).name,
+            action,
+            stacklevel=3,
+        )
+        return action
+
+    def _resolve_frame_buffer(
+        self,
+        pair: str,
+        model: Any,
+        n: int,
+        window_size: int,
+        frame_stacking_enabled: bool,
+        frame_stacking: int,
+    ) -> deque[NDArray[np.float32]]:
+        """Reuse the live frame buffer when the same model and window continue."""
+        frame_buffer: deque[NDArray[np.float32]] = deque(
+            maxlen=frame_stacking if frame_stacking_enabled else None
+        )
+        if self.live and frame_stacking_enabled:
+            cached_frames = self._frame_buffers.get(pair)
+            if cached_frames is not None and cached_frames[0] is model and n == window_size:
+                frame_buffer = cached_frames[1]
+        return frame_buffer
+
+    def _cache_prediction_run(
+        self,
+        run: _PredictionRun,
+        model_id: int,
+        dates: pd.DatetimeIndex | None,
+        n: int,
+    ) -> None:
+        """Persist live recurrent, frame and observation caches for this pair."""
+        if self.live and self.recurrent:
+            self._lstm_states_cache[run.dk.pair] = (
+                model_id,
+                run.lstm_states,
+                run.episode_start,
+            )
+        if self.live and run.frame_stacking_enabled:
+            self._frame_buffers[run.dk.pair] = (run.model, run.frame_buffer)
+        if self.live and dates is not None and len(dates) == n:
+            self._observation_cache[run.dk.pair] = (
+                run.model,
+                dates[-1],
+                tuple(run.frame_validity),
+            )
+
+    def _predict_window(self, run: _PredictionRun, start_idx: int) -> int:
+        """Predict one window and record the produced row."""
+        end_idx = start_idx + run.window_size
+        np_observation = run.np_dataframe[start_idx:end_idx, :]
+        action_masks_param: dict[str, Any] = {}
+        np_observation, action_mask_position = self._build_state_observation(run, np_observation)
+        observations = _stack_observations(run, np_observation)
+
+        if not np.isfinite(observations).all():
+            run.dk.do_predict[end_idx - 1] = 0
+            _reset_episode(run)
+            return Actions.Neutral.value
+        if self.recurrent and run.dk.do_predict[end_idx - 1] != 1:
+            _reset_episode(run)
+            return Actions.Neutral.value
+
+        if run.inference_masking:
+            action_masks_param["action_masks"] = ReforceXY.get_action_masks(
+                self.can_short, action_mask_position
+            )
+
+        if self.recurrent:
+            action = self._predict_recurrent(run, observations, action_masks_param)
+        else:
+            action = self._predict_feedforward(run, observations, action_masks_param)
+        run.produced[end_idx - 1] = True
+        return action
+
     def rl_model_predict(
         self, dataframe: DataFrame, dk: FreqaiDataKitchen, model: Any
     ) -> DataFrame:
@@ -2109,12 +2481,9 @@ class ReforceXY(BaseReinforcementLearningModel):
         :param model: Any = the trained model used to inference the features.
         """
         add_state_info: bool = self.rl_config.get("add_state_info", False)
-        virtual_position: Positions = Positions.Neutral
-        virtual_trade_duration: int = 0
-        if self.live and (add_state_info or (self.action_masking and self.inference_masking)):
-            position, _, trade_duration = self.get_state_info(dk.pair)
-            virtual_position = ReforceXY._normalize_position(position)
-            virtual_trade_duration = trade_duration
+        virtual_position, virtual_trade_duration = self._initial_virtual_state(
+            dk.pair, add_state_info
+        )
         np_dataframe: NDArray[np.float32] = dataframe.to_numpy(dtype=np.float32, copy=False)
         n = np_dataframe.shape[0]
         produced = np.zeros(n, dtype=bool)
@@ -2126,251 +2495,63 @@ class ReforceXY(BaseReinforcementLearningModel):
         source_valid = np.asarray(getattr(dk, "do_predict", np.ones(n))) == 1
         source_valid = source_valid & np.isfinite(np_dataframe).all(axis=1)
         dk.do_predict = np.zeros(n, dtype=np.int_)
-        dates = getattr(dk, "data_dictionary", {}).get("prediction_dates")
-        dates = (
-            pd.DatetimeIndex(pd.to_datetime(dates["date"], utc=True)).as_unit("ns")
-            if dates is not None
-            else None
-        )
-        if dates is not None and len(dates) != n:
-            raise ValueError(
-                f"Predict [{dk.pair}]: prediction dates must align with feature rows: "
-                f"expected {n}, got {len(dates)}"
-            )
+        dates = _resolve_prediction_dates(dk, n)
         step = pd.Timedelta(seconds=self.base_tf_seconds)
-        if not hasattr(self, "_observation_cache"):
-            self._observation_cache = {}
-        cached = self._observation_cache.get(dk.pair)
-        adjacent = (
-            dates is not None
-            and len(dates) == n
-            and n == window_size
-            and cached is not None
-            and cached[0] is model
-            and dates[-1] - cached[1] == step
+        frame_validity = self._prepare_frame_validity(
+            dk.pair, model, dates, n, window_size, frame_stacking, step
         )
-        frame_validity: deque[bool] = deque(
-            cached[2] if adjacent and cached is not None else (), maxlen=max(1, frame_stacking)
-        )
-        if not adjacent:
-            self._frame_buffers.pop(dk.pair, None)
-            self._lstm_states_cache.pop(dk.pair, None)
 
         if window_size <= 0 or n < window_size:
             return DataFrame(
                 {label: [np.nan] * n for label in dk.label_list}, index=dataframe.index
             )
 
-        def _update_virtual_position(action: int, position: Positions) -> Positions:
-            if action == Actions.Long_enter.value and position == Positions.Neutral:
-                return Positions.Long
-            if action == Actions.Short_enter.value and position == Positions.Neutral:
-                return Positions.Short
-            if action == Actions.Long_exit.value and position == Positions.Long:
-                return Positions.Neutral
-            if action == Actions.Short_exit.value and position == Positions.Short:
-                return Positions.Neutral
-            return position
-
-        def _update_virtual_trade_duration(
-            virtual_position: Positions,
-            previous_virtual_position: Positions,
-            current_virtual_trade_duration: int,
-        ) -> int:
-            if virtual_position != Positions.Neutral:
-                if previous_virtual_position == Positions.Neutral:
-                    return 1
-                else:
-                    return current_virtual_trade_duration + 1
-            return 0
-
-        frame_buffer: deque[NDArray[np.float32]] = deque(
-            maxlen=frame_stacking if frame_stacking_enabled else None
+        frame_buffer = self._resolve_frame_buffer(
+            dk.pair, model, n, window_size, frame_stacking_enabled, frame_stacking
         )
-        if self.live and frame_stacking_enabled:
-            cached_frames = self._frame_buffers.get(dk.pair)
-            if cached_frames is not None and cached_frames[0] is model and n == window_size:
-                frame_buffer = cached_frames[1]
-        zero_frame: NDArray[np.float32] | None = None
         model_id = id(model)
-        lstm_states_cache_valid = (
-            self.live
-            and self.recurrent
-            and n == window_size
-            and dk.pair in self._lstm_states_cache
-            and self._lstm_states_cache[dk.pair][0] == model_id
+        lstm_states, episode_start = self._prepare_lstm_states(dk.pair, model_id, n, window_size)
+        run = _PredictionRun(
+            model=model,
+            dk=dk,
+            np_dataframe=np_dataframe,
+            window_size=window_size,
+            frame_stacking=frame_stacking,
+            frame_stacking_enabled=frame_stacking_enabled,
+            add_state_info=add_state_info,
+            inference_masking=inference_masking,
+            produced=produced,
+            frame_buffer=frame_buffer,
+            frame_validity=frame_validity,
+            lstm_states=lstm_states,
+            episode_start=episode_start,
+            virtual_position=virtual_position,
+            virtual_trade_duration=virtual_trade_duration,
         )
-        if lstm_states_cache_valid:
-            _, lstm_states, episode_start = self._lstm_states_cache[dk.pair]
-            logger.debug(
-                "Predict [%s]: using cached LSTM states (model_id=%d, episode_start=%s)",
-                dk.pair,
-                model_id,
-                episode_start,
-            )
-        else:
-            logger.debug(
-                "Predict [%s]: initializing new LSTM states (cache_valid=%s, live=%s, recurrent=%s)",
-                dk.pair,
-                lstm_states_cache_valid,
-                self.live,
-                self.recurrent,
-            )
-            lstm_states: tuple[NDArray[np.float32], NDArray[np.float32]] | None = None
-            episode_start = np.array([True], dtype=bool)
-
-        def _predict(start_idx: int) -> int:
-            nonlocal zero_frame, lstm_states, episode_start
-            end_idx: int = start_idx + window_size
-            np_observation = np_dataframe[start_idx:end_idx, :]
-            action_masks_param: dict[str, Any] = {}
-
-            if add_state_info:
-                if self.live:
-                    position, pnl, trade_duration = self.get_state_info(dk.pair)
-                    position = ReforceXY._normalize_position(position)
-                    state_block = np.tile(
-                        np.array(
-                            [float(pnl), float(position.value), float(trade_duration)],
-                            dtype=np.float32,
-                        ),
-                        (np_observation.shape[0], 1),
-                    )
-                    action_mask_position = position
-                else:
-                    state_block = np.tile(
-                        np.array(
-                            [
-                                0.0,
-                                float(virtual_position.value),
-                                float(virtual_trade_duration),
-                            ],
-                            dtype=np.float32,
-                        ),
-                        (np_observation.shape[0], 1),
-                    )
-                    action_mask_position = virtual_position
-                np_observation = np.concatenate([np_observation, state_block], axis=1)
-            else:
-                action_mask_position = virtual_position
-
-            if frame_stacking_enabled:
-                # Own only the retained window, not the full prediction dataframe.
-                frame_buffer.append(np_observation.copy())
-                if len(frame_buffer) < frame_stacking:
-                    pad_count = frame_stacking - len(frame_buffer)
-                    if zero_frame is None:
-                        zero_frame = np.zeros_like(np_observation, dtype=np.float32)
-                    fb_padded = [zero_frame] * pad_count + list(frame_buffer)
-                else:
-                    fb_padded = list(frame_buffer)
-                stacked_observations = np.concatenate(fb_padded, axis=1)
-                observations = stacked_observations.reshape(
-                    1, stacked_observations.shape[0], stacked_observations.shape[1]
-                )
-            else:
-                observations = np_observation.reshape(
-                    1, np_observation.shape[0], np_observation.shape[1]
-                )
-            if not np.isfinite(observations).all():
-                dk.do_predict[end_idx - 1] = 0
-                lstm_states = None
-                episode_start = np.array([True], dtype=bool)
-                return Actions.Neutral.value
-            if self.recurrent and dk.do_predict[end_idx - 1] != 1:
-                lstm_states = None
-                episode_start = np.array([True], dtype=bool)
-                return Actions.Neutral.value
-
-            if inference_masking:
-                action_masks_param["action_masks"] = ReforceXY.get_action_masks(
-                    self.can_short, action_mask_position
-                )
-
-            if self.recurrent:
-                logger.debug(
-                    "Predict [%s]: model.predict with LSTM (observations.shape=%s, episode_start=%s)",
-                    dk.pair,
-                    observations.shape,
-                    episode_start,
-                )
-                action, lstm_states = model.predict(
-                    observations,
-                    state=lstm_states,
-                    episode_start=episode_start,
-                    deterministic=True,
-                    **action_masks_param,
-                )
-                episode_start[:] = False
-                action = int(action.item())
-                logger.debug(
-                    "Predict [%s]: predicted action=%s (%d)",
-                    dk.pair,
-                    Actions(action).name,
-                    action,
-                )
-            else:
-                logger.debug(
-                    "Predict [%s]: model.predict (observations.shape=%s)",
-                    dk.pair,
-                    observations.shape,
-                )
-                action, _ = model.predict(observations, deterministic=True, **action_masks_param)
-                action = int(action.item())
-                logger.debug(
-                    "Predict [%s]: predicted action=%s (%d)",
-                    dk.pair,
-                    Actions(action).name,
-                    action,
-                )
-
-            produced[end_idx - 1] = True
-            return action
 
         predicted_actions: list[int] = []
         for start_idx in range(0, n - window_size + 1):
             end = start_idx + window_size
-            contiguous = dates is None or (
-                not dates[start_idx:end].hasnans
-                and (
-                    np.diff(dates[start_idx:end].to_numpy(dtype="datetime64[ns]"))
-                    == step.to_timedelta64()
-                ).all()
+            contiguous = _prediction_window_is_contiguous(dates, start_idx, end, step)
+            if _window_gap_requires_reset(dates, start_idx, end, step):
+                run.frame_buffer.clear()
+                run.frame_validity.clear()
+                _reset_episode(run)
+            valid = _window_is_valid(source_valid, start_idx, end, contiguous)
+            run.frame_validity.append(valid)
+            run.dk.do_predict[end - 1] = _window_write_flag(
+                valid, run.frame_stacking_enabled, run.frame_validity
             )
-            if dates is not None and start_idx > 0 and dates[end - 1] - dates[end - 2] != step:
-                frame_buffer.clear()
-                frame_validity.clear()
-                lstm_states = None
-                episode_start = np.array([True], dtype=bool)
-            valid = bool(source_valid[start_idx:end].all() and contiguous)
-            frame_validity.append(valid)
-            dk.do_predict[end - 1] = int(
-                valid and (not frame_stacking_enabled or all(frame_validity))
-            )
-            action = _predict(start_idx)
+            action = self._predict_window(run, start_idx)
             predicted_actions.append(action)
             if not self.live:
-                previous_virtual_position = virtual_position
-                prediction_index = start_idx + window_size - 1
-                do_predict = getattr(dk, "do_predict", None)
-                if do_predict is None or do_predict[prediction_index] == 1:
-                    virtual_position = _update_virtual_position(action, virtual_position)
-                virtual_trade_duration = _update_virtual_trade_duration(
-                    virtual_position,
-                    previous_virtual_position,
-                    virtual_trade_duration,
-                )
+                _advance_virtual_tracking(run, start_idx, window_size, action)
 
         pad_count = max(0, n - len(predicted_actions))
         actions_list = ([np.nan] * pad_count) + predicted_actions
         actions_df = DataFrame({"action": actions_list}, index=dataframe.index)
 
-        if self.live and self.recurrent:
-            self._lstm_states_cache[dk.pair] = (model_id, lstm_states, episode_start)
-        if self.live and frame_stacking_enabled:
-            self._frame_buffers[dk.pair] = (model, frame_buffer)
-        if self.live and dates is not None and len(dates) == n:
-            self._observation_cache[dk.pair] = (model, dates[-1], tuple(frame_validity))
+        self._cache_prediction_run(run, model_id, dates, n)
 
         return DataFrame(dict.fromkeys(dk.label_list, actions_df["action"]))
 
