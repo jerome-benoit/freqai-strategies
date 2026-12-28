@@ -3152,22 +3152,10 @@ class ReforceXY(BaseReinforcementLearningModel):
                 f"Hyperopt [{trial.study.study_name}]: model type '{self.model_type}' not supported"
             )
 
-    def objective(
-        self,
-        trial: Trial,
-        dk: FreqaiDataKitchen,
-        total_timesteps: int,
-        prices_train: DataFrame,
-        prices_test: DataFrame,
-    ) -> float:
-        """
-        Objective function for Optuna trials hyperparameter optimization
-        """
-        study_name = trial.study.study_name
-        logger.info("Hyperopt [%s]: starting trial #%d", study_name, trial.number)
-
-        params = self.get_optuna_params(trial)
-
+    def _prune_infeasible_params(
+        self, params: dict[str, Any], study_name: str, total_timesteps: int
+    ) -> None:
+        """Prune trials whose sampled parameters cannot train the requested model type."""
         # "PPO"
         if ReforceXY._MODEL_TYPES[0] in self.model_type:
             n_steps = params.get("n_steps")
@@ -3200,24 +3188,17 @@ class ReforceXY(BaseReinforcementLearningModel):
                     f"Hyperopt [{study_name}]: learning_starts={learning_starts} is greater than buffer_size={buffer_size}"
                 )
 
-        # Ensure that the sampled parameters take precedence
-        params = deepmerge(self.get_model_params(), params)
-        params["gamma"] = ReforceXY._resolve_discount_gamma(params)
-        params["seed"] = params.get("seed", ReforceXY.DEFAULT_SEED) + trial.number
-        logger.info("Hyperopt [%s]: trial #%d params: %s", study_name, trial.number, params)
-
-        nan_encountered = False
-
-        # shared_lstm=True forbids a separate critic LSTM; sampling
-        # enable_critic_lstm=True would crash RecurrentPPO at construction
-        # before any pruning logic can run, so the merged trial parameters
-        # never carry the incompatible pair.
-        if (
-            ReforceXY._MODEL_TYPES[1] in self.model_type  # "RecurrentPPO"
-            and bool((params.get("policy_kwargs") or {}).get("shared_lstm", False))
-        ):
-            params.setdefault("policy_kwargs", {})["enable_critic_lstm"] = False
-
+    def _train_trial(
+        self,
+        params: dict[str, Any],
+        study_name: str,
+        trial: Trial,
+        dk: FreqaiDataKitchen,
+        total_timesteps: int,
+        prices_train: DataFrame,
+        prices_test: DataFrame,
+    ) -> bool:
+        """Train one hyperopt trial and report whether NaN/Inf was encountered."""
         if self.activate_tensorboard:
             tensorboard_log_path = Path(
                 self.full_path
@@ -3229,6 +3210,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         else:
             tensorboard_log_path = None
 
+        nan_encountered = False
         train_env = eval_env = model = None
         try:
             train_env, eval_env = self._get_train_and_eval_environments(
@@ -3261,54 +3243,18 @@ class ReforceXY(BaseReinforcementLearningModel):
             model.learn(total_timesteps=total_timesteps, callback=callbacks)
             if off_policy and model._n_updates <= initial_updates:
                 raise TrialPruned(f"Hyperopt [{study_name}]: trial completed without learning")
-            if not self.optuna_eval_callback.is_pruned and eval_env is not None:
-                # Evaluate final weights before teardown; the periodic callback may not run
-                # within a single-rollout budget.
-                use_masking = self.optuna_eval_callback.use_masking
-                final_mean_reward, _ = evaluate_policy(
-                    model,
-                    eval_env,
-                    n_eval_episodes=self.n_eval_episodes,
-                    warn=False,
-                    use_masking=use_masking,
-                )
-                self.optuna_eval_callback.update_best_reward(float(final_mean_reward), model)
-        except AssertionError as e:
-            logger.warning(
-                "Hyperopt [%s]: trial #%d encountered NaN (AssertionError): %r",
-                study_name,
-                trial.number,
-                e,
-                exc_info=True,
-            )
-            nan_encountered = True
-        except ValueError as e:
-            if any(x in str(e).lower() for x in ("nan", "inf")):
+            self._evaluate_final_trial_policy(model, eval_env)
+        except (AssertionError, FloatingPointError, ValueError, RuntimeError) as e:
+            if isinstance(e, (AssertionError, FloatingPointError)) or ReforceXY._is_nan_inf_error(
+                e
+            ):
+                label = "NaN" if isinstance(e, AssertionError) else "NaN/Inf"
                 logger.warning(
-                    "Hyperopt [%s]: trial #%d encountered NaN/Inf (ValueError): %r",
+                    "Hyperopt [%s]: trial #%d encountered %s (%s): %r",
                     study_name,
                     trial.number,
-                    e,
-                    exc_info=True,
-                )
-                nan_encountered = True
-            else:
-                raise
-        except FloatingPointError as e:
-            logger.warning(
-                "Hyperopt [%s]: trial #%d encountered NaN/Inf (FloatingPointError): %r",
-                study_name,
-                trial.number,
-                e,
-                exc_info=True,
-            )
-            nan_encountered = True
-        except RuntimeError as e:
-            if any(x in str(e).lower() for x in ("nan", "inf")):
-                logger.warning(
-                    "Hyperopt [%s]: trial #%d encountered NaN/Inf (RuntimeError): %r",
-                    study_name,
-                    trial.number,
+                    label,
+                    type(e).__name__,
                     e,
                     exc_info=True,
                 )
@@ -3318,11 +3264,39 @@ class ReforceXY(BaseReinforcementLearningModel):
         finally:
             if self.progressbar_callback:
                 self.progressbar_callback.on_training_end()
-            if train_env is not None:
-                train_env.close()
-            if eval_env is not None:
-                eval_env.close()
+            ReforceXY._close_trial_environments(train_env, eval_env)
+        return nan_encountered
 
+    @staticmethod
+    def _is_nan_inf_error(error: Exception) -> bool:
+        """Return True when the error message mentions NaN or Inf."""
+        return any(x in str(error).lower() for x in ("nan", "inf"))
+
+    def _evaluate_final_trial_policy(self, model: Any, eval_env: Any) -> None:
+        """Evaluate final trial weights before teardown; the periodic callback may not
+        run within a single-rollout budget."""
+        if self.optuna_eval_callback.is_pruned or eval_env is None:
+            return
+        use_masking = self.optuna_eval_callback.use_masking
+        final_mean_reward, _ = evaluate_policy(
+            model,
+            eval_env,
+            n_eval_episodes=self.n_eval_episodes,
+            warn=False,
+            use_masking=use_masking,
+        )
+        self.optuna_eval_callback.update_best_reward(float(final_mean_reward), model)
+
+    @staticmethod
+    def _close_trial_environments(train_env: Any, eval_env: Any) -> None:
+        """Close the trial's training and evaluation environments."""
+        if train_env is not None:
+            train_env.close()
+        if eval_env is not None:
+            eval_env.close()
+
+    def _finalize_trial_outcome(self, study_name: str, nan_encountered: bool) -> float:
+        """Raise the pruning signal for failed trials, else return the best mean reward."""
         if nan_encountered:
             raise TrialPruned(f"Hyperopt [{study_name}]: NaN encountered during training")
 
@@ -3330,6 +3304,46 @@ class ReforceXY(BaseReinforcementLearningModel):
             raise TrialPruned(f"Hyperopt [{study_name}]: pruned by eval callback")
 
         return self.optuna_eval_callback.best_mean_reward
+
+    def objective(
+        self,
+        trial: Trial,
+        dk: FreqaiDataKitchen,
+        total_timesteps: int,
+        prices_train: DataFrame,
+        prices_test: DataFrame,
+    ) -> float:
+        """
+        Objective function for Optuna trials hyperparameter optimization
+        """
+        study_name = trial.study.study_name
+        logger.info("Hyperopt [%s]: starting trial #%d", study_name, trial.number)
+
+        params = self.get_optuna_params(trial)
+
+        self._prune_infeasible_params(params, study_name, total_timesteps)
+
+        # Ensure that the sampled parameters take precedence
+        params = deepmerge(self.get_model_params(), params)
+        params["gamma"] = ReforceXY._resolve_discount_gamma(params)
+        params["seed"] = params.get("seed", ReforceXY.DEFAULT_SEED) + trial.number
+        logger.info("Hyperopt [%s]: trial #%d params: %s", study_name, trial.number, params)
+
+        # shared_lstm=True forbids a separate critic LSTM; sampling
+        # enable_critic_lstm=True would crash RecurrentPPO at construction
+        # before any pruning logic can run, so the merged trial parameters
+        # never carry the incompatible pair.
+        if (
+            ReforceXY._MODEL_TYPES[1] in self.model_type  # "RecurrentPPO"
+            and bool((params.get("policy_kwargs") or {}).get("shared_lstm", False))
+        ):
+            params.setdefault("policy_kwargs", {})["enable_critic_lstm"] = False
+
+        nan_encountered = self._train_trial(
+            params, study_name, trial, dk, total_timesteps, prices_train, prices_test
+        )
+
+        return self._finalize_trial_outcome(study_name, nan_encountered)
 
     def close_envs(self) -> None:
         """
