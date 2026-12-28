@@ -633,6 +633,148 @@ class TrainingObservationsTest(QaTestCase):
             progressbar.on_training_end.assert_called_once()
             model.env.close.assert_called_once()
 
+    def test_prune_infeasible_params_rejects_impossible_combinations(self):
+        with tempfile.TemporaryDirectory() as temp:
+            owner = ReforceXY(config=model_config(temp))
+            self.addCleanup(owner.close_envs)
+            owner.model_type = "PPO"
+            owner.n_envs = 4
+            with self.assertRaises(TrialPruned):
+                owner._prune_infeasible_params({"n_steps": 64, "batch_size": 7}, "s", 100)
+            with self.assertRaises(TrialPruned):
+                owner._prune_infeasible_params({"n_steps": 32, "batch_size": 7}, "s", 1000)
+            owner.model_type = "DQN"
+            with self.assertRaises(TrialPruned):
+                owner._prune_infeasible_params(
+                    {
+                        "gradient_steps": 0,
+                        "batch_size": 8,
+                        "buffer_size": 100,
+                        "learning_starts": 10,
+                    },
+                    "s",
+                    100,
+                )
+            with self.assertRaises(TrialPruned):
+                owner._prune_infeasible_params(
+                    {
+                        "gradient_steps": 4,
+                        "batch_size": 32,
+                        "buffer_size": 100,
+                        "learning_starts": 10,
+                    },
+                    "s",
+                    100,
+                )
+            with self.assertRaises(TrialPruned):
+                owner._prune_infeasible_params(
+                    {
+                        "gradient_steps": 4,
+                        "batch_size": 8,
+                        "buffer_size": 100,
+                        "learning_starts": 200,
+                    },
+                    "s",
+                    100,
+                )
+
+    def test_finalize_trial_outcome_raises_and_returns_best_reward(self):
+        with tempfile.TemporaryDirectory() as temp:
+            owner = ReforceXY(config=model_config(temp))
+            self.addCleanup(owner.close_envs)
+            owner.optuna_eval_callback = SimpleNamespace(is_pruned=False, best_mean_reward=1.5)
+            self.assertEqual(owner._finalize_trial_outcome("s", False), 1.5)
+            with self.assertRaises(TrialPruned):
+                owner._finalize_trial_outcome("s", True)
+            owner.optuna_eval_callback = SimpleNamespace(is_pruned=True, best_mean_reward=2.0)
+            with self.assertRaises(TrialPruned):
+                owner._finalize_trial_outcome("s", False)
+
+    def test_train_trial_handles_nan_errors_updates_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as temp:
+            owner = ReforceXY(config=model_config(temp))
+            self.addCleanup(owner.close_envs)
+            owner.activate_tensorboard = True
+            owner.progressbar_callback = mock.Mock()
+            owner.optuna_eval_callback = SimpleNamespace(
+                is_pruned=False,
+                use_masking=False,
+                best_mean_reward=0.0,
+                update_best_reward=mock.Mock(),
+            )
+            trial = SimpleNamespace(number=0)
+            dk = SimpleNamespace(
+                data_path=Path(temp),
+                data_dictionary={
+                    "train_features": pd.DataFrame(),
+                    "test_features": pd.DataFrame(),
+                },
+            )
+            train_env = mock.Mock()
+            eval_env = mock.Mock()
+
+            def run_trial(learn_error=None, model_extra=None, increments_updates=True):
+                class _TrialModel:
+                    learning_starts = 0
+                    _n_updates = 0
+
+                    def __init__(self, *args, **kwargs):
+                        for key, value in (model_extra or {}).items():
+                            setattr(self, key, value)
+
+                    def learn(self, **kwargs):
+                        if learn_error is not None:
+                            raise learn_error
+                        if increments_updates:
+                            self._n_updates = 1
+
+                with (
+                    mock.patch.object(
+                        owner,
+                        "_get_train_and_eval_environments",
+                        return_value=(train_env, eval_env),
+                    ),
+                    mock.patch.object(owner, "MODELCLASS", _TrialModel),
+                    mock.patch.object(ReforceXY, "_align_model_budget", return_value=100),
+                    mock.patch.object(owner, "get_eval_freq", return_value=10),
+                    mock.patch.object(owner, "get_callbacks", return_value=[]),
+                ):
+                    return owner._train_trial(
+                        {"n_steps": 8},
+                        "s",
+                        trial,
+                        dk,
+                        100,
+                        pd.DataFrame(),
+                        pd.DataFrame(),
+                    )
+
+            for error in (
+                AssertionError("nan"),
+                ValueError("nan"),
+                FloatingPointError("nan"),
+                RuntimeError("nan"),
+            ):
+                with self.subTest(error=type(error).__name__):
+                    self.assertTrue(run_trial(learn_error=error))
+            with self.subTest(error="ValueError-plain"), self.assertRaises(ValueError):
+                run_trial(learn_error=ValueError("boom"))
+            with self.subTest(error="RuntimeError-plain"), self.assertRaises(RuntimeError):
+                run_trial(learn_error=RuntimeError("boom"))
+            with self.subTest(error="off-policy-without-learning"), self.assertRaises(TrialPruned):
+                run_trial(model_extra={"replay_buffer": mock.Mock()}, increments_updates=False)
+            with (
+                self.subTest(error="happy"),
+                mock.patch(
+                    "ReforceXY.user_data.freqaimodels.ReforceXY.evaluate_policy",
+                    return_value=(1.25, None),
+                ),
+            ):
+                self.assertFalse(run_trial())
+            owner.optuna_eval_callback.update_best_reward.assert_called_with(1.25, mock.ANY)
+            self.assertEqual(train_env.close.call_count, 8)
+            self.assertEqual(eval_env.close.call_count, 8)
+
     def test_resolve_best_checkpoint_returns_none_when_archive_unreadable(self):
         with tempfile.TemporaryDirectory() as temp:
             owner = ReforceXY(config=model_config(temp))
