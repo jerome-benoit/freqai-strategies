@@ -945,11 +945,8 @@ class ReforceXY(BaseReinforcementLearningModel):
         )
         return ReforceXY._action_masks_cache[cache_key]
 
-    def unset_unsupported(self) -> None:
-        """
-        If user has activated any features that may conflict, this
-        function will set them to proper values and warn them
-        """
+    def _unset_invalid_env_counts(self) -> None:
+        """Reset n_envs and n_eval_envs to their defaults when they are not positive integers."""
         if not isinstance(self.n_envs, int) or self.n_envs < 1:
             logger.warning(
                 "Config [global]: n_envs=%r invalid; defaulting to %d",
@@ -964,6 +961,9 @@ class ReforceXY(BaseReinforcementLearningModel):
                 ReforceXY.DEFAULT_N_EVAL_ENVS,
             )
             self.n_eval_envs = ReforceXY.DEFAULT_N_EVAL_ENVS
+
+    def _normalize_parallelism_flags(self) -> None:
+        """Disable parallelism that cannot run with a single environment or with plotting."""
         if self.multiprocessing and self.n_envs <= 1:
             logger.warning(
                 "Config [global]: multiprocessing=True requires n_envs=%d>1; defaulting to False",
@@ -981,6 +981,9 @@ class ReforceXY(BaseReinforcementLearningModel):
                 "Config [global]: plot_new_best=True incompatible with multiprocessing=True; defaulting to False"
             )
             self.plot_new_best = False
+
+    def _normalize_frame_stacking(self) -> None:
+        """Reset invalid frame stacking and drop the redundant single-frame setting."""
         if not isinstance(self.frame_stacking, int) or self.frame_stacking < 0:
             logger.warning(
                 "Config [global]: frame_stacking=%r invalid; defaulting to %d",
@@ -993,6 +996,9 @@ class ReforceXY(BaseReinforcementLearningModel):
                 "Config [global]: frame_stacking=1 equivalent to no stacking; defaulting to 0"
             )
             self.frame_stacking = 0
+
+    def _unset_invalid_trial_budgets(self) -> None:
+        """Reset invalid evaluation and optuna purge budgets to their defaults."""
         if not isinstance(self.n_eval_steps, int) or self.n_eval_steps <= 0:
             logger.warning(
                 "Config [global]: n_eval_steps=%r invalid; defaulting to %d",
@@ -1019,6 +1025,9 @@ class ReforceXY(BaseReinforcementLearningModel):
                 "Config [global]: purge_period has no effect when continuous=True; defaulting to 0"
             )
             self.optuna_purge_period = 0
+
+    def _normalize_rl_config(self) -> None:
+        """Enable state info for hold-potential rewards and fix the tensorboard throttle."""
         hold_potential_enabled = self.rl_config.get("model_reward_parameters", {}).get(
             "hold_potential_enabled", ReforceXY.DEFAULT_HOLD_POTENTIAL_ENABLED
         )
@@ -1040,6 +1049,9 @@ class ReforceXY(BaseReinforcementLearningModel):
                 ReforceXY.DEFAULT_TENSORBOARD_THROTTLE,
             )
             self.rl_config["tensorboard_throttle"] = ReforceXY.DEFAULT_TENSORBOARD_THROTTLE
+
+    def _unset_stacking_conflicts(self) -> None:
+        """Warn about frame stacking conflicts with continual learning and recurrent models."""
         if self.continual_learning and bool(self.frame_stacking):
             logger.warning(
                 "Config [global]: continual_learning=True incompatible with frame_stacking=%d; defaulting to False",
@@ -1052,6 +1064,18 @@ class ReforceXY(BaseReinforcementLearningModel):
                 "LSTM already captures temporal dependencies. Consider setting frame_stacking=0",
                 self.frame_stacking,
             )
+
+    def unset_unsupported(self) -> None:
+        """
+        If user has activated any features that may conflict, this
+        function will set them to proper values and warn them
+        """
+        self._unset_invalid_env_counts()
+        self._normalize_parallelism_flags()
+        self._normalize_frame_stacking()
+        self._unset_invalid_trial_budgets()
+        self._normalize_rl_config()
+        self._unset_stacking_conflicts()
 
     def unset_outlier_removal(self) -> None:
         super().unset_outlier_removal()
