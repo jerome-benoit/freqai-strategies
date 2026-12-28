@@ -5104,9 +5104,8 @@ class InfoMetricsCallback(TensorboardCallback):
                     e,
                 )
 
-    def _on_training_start(self) -> None:
-        lr = getattr(self.model, "learning_rate", None)
-        lr_schedule, lr_iv, lr_fv = get_schedule_type(lr)
+    def _env_frame_stack(self) -> int:
+        """Read the environment frame stacking, walking down the wrapper chain."""
         n_stack = 1
         env = getattr(self, "training_env", None)
         while env is not None:
@@ -5115,85 +5114,79 @@ class InfoMetricsCallback(TensorboardCallback):
                     n_stack = int(env.n_stack)
                 break
             env = getattr(env, "venv", None)
-        hparam_dict: dict[str, Any] = {
-            "algorithm": self.model.__class__.__name__,
-            "n_envs": int(self.model.n_envs),
-            "n_stack": n_stack,
-            "lr_schedule": lr_schedule,
-            "learning_rate_iv": lr_iv,
-            "learning_rate_fv": lr_fv,
-            "gamma": float(self.model.gamma),
-            "batch_size": int(self.model.batch_size),
-        }
+        return n_stack
+
+    def _model_n_updates(self) -> dict[str, Any]:
+        """Report the model update count when it is a finite number."""
         try:
             n_updates = getattr(self.model, "n_updates", None)
             if n_updates is None:
                 n_updates = getattr(self.model, "_n_updates", None)
             if isinstance(n_updates, (int, float)) and np.isfinite(n_updates):
-                hparam_dict.update({"n_updates": int(n_updates)})
+                return {"n_updates": int(n_updates)}
         except Exception:
             pass
-        if ReforceXY._MODEL_TYPES[0] in self.model.__class__.__name__:  # "PPO"
-            cr = getattr(self.model, "clip_range", None)
-            cr_schedule, cr_iv, cr_fv = get_schedule_type(cr)
-            hparam_dict.update(
-                {
-                    "cr_schedule": cr_schedule,
-                    "clip_range_iv": cr_iv,
-                    "clip_range_fv": cr_fv,
-                    "gae_lambda": float(self.model.gae_lambda),
-                    "n_steps": int(self.model.n_steps),
-                    "n_epochs": int(self.model.n_epochs),
-                    "ent_coef": float(self.model.ent_coef),
-                    "vf_coef": float(self.model.vf_coef),
-                    "max_grad_norm": float(self.model.max_grad_norm),
-                }
-            )
-            if getattr(self.model, "target_kl", None) is not None:
-                hparam_dict["target_kl"] = float(self.model.target_kl)
-            if ReforceXY._MODEL_TYPES[1] in self.model.__class__.__name__:  # "RecurrentPPO"
-                policy = getattr(self.model, "policy", None)
-                if policy is not None:
-                    lstm_actor = getattr(policy, "lstm_actor", None)
-                    if lstm_actor is not None:
-                        hparam_dict.update(
-                            {
-                                "lstm_hidden_size": int(lstm_actor.hidden_size),
-                                "n_lstm_layers": int(lstm_actor.num_layers),
-                            }
-                        )
-        if ReforceXY._MODEL_TYPES[3] in self.model.__class__.__name__:  # "DQN"
-            hparam_dict.update(
-                {
-                    "buffer_size": int(self.model.buffer_size),
-                    "gradient_steps": int(self.model.gradient_steps),
-                    "learning_starts": int(self.model.learning_starts),
-                    "target_update_interval": int(self.model.target_update_interval),
-                    "exploration_initial_eps": float(self.model.exploration_initial_eps),
-                    "exploration_final_eps": float(self.model.exploration_final_eps),
-                    "exploration_fraction": float(self.model.exploration_fraction),
-                    "exploration_rate": float(self.model.exploration_rate),
-                }
-            )
-            train_freq = _build_train_freq(getattr(self.model, "train_freq", None))
-            if train_freq is not None:
-                hparam_dict.update({"train_freq": train_freq})
-            if ReforceXY._MODEL_TYPES[4] in self.model.__class__.__name__:  # "QRDQN"
-                hparam_dict.update({"n_quantiles": int(self.model.n_quantiles)})
-        metric_dict: dict[str, float | int] = {
-            "eval/mean_reward": 0.0,
-            "eval/mean_reward_std": 0.0,
-            "rollout/ep_rew_mean": 0.0,
-            "rollout/ep_len_mean": 0.0,
-            "train/n_updates": 0,
-            "train/progress_done": 0.0,
-            "train/progress_remaining": 0.0,
-            "train/learning_rate": 0.0,
-            "info/total_reward": 0.0,
-            "info/total_profit": 1.0,
-            "info/trade_count": 0,
-            "info/trade_duration": 0,
+        return {}
+
+    def _ppo_hparams(self) -> dict[str, Any]:
+        """Collect PPO and RecurrentPPO hyperparameters for the snapshot."""
+        if ReforceXY._MODEL_TYPES[0] not in self.model.__class__.__name__:  # "PPO"
+            return {}
+        hparam_dict: dict[str, Any] = {}
+        cr = getattr(self.model, "clip_range", None)
+        cr_schedule, cr_iv, cr_fv = get_schedule_type(cr)
+        hparam_dict.update(
+            {
+                "cr_schedule": cr_schedule,
+                "clip_range_iv": cr_iv,
+                "clip_range_fv": cr_fv,
+                "gae_lambda": float(self.model.gae_lambda),
+                "n_steps": int(self.model.n_steps),
+                "n_epochs": int(self.model.n_epochs),
+                "ent_coef": float(self.model.ent_coef),
+                "vf_coef": float(self.model.vf_coef),
+                "max_grad_norm": float(self.model.max_grad_norm),
+            }
+        )
+        if getattr(self.model, "target_kl", None) is not None:
+            hparam_dict["target_kl"] = float(self.model.target_kl)
+        if ReforceXY._MODEL_TYPES[1] in self.model.__class__.__name__:  # "RecurrentPPO"
+            policy = getattr(self.model, "policy", None)
+            if policy is not None:
+                lstm_actor = getattr(policy, "lstm_actor", None)
+                if lstm_actor is not None:
+                    hparam_dict.update(
+                        {
+                            "lstm_hidden_size": int(lstm_actor.hidden_size),
+                            "n_lstm_layers": int(lstm_actor.num_layers),
+                        }
+                    )
+        return hparam_dict
+
+    def _dqn_hparams(self) -> dict[str, Any]:
+        """Collect DQN and QRDQN hyperparameters for the snapshot."""
+        if ReforceXY._MODEL_TYPES[3] not in self.model.__class__.__name__:  # "DQN"
+            return {}
+        hparam_dict: dict[str, Any] = {
+            "buffer_size": int(self.model.buffer_size),
+            "gradient_steps": int(self.model.gradient_steps),
+            "learning_starts": int(self.model.learning_starts),
+            "target_update_interval": int(self.model.target_update_interval),
+            "exploration_initial_eps": float(self.model.exploration_initial_eps),
+            "exploration_final_eps": float(self.model.exploration_final_eps),
+            "exploration_fraction": float(self.model.exploration_fraction),
+            "exploration_rate": float(self.model.exploration_rate),
         }
+        train_freq = _build_train_freq(getattr(self.model, "train_freq", None))
+        if train_freq is not None:
+            hparam_dict["train_freq"] = train_freq
+        if ReforceXY._MODEL_TYPES[4] in self.model.__class__.__name__:  # "QRDQN"
+            hparam_dict["n_quantiles"] = int(self.model.n_quantiles)
+        return hparam_dict
+
+    def _family_metrics(self) -> dict[str, float | int]:
+        """Collect the PPO and DQN metric keys initialized by the snapshot."""
+        metric_dict: dict[str, float | int] = {}
         if ReforceXY._MODEL_TYPES[0] in self.model.__class__.__name__:  # "PPO"
             metric_dict.update(
                 {
@@ -5213,6 +5206,39 @@ class InfoMetricsCallback(TensorboardCallback):
                     "train/exploration_rate": 0.0,
                 }
             )
+        return metric_dict
+
+    def _on_training_start(self) -> None:
+        lr = getattr(self.model, "learning_rate", None)
+        lr_schedule, lr_iv, lr_fv = get_schedule_type(lr)
+        hparam_dict: dict[str, Any] = {
+            "algorithm": self.model.__class__.__name__,
+            "n_envs": int(self.model.n_envs),
+            "n_stack": self._env_frame_stack(),
+            "lr_schedule": lr_schedule,
+            "learning_rate_iv": lr_iv,
+            "learning_rate_fv": lr_fv,
+            "gamma": float(self.model.gamma),
+            "batch_size": int(self.model.batch_size),
+        }
+        hparam_dict.update(self._model_n_updates())
+        hparam_dict.update(self._ppo_hparams())
+        hparam_dict.update(self._dqn_hparams())
+        metric_dict: dict[str, float | int] = {
+            "eval/mean_reward": 0.0,
+            "eval/mean_reward_std": 0.0,
+            "rollout/ep_rew_mean": 0.0,
+            "rollout/ep_len_mean": 0.0,
+            "train/n_updates": 0,
+            "train/progress_done": 0.0,
+            "train/progress_remaining": 0.0,
+            "train/learning_rate": 0.0,
+            "info/total_reward": 0.0,
+            "info/total_profit": 1.0,
+            "info/trade_count": 0,
+            "info/trade_duration": 0,
+        }
+        metric_dict.update(self._family_metrics())
         self._safe_logger_record(
             "hparams",
             HParam(hparam_dict, metric_dict),
