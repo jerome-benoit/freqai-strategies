@@ -757,12 +757,15 @@ class TrainingObservationsTest(QaTestCase):
             ):
                 with self.subTest(error=type(error).__name__):
                     self.assertTrue(run_trial(learn_error=error))
+            plain_value_error = ValueError("boom")
+            plain_runtime_error = RuntimeError("boom")
+            replay_buffer = mock.Mock()
             with self.subTest(error="ValueError-plain"), self.assertRaises(ValueError):
-                run_trial(learn_error=ValueError("boom"))
+                run_trial(learn_error=plain_value_error)
             with self.subTest(error="RuntimeError-plain"), self.assertRaises(RuntimeError):
-                run_trial(learn_error=RuntimeError("boom"))
+                run_trial(learn_error=plain_runtime_error)
             with self.subTest(error="off-policy-without-learning"), self.assertRaises(TrialPruned):
-                run_trial(model_extra={"replay_buffer": mock.Mock()}, increments_updates=False)
+                run_trial(model_extra={"replay_buffer": replay_buffer}, increments_updates=False)
             with (
                 self.subTest(error="happy"),
                 mock.patch(
@@ -771,9 +774,12 @@ class TrainingObservationsTest(QaTestCase):
                 ),
             ):
                 self.assertFalse(run_trial())
-            owner.optuna_eval_callback.update_best_reward.assert_called_with(1.25, mock.ANY)
-            self.assertEqual(train_env.close.call_count, 8)
-            self.assertEqual(eval_env.close.call_count, 8)
+            owner.optuna_eval_callback.is_pruned = True
+            with self.subTest(error="pruned-skips-final-evaluation"):
+                self.assertFalse(run_trial())
+            owner.optuna_eval_callback.update_best_reward.assert_called_once_with(1.25, mock.ANY)
+            self.assertEqual(train_env.close.call_count, 9)
+            self.assertEqual(eval_env.close.call_count, 9)
 
     def test_resolve_best_checkpoint_returns_none_when_archive_unreadable(self):
         with tempfile.TemporaryDirectory() as temp:

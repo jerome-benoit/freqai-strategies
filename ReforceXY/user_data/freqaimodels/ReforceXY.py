@@ -3243,44 +3243,18 @@ class ReforceXY(BaseReinforcementLearningModel):
             model.learn(total_timesteps=total_timesteps, callback=callbacks)
             if off_policy and model._n_updates <= initial_updates:
                 raise TrialPruned(f"Hyperopt [{study_name}]: trial completed without learning")
-            if not self.optuna_eval_callback.is_pruned and eval_env is not None:
-                self._evaluate_final_trial_policy(model, eval_env)
-        except AssertionError as e:
-            logger.warning(
-                "Hyperopt [%s]: trial #%d encountered NaN (AssertionError): %r",
-                study_name,
-                trial.number,
-                e,
-                exc_info=True,
-            )
-            nan_encountered = True
-        except ValueError as e:
-            if any(x in str(e).lower() for x in ("nan", "inf")):
+            self._evaluate_final_trial_policy(model, eval_env)
+        except (AssertionError, FloatingPointError, ValueError, RuntimeError) as e:
+            if isinstance(e, (AssertionError, FloatingPointError)) or ReforceXY._is_nan_inf_error(
+                e
+            ):
+                label = "NaN" if isinstance(e, AssertionError) else "NaN/Inf"
                 logger.warning(
-                    "Hyperopt [%s]: trial #%d encountered NaN/Inf (ValueError): %r",
+                    "Hyperopt [%s]: trial #%d encountered %s (%s): %r",
                     study_name,
                     trial.number,
-                    e,
-                    exc_info=True,
-                )
-                nan_encountered = True
-            else:
-                raise
-        except FloatingPointError as e:
-            logger.warning(
-                "Hyperopt [%s]: trial #%d encountered NaN/Inf (FloatingPointError): %r",
-                study_name,
-                trial.number,
-                e,
-                exc_info=True,
-            )
-            nan_encountered = True
-        except RuntimeError as e:
-            if any(x in str(e).lower() for x in ("nan", "inf")):
-                logger.warning(
-                    "Hyperopt [%s]: trial #%d encountered NaN/Inf (RuntimeError): %r",
-                    study_name,
-                    trial.number,
+                    label,
+                    type(e).__name__,
                     e,
                     exc_info=True,
                 )
@@ -3293,9 +3267,16 @@ class ReforceXY(BaseReinforcementLearningModel):
             ReforceXY._close_trial_environments(train_env, eval_env)
         return nan_encountered
 
+    @staticmethod
+    def _is_nan_inf_error(error: Exception) -> bool:
+        """Return True when the error message mentions NaN or Inf."""
+        return any(x in str(error).lower() for x in ("nan", "inf"))
+
     def _evaluate_final_trial_policy(self, model: Any, eval_env: Any) -> None:
         """Evaluate final trial weights before teardown; the periodic callback may not
         run within a single-rollout budget."""
+        if self.optuna_eval_callback.is_pruned or eval_env is None:
+            return
         use_masking = self.optuna_eval_callback.use_masking
         final_mean_reward, _ = evaluate_policy(
             model,
