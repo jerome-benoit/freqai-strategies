@@ -5097,7 +5097,7 @@ class InfoMetricsCallback(TensorboardCallback):
             if not _is_number(x):
                 return False
             try:
-                return np.isfinite(float(x))
+                return bool(np.isfinite(float(x)))
             except Exception:
                 return False
 
