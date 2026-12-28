@@ -2,6 +2,7 @@
 
 import math
 import unittest
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -298,6 +299,11 @@ class PortfolioReturnsTest(QaTestCase):
         self.assertTrue(terminated)
         self.assertTrue(math.isnan(info["most_recent_return"]))
         self.assertTrue(math.isnan(info["most_recent_profit"]))
+
+    def test_plot_history_panel_skips_missing_series(self):
+        ax = mock.MagicMock()
+        self.assertFalse(MyRLEnv._plot_history_panel(ax, None, {}, "reward", "gray"))
+        ax.plot.assert_not_called()
 
 
 if __name__ == "__main__":
