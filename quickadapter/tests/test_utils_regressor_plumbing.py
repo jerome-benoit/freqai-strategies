@@ -16,6 +16,7 @@ from Utils import (
     _build_int_range,
     _optuna_suggest_int_from_range,
     _pop_early_stopping_rounds,
+    fit_regressor,
     get_ngboost_dist,
     get_refit_model_training_parameters,
     make_test_set_and_weights,
@@ -472,6 +473,42 @@ class UtilsRegressorPlumbingTest(QaTestCase):
                     make_test_set_and_weights(features, targets, weights, test_size),
                     (None, None),
                 )
+
+
+class FitRegressorEvalSetBranchTest(QaTestCase):
+    def test_histgradientboosting_fits_with_evaluation_set(self):
+        rng = np.random.default_rng(7)
+        X = pd.DataFrame({"f1": rng.random(30)})
+        y = pd.DataFrame({"y": rng.random(30)})
+        X_val = pd.DataFrame({"f1": rng.random(10)})
+        y_val = pd.DataFrame({"y": rng.random(10)})
+        model = fit_regressor(
+            "histgradientboostingregressor",
+            X,
+            y,
+            np.ones(30),
+            [(X_val, y_val)],
+            [np.ones(10)],
+            {"max_iter": 5},
+        )
+        self.assertEqual(model.predict(X).shape, (30,))
+
+    def test_ngboost_fits_with_evaluation_set(self):
+        rng = np.random.default_rng(11)
+        X = pd.DataFrame({"f1": rng.random(30)})
+        y = pd.DataFrame({"y": rng.random(30)})
+        X_val = pd.DataFrame({"f1": rng.random(10)})
+        y_val = pd.DataFrame({"y": rng.random(10)})
+        model = fit_regressor(
+            "ngboost",
+            X,
+            y,
+            np.ones(30),
+            [(X_val, y_val)],
+            [np.ones(10)],
+            {"n_estimators": 3},
+        )
+        self.assertEqual(model.predict(X).shape, (30,))
 
 
 if __name__ == "__main__":
