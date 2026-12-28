@@ -1710,6 +1710,86 @@ class ReforceXY(BaseReinforcementLearningModel):
         logger.info("Training [%s]: model selection finished", pair)
         return model
 
+    def _log_training_plan(
+        self,
+        dk: FreqaiDataKitchen,
+        train_timesteps: int,
+        eval_timesteps: int,
+        train_cycles: int,
+        total_timesteps: int,
+        train_days: float,
+        eval_days: float,
+        total_days: float,
+    ) -> None:
+        """Log the computed training plan, evaluation budget and enabled flags."""
+        logger.info("Model [%s]: type=%s", dk.pair, self.model_type)
+        logger.info(
+            "Training [%s]: %s steps (%s days), %s cycles, %s env(s) -> total %s steps (%s days)",
+            dk.pair,
+            train_timesteps,
+            train_days,
+            train_cycles,
+            self.n_envs,
+            total_timesteps,
+            total_days,
+        )
+        logger.info(
+            "Training [%s]: eval %s steps (%s days), %s episodes, %s env(s)",
+            dk.pair,
+            eval_timesteps,
+            eval_days,
+            self.n_eval_episodes,
+            self.n_eval_envs,
+        )
+        logger.info(
+            "Config [%s]: multiprocessing=%s, eval_multiprocessing=%s, "
+            "frame_stacking=%s, action_masking=%s, recurrent=%s, hyperopt=%s",
+            dk.pair,
+            self.multiprocessing,
+            self.eval_multiprocessing,
+            self.frame_stacking,
+            self.action_masking,
+            self.recurrent,
+            self.hyperopt,
+        )
+
+    def _evaluate_final_policy(self, model: Any) -> None:
+        """Evaluate the final weights before teardown; the periodic callback may not
+        run within a single-rollout budget."""
+        if self.eval_env is not None and self.eval_callback is not None:
+            use_masking = self.eval_callback.use_masking
+            final_mean_reward, _ = evaluate_policy(
+                model,
+                self.eval_env,
+                n_eval_episodes=self.n_eval_episodes,
+                warn=False,
+                use_masking=use_masking,
+            )
+            _update_eval_best_reward(self.eval_callback, float(final_mean_reward), model)
+
+    def _resolve_best_checkpoint(self, pair: str, model_filepath: Path, model: Any) -> Any | None:
+        """Load the best checkpoint, preserving the resumed replay buffer when present."""
+        current_best = np.isfinite(getattr(self.eval_callback, "best_mean_reward", np.nan))
+        if current_best and model_filepath.is_file():
+            logger.info("Model [%s]: found best model at %s", pair, model_filepath)
+            try:
+                best_model = self.MODELCLASS.load(model_filepath)
+                # SB3 archives exclude replay buffers; preserve experience for continuation.
+                if (
+                    model is not None
+                    and hasattr(model, "replay_buffer")
+                    and getattr(best_model, "replay_buffer", None) is not None
+                ):
+                    best_model.replay_buffer = model.replay_buffer
+                return best_model
+            except Exception as e:
+                logger.exception(
+                    "Model [%s]: failed to load best model: %r",
+                    pair,
+                    e,
+                )
+        return None
+
     def fit(
         self,
         data_dictionary: dict[str, Any],
@@ -1740,35 +1820,15 @@ class ReforceXY(BaseReinforcementLearningModel):
         eval_days = steps_to_days(eval_timesteps, self.config.get("timeframe"))
         total_days = steps_to_days(total_timesteps, self.config.get("timeframe"))
 
-        logger.info("Model [%s]: type=%s", dk.pair, self.model_type)
-        logger.info(
-            "Training [%s]: %s steps (%s days), %s cycles, %s env(s) -> total %s steps (%s days)",
-            dk.pair,
+        self._log_training_plan(
+            dk,
             train_timesteps,
-            train_days,
-            train_cycles,
-            self.n_envs,
-            total_timesteps,
-            total_days,
-        )
-        logger.info(
-            "Training [%s]: eval %s steps (%s days), %s episodes, %s env(s)",
-            dk.pair,
             eval_timesteps,
+            train_cycles,
+            total_timesteps,
+            train_days,
             eval_days,
-            self.n_eval_episodes,
-            self.n_eval_envs,
-        )
-        logger.info(
-            "Config [%s]: multiprocessing=%s, eval_multiprocessing=%s, "
-            "frame_stacking=%s, action_masking=%s, recurrent=%s, hyperopt=%s",
-            dk.pair,
-            self.multiprocessing,
-            self.eval_multiprocessing,
-            self.frame_stacking,
-            self.action_masking,
-            self.recurrent,
-            self.hyperopt,
+            total_days,
         )
 
         start_time = time.time()
@@ -1831,18 +1891,7 @@ class ReforceXY(BaseReinforcementLearningModel):
             )
             model.learn(total_timesteps=total_timesteps, callback=callbacks)
             logger.debug("Training [%s]: model.learn completed", dk.pair)
-            if self.eval_env is not None and self.eval_callback is not None:
-                # Evaluate final weights before teardown; the periodic callback may not run
-                # within a single-rollout budget.
-                use_masking = self.eval_callback.use_masking
-                final_mean_reward, _ = evaluate_policy(
-                    model,
-                    self.eval_env,
-                    n_eval_episodes=self.n_eval_episodes,
-                    warn=False,
-                    use_masking=use_masking,
-                )
-                _update_eval_best_reward(self.eval_callback, float(final_mean_reward), model)
+            self._evaluate_final_policy(model)
         except KeyboardInterrupt:
             logger.warning("Training [%s]: model fitting interrupted by user", dk.pair)
         finally:
@@ -1855,25 +1904,9 @@ class ReforceXY(BaseReinforcementLearningModel):
         self.dd.update_metric_tracker("fit_time", time_spent, dk.pair)
 
         model_filepath = Path(dk.data_path) / "best_model.zip"
-        current_best = np.isfinite(getattr(self.eval_callback, "best_mean_reward", np.nan))
-        if current_best and model_filepath.is_file():
-            logger.info("Model [%s]: found best model at %s", dk.pair, model_filepath)
-            try:
-                best_model = self.MODELCLASS.load(model_filepath)
-                # SB3 archives exclude replay buffers; preserve experience for continuation.
-                if (
-                    model is not None
-                    and hasattr(model, "replay_buffer")
-                    and getattr(best_model, "replay_buffer", None) is not None
-                ):
-                    best_model.replay_buffer = model.replay_buffer
-                return best_model
-            except Exception as e:
-                logger.exception(
-                    "Model [%s]: failed to load best model: %r",
-                    dk.pair,
-                    e,
-                )
+        best_model = self._resolve_best_checkpoint(dk.pair, model_filepath, model)
+        if best_model is not None:
+            return best_model
 
         logger.warning(
             "Model [%s]: no usable current best checkpoint at %s, using final model",
@@ -2562,6 +2595,124 @@ class ReforceXY(BaseReinforcementLearningModel):
             max(min_resource, ReforceXY._ceil_to_multiple(total_timesteps, rollout)),
         )
 
+    def _purge_study_if_needed(
+        self,
+        study_name: str,
+        storage: BaseStorage,
+        continuous: bool,
+        pair_purge_triggered: bool,
+        pair_purge_count: int,
+    ) -> None:
+        """Delete the study for continuous mode or on the configured retrain purge period."""
+        if continuous or pair_purge_triggered:
+            ReforceXY.delete_study(study_name, storage)
+            if continuous and not pair_purge_triggered:
+                logger.info(
+                    "Hyperopt [%s]: study deleted (continuous mode)",
+                    study_name,
+                )
+
+        if pair_purge_triggered:
+            logger.info(
+                "Hyperopt [%s]: study purged on retrain %s (purge_period=%s)",
+                study_name,
+                pair_purge_count,
+                self.optuna_purge_period,
+            )
+
+    def _reconcile_study_identity(
+        self, storage: BaseStorage, study_name: str, load_if_exists: bool
+    ) -> bool:
+        """Reset an incompatible study; report whether an existing study may be reloaded."""
+        if not load_if_exists:
+            return False
+        try:
+            existing_study_id = storage.get_study_id_from_name(study_name)
+        except KeyError:
+            return True
+        existing_identity = storage.get_study_user_attrs(existing_study_id).get(
+            "objective_identity"
+        )
+        if existing_identity != ReforceXY._OPTUNA_OBJECTIVE_IDENTITY:
+            logger.warning(
+                "Hyperopt [%s]: objective identity %r incompatible with %r; resetting study",
+                study_name,
+                existing_identity,
+                ReforceXY._OPTUNA_OBJECTIVE_IDENTITY,
+            )
+            ReforceXY.delete_study(study_name, storage)
+            # Fail closed if deletion failed rather than reload incompatible trials.
+            return False
+        return True
+
+    def _maybe_enqueue_warm_start(
+        self, study: Study, study_name: str, pair: str, pair_purge_triggered: bool
+    ) -> None:
+        """Enqueue the previously saved best params when warm start applies."""
+        if (
+            self.rl_config_optuna.get("warm_start", False) and not pair_purge_triggered
+        ) or pair_purge_triggered:
+            best_trial_params = self.load_best_trial_params(pair)
+            if best_trial_params:
+                study.enqueue_trial(best_trial_params)
+                logger.info(
+                    "Hyperopt [%s]: warm start enqueued previous best params",
+                    study_name,
+                )
+            else:
+                logger.info(
+                    "Hyperopt [%s]: warm start found no previous best params",
+                    study_name,
+                )
+
+    def _resolve_hyperopt_best_params(
+        self,
+        study: Study,
+        study_name: str,
+        pair: str,
+        hyperopt_failed: bool,
+        time_spent: float,
+    ) -> dict[str, Any] | None:
+        """Resolve the best params, falling back to the saved file when optimization failed."""
+        study_has_best_trial = ReforceXY.study_has_best_trial(study)
+        if not study_has_best_trial:
+            logger.error(
+                "Hyperopt [%s]: no best trial found after %.2f secs",
+                study_name,
+                time_spent,
+            )
+            hyperopt_failed = True
+
+        if hyperopt_failed:
+            best_trial_params = self.load_best_trial_params(pair)
+            if best_trial_params is None:
+                logger.error(
+                    "Hyperopt [%s]: no previously saved best params found",
+                    study_name,
+                )
+                return None
+        else:
+            best_trial_params = study.best_trial.params
+
+        logger.info(
+            "Hyperopt [%s]: completed in %.2f secs",
+            study_name,
+            time_spent,
+        )
+        if study_has_best_trial:
+            logger.info(
+                "Hyperopt [%s]: best trial #%d with score %s",
+                study_name,
+                study.best_trial.number,
+                study.best_trial.value,
+            )
+        if self.model_type == ReforceXY._MODEL_TYPES[1] and self.get_model_params().get(
+            "policy_kwargs", {}
+        ).get("shared_lstm", False):
+            best_trial_params = {**best_trial_params, "enable_critic_lstm": False}
+        logger.info("Hyperopt [%s]: best params: %s", study_name, best_trial_params)  # NOSONAR
+        return best_trial_params
+
     def optimize(
         self,
         dk: FreqaiDataKitchen,
@@ -2583,21 +2734,9 @@ class ReforceXY(BaseReinforcementLearningModel):
             self.optuna_purge_period > 0 and pair_purge_count % self.optuna_purge_period == 0
         )
 
-        if continuous or pair_purge_triggered:
-            ReforceXY.delete_study(study_name, storage)
-            if continuous and not pair_purge_triggered:
-                logger.info(
-                    "Hyperopt [%s]: study deleted (continuous mode)",
-                    study_name,
-                )
-
-        if pair_purge_triggered:
-            logger.info(
-                "Hyperopt [%s]: study purged on retrain %s (purge_period=%s)",
-                study_name,
-                pair_purge_count,
-                self.optuna_purge_period,
-            )
+        self._purge_study_if_needed(
+            study_name, storage, continuous, pair_purge_triggered, pair_purge_count
+        )
 
         reduction_factor = 3
         n_envs = self.n_envs
@@ -2617,26 +2756,9 @@ class ReforceXY(BaseReinforcementLearningModel):
             )
 
         direction = StudyDirection.MAXIMIZE
-        load_if_exists = not continuous and not pair_purge_triggered
-        if load_if_exists:
-            try:
-                existing_study_id = storage.get_study_id_from_name(study_name)
-            except KeyError:
-                pass
-            else:
-                existing_identity = storage.get_study_user_attrs(existing_study_id).get(
-                    "objective_identity"
-                )
-                if existing_identity != ReforceXY._OPTUNA_OBJECTIVE_IDENTITY:
-                    logger.warning(
-                        "Hyperopt [%s]: objective identity %r incompatible with %r; resetting study",
-                        study_name,
-                        existing_identity,
-                        ReforceXY._OPTUNA_OBJECTIVE_IDENTITY,
-                    )
-                    ReforceXY.delete_study(study_name, storage)
-                    # Fail closed if deletion failed rather than reload incompatible trials.
-                    load_if_exists = False
+        load_if_exists = self._reconcile_study_identity(
+            storage, study_name, not continuous and not pair_purge_triggered
+        )
         study: Study = create_study(
             study_name=study_name,
             sampler=self.create_sampler(),
@@ -2656,21 +2778,7 @@ class ReforceXY(BaseReinforcementLearningModel):
             continuous,
             load_if_exists,
         )
-        if (
-            self.rl_config_optuna.get("warm_start", False) and not pair_purge_triggered
-        ) or pair_purge_triggered:
-            best_trial_params = self.load_best_trial_params(dk.pair)
-            if best_trial_params:
-                study.enqueue_trial(best_trial_params)
-                logger.info(
-                    "Hyperopt [%s]: warm start enqueued previous best params",
-                    study_name,
-                )
-            else:
-                logger.info(
-                    "Hyperopt [%s]: warm start found no previous best params",
-                    study_name,
-                )
+        self._maybe_enqueue_warm_start(study, study_name, dk.pair, pair_purge_triggered)
         hyperopt_failed = False
         start_time = time.time()
         try:
@@ -2714,43 +2822,11 @@ class ReforceXY(BaseReinforcementLearningModel):
             n_pruned,
             n_failed,
         )
-        study_has_best_trial = ReforceXY.study_has_best_trial(study)
-        if not study_has_best_trial:
-            logger.error(
-                "Hyperopt [%s]: no best trial found after %.2f secs",
-                study_name,
-                time_spent,
-            )
-            hyperopt_failed = True
-
-        if hyperopt_failed:
-            best_trial_params = self.load_best_trial_params(dk.pair)
-            if best_trial_params is None:
-                logger.error(
-                    "Hyperopt [%s]: no previously saved best params found",
-                    study_name,
-                )
-                return None
-        else:
-            best_trial_params = study.best_trial.params
-
-        logger.info(
-            "Hyperopt [%s]: completed in %.2f secs",
-            study_name,
-            time_spent,
+        best_trial_params = self._resolve_hyperopt_best_params(
+            study, study_name, dk.pair, hyperopt_failed, time_spent
         )
-        if study_has_best_trial:
-            logger.info(
-                "Hyperopt [%s]: best trial #%d with score %s",
-                study_name,
-                study.best_trial.number,
-                study.best_trial.value,
-            )
-        if self.model_type == ReforceXY._MODEL_TYPES[1] and self.get_model_params().get(
-            "policy_kwargs", {}
-        ).get("shared_lstm", False):
-            best_trial_params = {**best_trial_params, "enable_critic_lstm": False}
-        logger.info("Hyperopt [%s]: best params: %s", study_name, best_trial_params)  # NOSONAR
+        if best_trial_params is None:
+            return None
 
         self.save_best_trial_params(best_trial_params, dk.pair)
 
