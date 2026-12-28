@@ -602,6 +602,18 @@ class TrainingObservationsTest(QaTestCase):
                 drawer.attach_return_values_to_return_dataframe(pair, candles),
             )
 
+    def test_resolve_best_checkpoint_returns_none_when_archive_unreadable(self):
+        with tempfile.TemporaryDirectory() as temp:
+            owner = ReforceXY(config=model_config(temp))
+            self.addCleanup(owner.close_envs)
+            owner.eval_callback = SimpleNamespace(best_mean_reward=1.0)
+            archive = Path(temp) / "best_model.zip"
+            archive.write_bytes(b"not a zip archive")
+            with mock.patch.object(owner, "MODELCLASS") as model_class:
+                model_class.load.side_effect = OSError("corrupt archive")
+                resolved = owner._resolve_best_checkpoint(PAIR, archive, None)
+            self.assertIsNone(resolved)
+
     def test_fit_live_predictions_skips_valueless_label_columns(self):
         pair = PAIR
         with tempfile.TemporaryDirectory() as temp:
