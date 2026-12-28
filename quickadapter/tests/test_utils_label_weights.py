@@ -10,8 +10,10 @@ from qa_support import QaTestCase
 from Utils import (
     LabelWeightSupportError,
     _effective_sample_size,
+    _gaussian_fill_weights,
     compose_label_lookahead,
     compose_sample_weights,
+    compute_label_weight_imputation_dependency_mask,
     compute_label_weights,
     nan_average,
     non_zero_diff,
@@ -309,6 +311,39 @@ class MetricWeightingStrategyTest(QaTestCase):
             ],
             np.ones(2),
         )
+
+
+class GaussianFillZeroWeightTest(QaTestCase):
+    def test_zero_weight_pivots_are_skipped_under_finite_support(self):
+        out = _gaussian_fill_weights(
+            20, np.array([2, 9]), np.array([0.0, 1.0]), 1.0, finite_support=True
+        )
+        self.assertLess(out[2], 1e-6)
+        self.assertGreater(out[9], 0.9)
+        control = _gaussian_fill_weights(
+            20, np.array([2, 9]), np.array([1.0, 1.0]), 1.0, finite_support=True
+        )
+        self.assertGreater(control[2], 0.9)
+
+
+class CombinedImputationMasksTest(QaTestCase):
+    def test_leading_nonfinite_runs_release_as_stably_zero(self):
+        masks = compute_label_weight_imputation_dependency_mask(
+            5,
+            {
+                "m1": [float("nan"), float("nan"), 1.0, 2.0, 3.0],
+                "m2": [float("nan"), 1.0, 2.0, 3.0, 4.0],
+            },
+            {
+                "strategy": "combined",
+                "metric_coefficients": {"m1": 1.0, "m2": 1.0},
+                "aggregation": "arithmetic_mean",
+                "softmax_temperature": 1.0,
+            },
+        )
+        self.assertEqual(masks.stable_release_index, 2)
+        self.assertEqual(masks.dependency_mask.tolist(), [True, True, False, False, False])
+        self.assertEqual(masks.leading_stable_mask.tolist(), [True, False, False, False, False])
 
 
 if __name__ == "__main__":

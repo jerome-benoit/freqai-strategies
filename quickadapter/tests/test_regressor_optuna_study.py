@@ -2,6 +2,7 @@
 
 import datetime
 import json
+import sys
 import unittest
 from collections.abc import Callable
 from pathlib import Path
@@ -1156,6 +1157,32 @@ class HpObjectiveTest(QaTestCase):
         pd.testing.assert_frame_equal(eval_set[0][1], validation.labels)
         fitted.predict.assert_called_once()
         pd.testing.assert_frame_equal(fitted.predict.call_args[0][0], validation.features)
+
+
+class JournalCorruptionRetryTest(QaTestCase):
+    def test_recoverable_build_failure_quarantines_and_rebuilds_once(self):
+        with temporary_directory() as temp:
+            model = regressor(temp, live=True, storage="file")
+            journal = model.full_path / f"optuna-{PAIR.split('/')[0]}.log"
+            journal.write_text('{"corrupt": \n{"op_code": 0}\n')
+            module = sys.modules[REGRESSOR.__module__]
+            real_backend = module.JournalFileBackend
+            calls = {"count": 0}
+
+            def fake_backend(path):
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    raise ValueError("boom")
+                return real_backend(path)
+
+            with mock.patch.object(module, "JournalFileBackend", side_effect=fake_backend):
+                storage = model.optuna_create_storage(PAIR)
+            self.assertEqual(calls["count"], 2)
+            self.assertIsInstance(storage, optuna.storages.JournalStorage)
+            self.assertEqual(journal.read_text(), "")
+            quarantined = [path for path in model.full_path.iterdir() if ".corrupt-" in path.name]
+            self.assertEqual(len(quarantined), 1)
+            self.assertIn("corrupt", quarantined[0].read_text())
 
 
 if __name__ == "__main__":
