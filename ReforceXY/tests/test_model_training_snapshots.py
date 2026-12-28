@@ -158,8 +158,10 @@ class TrainingStartSnapshotTest(QaTestCase):
             def n_stack(self):
                 raise RuntimeError("unavailable")
 
+        model = _StubModel()
+        broken = _BrokenStack()
         with self.assertRaises(RuntimeError):
-            self._snapshot(_StubModel(), training_env=_BrokenStack())
+            self._snapshot(model, training_env=broken)
 
     def test_ppp_hyperparameters_and_metrics(self):
         entry = self._snapshot(_PPOModel())
