@@ -1116,3 +1116,21 @@ class TrainingObservationsTest(QaTestCase):
             )
             model.rl_model_predict(pd.DataFrame({"f": np.arange(5)}), dk, policy)
             np.testing.assert_array_equal(dk.do_predict, [0, 0, 0, 0, 1])
+
+    def test_load_persisted_artifacts_rejects_foreign_policy_type(self):
+        class _ForeignPolicy:
+            pass
+
+        model_stub = mock.MagicMock()
+        model_stub.live = True
+        model_stub.MODELCLASS = _ForeignPolicy
+        model_stub._DEPLOYMENT_COORDINATE_MARKER_KEY = "marker"
+        model_stub._DEPLOYMENT_COORDINATE_GENERATION = "generation"
+        model_stub.dd.meta_data_dictionary.get.return_value = {
+            METADATA: {"marker": "generation"},
+            FEATURE_PIPELINE: mock.sentinel.pipeline,
+        }
+        with self.assertRaises(ValueError):
+            ReforceXY._load_persisted_artifacts(
+                model_stub, mock.MagicMock(), "BTC/USDC:USDT", {}, object()
+            )

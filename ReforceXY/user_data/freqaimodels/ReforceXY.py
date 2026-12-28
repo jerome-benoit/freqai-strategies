@@ -1454,6 +1454,89 @@ class ReforceXY(BaseReinforcementLearningModel):
             callbacks.append(self.optuna_eval_callback)
         return callbacks
 
+    def _deployment_window_is_stale(self, previous: Any, as_of_ts: int | None, pair: str) -> bool:
+        """True when the persisted artifact predates the current evaluation window."""
+        # The drawer timestamp may advance without saving a new policy.
+        # Bound the actual artifact before loading policy, pipeline or replay.
+        name, separator, timestamp = previous.get("model_filename", "").rpartition("_")
+        return (
+            as_of_ts is None
+            or not previous.get("trained_timestamp")
+            or not separator
+            or name != f"cb_{pair.split('/')[0].lower()}"
+            or not timestamp.isdecimal()
+            or int(timestamp) >= as_of_ts
+        )
+
+    def _load_persisted_artifacts(
+        self,
+        dk: FreqaiDataKitchen,
+        pair: str,
+        previous: Any,
+        model: Any,
+    ) -> tuple[Any, dict[str, Any], Pipeline]:
+        """Load policy, metadata and feature pipeline from the persisted artifacts."""
+        cached = self.dd.meta_data_dictionary.get(pair, {}) if self.live else {}
+        metadata = cached.get(METADATA)
+        feature_pipeline = cached.get(FEATURE_PIPELINE)
+        prefix: Path | None = None
+        if model is None or metadata is None or feature_pipeline is None:
+            # The current kitchen points to the new window, not deployed files.
+            previous_dk = copy.copy(dk)
+            previous_dk.data_path = Path(previous["data_path"])
+            previous_dk.model_filename = previous["model_filename"]
+            prefix = previous_dk.data_path / previous_dk.model_filename
+            if metadata is None:
+                with Path(f"{prefix}_{METADATA}.json").open("r") as fp:
+                    metadata = rapidjson.load(fp, number_mode=METADATA_NUMBER_MODE)
+        if (
+            metadata.get(self._DEPLOYMENT_COORDINATE_MARKER_KEY)
+            != self._DEPLOYMENT_COORDINATE_GENERATION
+        ):
+            raise ValueError(
+                "persisted deployment coordinate/reward generation is missing or incompatible"
+            )
+        if feature_pipeline is None:
+            if prefix is None:
+                raise ValueError("persisted feature pipeline requires a model prefix to load")
+            with Path(f"{prefix}_{FEATURE_PIPELINE}.pkl").open("rb") as fp:
+                feature_pipeline = cloudpickle.load(fp)
+        if model is None:
+            if prefix is None:
+                raise ValueError("persisted model requires a model prefix to load")
+            model = self.MODELCLASS.load(
+                Path(f"{prefix}_model"),
+                device=self.model_training_parameters.get("device", "auto"),
+            )
+        if not isinstance(model, self.MODELCLASS):
+            raise ValueError("persisted policy type differs from the configured model")
+        return model, metadata, feature_pipeline
+
+    def _reconcile_persisted_policy(
+        self,
+        model: Any,
+        cached_model: Any,
+        metadata: dict[str, Any],
+        previous: Any,
+        pair: str,
+    ) -> Any:
+        """Rebuild the training policy from the cached model, replaying buffers when present."""
+        if cached_model is None:
+            ReforceXY._restore_replay(model, metadata, Path(previous["data_path"]), pair)
+        if cached_model is not None:
+            # SB3 archives preserve policy/optimizer state but exclude envs and loggers.
+            with BytesIO() as archive:
+                model.save(archive)
+                archive.seek(0)
+                model = self.MODELCLASS.load(archive, device=cached_model.device)
+            # Off-policy experience is excluded from SB3 model archives.
+            replay_buffer = getattr(cached_model, "replay_buffer", None)
+            if replay_buffer is not None and replay_buffer.size() > 0:
+                model.replay_buffer = copy.deepcopy(replay_buffer)
+            elif hasattr(model, "load_replay_buffer"):
+                ReforceXY._restore_replay(model, metadata, Path(previous["data_path"]), pair)
+        return model
+
     def _resolve_deployment_state(
         self, dk: FreqaiDataKitchen, pair: str, *, as_of_ts: int | None = None
     ) -> tuple[Any, Pipeline] | None:
@@ -1465,54 +1548,12 @@ class ReforceXY(BaseReinforcementLearningModel):
         previous = self.dd.pair_dict.get(pair, {})
         if model is None and not previous.get("model_filename"):
             return None
-        if not self.live:
-            # The drawer timestamp may advance without saving a new policy.
-            # Bound the actual artifact before loading policy, pipeline or replay.
-            name, separator, timestamp = previous.get("model_filename", "").rpartition("_")
-            if (
-                as_of_ts is None
-                or not previous.get("trained_timestamp")
-                or not separator
-                or name != f"cb_{pair.split('/')[0].lower()}"
-                or not timestamp.isdecimal()
-                or int(timestamp) >= as_of_ts
-            ):
-                return None
+        if not self.live and self._deployment_window_is_stale(previous, as_of_ts, pair):
+            return None
         try:
-            cached = self.dd.meta_data_dictionary.get(pair, {}) if self.live else {}
-            metadata = cached.get(METADATA)
-            feature_pipeline = cached.get(FEATURE_PIPELINE)
-            prefix: Path | None = None
-            if model is None or metadata is None or feature_pipeline is None:
-                # The current kitchen points to the new window, not deployed files.
-                previous_dk = copy.copy(dk)
-                previous_dk.data_path = Path(previous["data_path"])
-                previous_dk.model_filename = previous["model_filename"]
-                prefix = previous_dk.data_path / previous_dk.model_filename
-                if metadata is None:
-                    with Path(f"{prefix}_{METADATA}.json").open("r") as fp:
-                        metadata = rapidjson.load(fp, number_mode=METADATA_NUMBER_MODE)
-            if (
-                metadata.get(self._DEPLOYMENT_COORDINATE_MARKER_KEY)
-                != self._DEPLOYMENT_COORDINATE_GENERATION
-            ):
-                raise ValueError(
-                    "persisted deployment coordinate/reward generation is missing or incompatible"
-                )
-            if feature_pipeline is None:
-                if prefix is None:
-                    raise ValueError("persisted feature pipeline requires a model prefix to load")
-                with Path(f"{prefix}_{FEATURE_PIPELINE}.pkl").open("rb") as fp:
-                    feature_pipeline = cloudpickle.load(fp)
-            if model is None:
-                if prefix is None:
-                    raise ValueError("persisted model requires a model prefix to load")
-                model = self.MODELCLASS.load(
-                    Path(f"{prefix}_model"),
-                    device=self.model_training_parameters.get("device", "auto"),
-                )
-            if not isinstance(model, self.MODELCLASS):
-                raise ValueError("persisted policy type differs from the configured model")
+            model, metadata, feature_pipeline = self._load_persisted_artifacts(
+                dk, pair, previous, model
+            )
             ReforceXY._resolve_discount_gamma({"gamma": getattr(model, "gamma", None)})
             for name, expected, actual in (
                 ("features", dk.training_features_list, metadata["training_features_list"]),
@@ -1525,20 +1566,7 @@ class ReforceXY(BaseReinforcementLearningModel):
             ):
                 if list(expected) != list(actual):
                     raise ValueError(f"persisted {name} differ in names or order")
-            if cached_model is None:
-                ReforceXY._restore_replay(model, metadata, Path(previous["data_path"]), pair)
-            if cached_model is not None:
-                # SB3 archives preserve policy/optimizer state but exclude envs and loggers.
-                with BytesIO() as archive:
-                    model.save(archive)
-                    archive.seek(0)
-                    model = self.MODELCLASS.load(archive, device=cached_model.device)
-                # Off-policy experience is excluded from SB3 model archives.
-                replay_buffer = getattr(cached_model, "replay_buffer", None)
-                if replay_buffer is not None and replay_buffer.size() > 0:
-                    model.replay_buffer = copy.deepcopy(replay_buffer)
-                elif hasattr(model, "load_replay_buffer"):
-                    ReforceXY._restore_replay(model, metadata, Path(previous["data_path"]), pair)
+            model = self._reconcile_persisted_policy(model, cached_model, metadata, previous, pair)
             state = model, copy.deepcopy(feature_pipeline)
         except Exception as exc:
             raise DependencyException(
@@ -4750,6 +4778,77 @@ class MyRLEnv(Base5ActionRLEnv):
             return DataFrame()
         return history
 
+    @staticmethod
+    def _plot_trade_markers(ax, fig, trades, history_type, history_price):
+        """Overlay long/short enter and exit markers on the price panel."""
+
+        def transform_y_offset(ax, offset):
+            return mtransforms.offset_copy(ax.transData, fig=fig, y=offset)
+
+        def plot_markers(ax, xs, ys, marker, color, size, offset):
+            ax.plot(
+                xs,
+                ys,
+                marker=marker,
+                color=color,
+                markersize=size,
+                fillstyle="full",
+                transform=transform_y_offset(ax, offset),
+                linestyle="none",
+                zorder=3,
+            )
+
+        trade_markers_config = [
+            ("long_enter", "^", "forestgreen", 5, -0.1, "Long enter"),
+            ("short_enter", "v", "firebrick", 5, 0.1, "Short enter"),
+            ("long_exit", ".", "cornflowerblue", 4, 0.1, "Long exit"),
+            ("short_exit", ".", "thistle", 4, -0.1, "Short exit"),
+        ]
+
+        legend_scale_factor = 1.5
+        markers_legend = []
+
+        for (
+            type_name,
+            marker,
+            color,
+            size,
+            offset,
+            label,
+        ) in trade_markers_config:
+            mask = history_type == type_name
+            if mask.any():
+                xs = trades.loc[mask, "tick"]
+                ys = trades.loc[mask, "price"]
+
+                plot_markers(ax, xs, ys, marker, color, size, offset)
+
+            markers_legend.append(
+                Line2D(
+                    [0],
+                    [0],
+                    marker=marker,
+                    color="w",
+                    markerfacecolor=color,
+                    markersize=size * legend_scale_factor,
+                    linestyle="none",
+                    label=label,
+                )
+            )
+        ax.legend(handles=markers_legend, loc="upper right", fontsize=8)
+
+    @staticmethod
+    def _plot_history_panel(ax, ticks, history, series_name, color, label=None):
+        """Plot one history series on its panel; True when a non-empty series was drawn."""
+        series = history.get(series_name)
+        if series is not None and len(series) > 0:
+            kwargs = {"linewidth": 1, "color": color}
+            if label is not None:
+                kwargs["label"] = label
+            ax.plot(ticks, series, **kwargs)
+            return True
+        return False
+
     def get_env_plot(self) -> plt.Figure:
         """
         Plot trades and environment data
@@ -4762,22 +4861,6 @@ class MyRLEnv(Base5ActionRLEnv):
                 height_ratios=[5, 1, 1, 1, 1],
                 sharex=True,
             )
-
-            def transform_y_offset(ax, offset):
-                return mtransforms.offset_copy(ax.transData, fig=fig, y=offset)
-
-            def plot_markers(ax, xs, ys, marker, color, size, offset):
-                ax.plot(
-                    xs,
-                    ys,
-                    marker=marker,
-                    color=color,
-                    markersize=size,
-                    fillstyle="full",
-                    transform=transform_y_offset(ax, offset),
-                    linestyle="none",
-                    zorder=3,
-                )
 
             history = self.get_env_history()
             if len(history) == 0:
@@ -4802,86 +4885,27 @@ class MyRLEnv(Base5ActionRLEnv):
             history_type = trades.get("type")
             history_price = trades.get("price")
             if history_type is not None and history_price is not None:
-                trade_markers_config = [
-                    ("long_enter", "^", "forestgreen", 5, -0.1, "Long enter"),
-                    ("short_enter", "v", "firebrick", 5, 0.1, "Short enter"),
-                    ("long_exit", ".", "cornflowerblue", 4, 0.1, "Long exit"),
-                    ("short_exit", ".", "thistle", 4, -0.1, "Short exit"),
-                ]
-
-                legend_scale_factor = 1.5
-                markers_legend = []
-
-                for (
-                    type_name,
-                    marker,
-                    color,
-                    size,
-                    offset,
-                    label,
-                ) in trade_markers_config:
-                    mask = history_type == type_name
-                    if mask.any():
-                        xs = trades.loc[mask, "tick"]
-                        ys = trades.loc[mask, "price"]
-
-                        plot_markers(axs[0], xs, ys, marker, color, size, offset)
-
-                    markers_legend.append(
-                        Line2D(
-                            [0],
-                            [0],
-                            marker=marker,
-                            color="w",
-                            markerfacecolor=color,
-                            markersize=size * legend_scale_factor,
-                            linestyle="none",
-                            label=label,
-                        )
-                    )
-                axs[0].legend(handles=markers_legend, loc="upper right", fontsize=8)
+                MyRLEnv._plot_trade_markers(axs[0], fig, trades, history_type, history_price)
 
             axs[1].set_ylabel("pnl")
-            pnl_series = history.get("pnl")
-            if pnl_series is not None and len(pnl_series) > 0:
-                axs[1].plot(
-                    ticks,
-                    pnl_series,
-                    linewidth=1,
-                    color="gray",
-                    label="pnl",
-                )
-            pre_pnl_series = history.get("pre_pnl")
-            if pre_pnl_series is not None and len(pre_pnl_series) > 0:
-                axs[1].plot(
-                    ticks,
-                    pre_pnl_series,
-                    linewidth=1,
-                    color="deepskyblue",
-                    label="pre_pnl",
-                )
-            if (pnl_series is not None and len(pnl_series) > 0) or (
-                pre_pnl_series is not None and len(pre_pnl_series) > 0
-            ):
+            pnl_plotted = MyRLEnv._plot_history_panel(axs[1], ticks, history, "pnl", "gray", "pnl")
+            pre_pnl_plotted = MyRLEnv._plot_history_panel(
+                axs[1], ticks, history, "pre_pnl", "deepskyblue", "pre_pnl"
+            )
+            if pnl_plotted or pre_pnl_plotted:
                 axs[1].legend(loc="upper left", fontsize=8)
             axs[1].axhline(y=0, label="0", alpha=0.33, color="gray")
 
             axs[2].set_ylabel("reward")
-            reward_series = history.get("reward")
-            if reward_series is not None and len(reward_series) > 0:
-                axs[2].plot(ticks, reward_series, linewidth=1, color="gray")
+            MyRLEnv._plot_history_panel(axs[2], ticks, history, "reward", "gray")
             axs[2].axhline(y=0, label="0", alpha=0.33)
 
             axs[3].set_ylabel("total_profit")
-            total_profit_series = history.get("total_profit")
-            if total_profit_series is not None and len(total_profit_series) > 0:
-                axs[3].plot(ticks, total_profit_series, linewidth=1, color="gray")
+            MyRLEnv._plot_history_panel(axs[3], ticks, history, "total_profit", "gray")
             axs[3].axhline(y=1, label="1", alpha=0.33)
 
             axs[4].set_ylabel("total_reward")
-            total_reward_series = history.get("total_reward")
-            if total_reward_series is not None and len(total_reward_series) > 0:
-                axs[4].plot(ticks, total_reward_series, linewidth=1, color="gray")
+            MyRLEnv._plot_history_panel(axs[4], ticks, history, "total_reward", "gray")
             axs[4].axhline(y=0, label="0", alpha=0.33)
             axs[4].set_xlabel("tick")
 
