@@ -1189,18 +1189,8 @@ class ReforceXY(BaseReinforcementLearningModel):
             env_info=env_dict,
         )
 
-    def get_model_params(self) -> dict[str, Any]:
-        """
-        Get model parameters
-        """
-        if self._model_params_cache is not None:
-            return copy.deepcopy(self._model_params_cache)
-
-        model_params: dict[str, Any] = copy.deepcopy(self.model_training_parameters)
-
-        model_params.setdefault("seed", ReforceXY.DEFAULT_SEED)
-        model_params.setdefault("gamma", ReforceXY.DEFAULT_DISCOUNT_GAMMA)
-
+    def _apply_linear_schedules(self, model_params: dict[str, Any]) -> None:
+        """Replace numeric learning rates with linear schedules when enabled."""
         if not self.hyperopt and self.lr_schedule:
             lr = model_params.get("learning_rate", 0.0003)
             if isinstance(lr, (int, float)):
@@ -1212,7 +1202,6 @@ class ReforceXY(BaseReinforcementLearningModel):
                     "Config [global]: learning rate linear schedule enabled, initial=%.6f",
                     lr,
                 )
-
         # "PPO"
         if not self.hyperopt and ReforceXY._MODEL_TYPES[0] in self.model_type and self.cr_schedule:
             cr = model_params.get("clip_range", 0.2)
@@ -1226,6 +1215,8 @@ class ReforceXY(BaseReinforcementLearningModel):
                     cr,
                 )
 
+    def _apply_dqn_gradient_defaults(self, model_params: dict[str, Any]) -> None:
+        """Derive gradient steps for DQN families and drop the unused subsample hint."""
         # "DQN"
         if ReforceXY._MODEL_TYPES[3] in self.model_type:
             if model_params.get("gradient_steps") is None:
@@ -1234,6 +1225,82 @@ class ReforceXY(BaseReinforcementLearningModel):
                 )
             if "subsample_steps" in model_params:
                 model_params.pop("subsample_steps", None)
+
+    @staticmethod
+    def _resolve_ppo_net_arch(
+        model_type: str,
+        net_arch: list[int] | dict[str, list[int]] | NetArchSize,
+        default_net_arch: list[int],
+    ) -> list[int] | dict[str, list[int]]:
+        """Resolve the PPO pi/vf network architecture, warning and defaulting on invalid input."""
+        if isinstance(net_arch, str):
+            if net_arch in ReforceXY._NET_ARCH_SIZES:
+                return get_net_arch(model_type, cast("NetArchSize", net_arch))
+            logger.warning(
+                "Config [global]: net_arch=%r invalid; defaulting to %r. Valid: %s",
+                net_arch,
+                {"pi": default_net_arch, "vf": default_net_arch},
+                ", ".join(ReforceXY._NET_ARCH_SIZES),
+            )
+            return {"pi": default_net_arch, "vf": default_net_arch}
+        if isinstance(net_arch, list):
+            return {"pi": net_arch, "vf": net_arch}
+        if isinstance(net_arch, dict):
+            pi = net_arch.get("pi")
+            vf = net_arch.get("vf")
+            return {
+                "pi": pi if isinstance(pi, list) else default_net_arch,
+                "vf": vf if isinstance(vf, list) else default_net_arch,
+            }
+        logger.warning(
+            "Config [global]: net_arch type=%s invalid; defaulting to %r. Valid: %s",
+            type(net_arch).__name__,
+            {"pi": default_net_arch, "vf": default_net_arch},
+            ", ".join(ReforceXY._NET_ARCH_SIZES),
+        )
+        return {"pi": default_net_arch, "vf": default_net_arch}
+
+    @staticmethod
+    def _resolve_policy_net_arch(
+        model_type: str,
+        net_arch: list[int] | dict[str, list[int]] | NetArchSize,
+        default_net_arch: list[int],
+    ) -> list[int] | dict[str, list[int]]:
+        """Resolve a flat network architecture, warning and defaulting on invalid input."""
+        if isinstance(net_arch, str):
+            if net_arch in ReforceXY._NET_ARCH_SIZES:
+                return get_net_arch(model_type, cast("NetArchSize", net_arch))
+            logger.warning(
+                "Config [global]: net_arch=%r invalid; defaulting to %r. Valid: %s",
+                net_arch,
+                default_net_arch,
+                ", ".join(ReforceXY._NET_ARCH_SIZES),
+            )
+            return default_net_arch
+        if isinstance(net_arch, list):
+            return net_arch
+        logger.warning(
+            "Config [global]: net_arch type=%s invalid; defaulting to %r. Valid: %s",
+            type(net_arch).__name__,
+            default_net_arch,
+            ", ".join(ReforceXY._NET_ARCH_SIZES),
+        )
+        return default_net_arch
+
+    def get_model_params(self) -> dict[str, Any]:
+        """
+        Get model parameters
+        """
+        if self._model_params_cache is not None:
+            return copy.deepcopy(self._model_params_cache)
+
+        model_params: dict[str, Any] = copy.deepcopy(self.model_training_parameters)
+
+        model_params.setdefault("seed", ReforceXY.DEFAULT_SEED)
+        model_params.setdefault("gamma", ReforceXY.DEFAULT_DISCOUNT_GAMMA)
+
+        self._apply_linear_schedules(model_params)
+        self._apply_dqn_gradient_defaults(model_params)
 
         if not model_params.get("policy_kwargs"):
             model_params["policy_kwargs"] = {}
@@ -1246,72 +1313,13 @@ class ReforceXY(BaseReinforcementLearningModel):
 
         # "PPO"
         if ReforceXY._MODEL_TYPES[0] in self.model_type:
-            if isinstance(net_arch, str):
-                if net_arch in ReforceXY._NET_ARCH_SIZES:
-                    model_params["policy_kwargs"]["net_arch"] = get_net_arch(
-                        self.model_type,
-                        cast("NetArchSize", net_arch),
-                    )
-                else:
-                    logger.warning(
-                        "Config [global]: net_arch=%r invalid; defaulting to %r. Valid: %s",
-                        net_arch,
-                        {"pi": default_net_arch, "vf": default_net_arch},
-                        ", ".join(ReforceXY._NET_ARCH_SIZES),
-                    )
-                    model_params["policy_kwargs"]["net_arch"] = {
-                        "pi": default_net_arch,
-                        "vf": default_net_arch,
-                    }
-            elif isinstance(net_arch, list):
-                model_params["policy_kwargs"]["net_arch"] = {
-                    "pi": net_arch,
-                    "vf": net_arch,
-                }
-            elif isinstance(net_arch, dict):
-                pi = (
-                    net_arch.get("pi") if isinstance(net_arch.get("pi"), list) else default_net_arch
-                )
-                vf = (
-                    net_arch.get("vf") if isinstance(net_arch.get("vf"), list) else default_net_arch
-                )
-                model_params["policy_kwargs"]["net_arch"] = {"pi": pi, "vf": vf}
-            else:
-                logger.warning(
-                    "Config [global]: net_arch type=%s invalid; defaulting to %r. Valid: %s",
-                    type(net_arch).__name__,
-                    {"pi": default_net_arch, "vf": default_net_arch},
-                    ", ".join(ReforceXY._NET_ARCH_SIZES),
-                )
-                model_params["policy_kwargs"]["net_arch"] = {
-                    "pi": default_net_arch,
-                    "vf": default_net_arch,
-                }
+            model_params["policy_kwargs"]["net_arch"] = ReforceXY._resolve_ppo_net_arch(
+                self.model_type, net_arch, default_net_arch
+            )
         else:
-            if isinstance(net_arch, str):
-                if net_arch in ReforceXY._NET_ARCH_SIZES:
-                    model_params["policy_kwargs"]["net_arch"] = get_net_arch(
-                        self.model_type,
-                        cast("NetArchSize", net_arch),
-                    )
-                else:
-                    logger.warning(
-                        "Config [global]: net_arch=%r invalid; defaulting to %r. Valid: %s",
-                        net_arch,
-                        default_net_arch,
-                        ", ".join(ReforceXY._NET_ARCH_SIZES),
-                    )
-                    model_params["policy_kwargs"]["net_arch"] = default_net_arch
-            elif isinstance(net_arch, list):
-                model_params["policy_kwargs"]["net_arch"] = net_arch
-            else:
-                logger.warning(
-                    "Config [global]: net_arch type=%s invalid; defaulting to %r. Valid: %s",
-                    type(net_arch).__name__,
-                    default_net_arch,
-                    ", ".join(ReforceXY._NET_ARCH_SIZES),
-                )
-                model_params["policy_kwargs"]["net_arch"] = default_net_arch
+            model_params["policy_kwargs"]["net_arch"] = ReforceXY._resolve_policy_net_arch(
+                self.model_type, net_arch, default_net_arch
+            )
 
         model_params["policy_kwargs"]["activation_fn"] = get_activation_fn(
             model_params.get("policy_kwargs", {}).get(
@@ -5763,104 +5771,109 @@ def get_optimizer_class(
     }.get(optimizer_class_name, th.optim.Adam)
 
 
-def convert_optuna_params_to_model_params(
-    model_type: str, optuna_params: dict[str, Any]
-) -> dict[str, Any]:
+def _convert_ppo_optuna_params(
+    optuna_params: dict[str, Any], model_type: str, lr: Any
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Convert PPO-family hyperopt params; returns model and policy kwargs updates."""
     model_params: dict[str, Any] = {}
     policy_kwargs: dict[str, Any] = {}
-
-    lr = optuna_params.get("learning_rate")
-    if lr is None:
-        raise ValueError(f"Hyperopt [{model_type}]: missing 'learning_rate' in params")
-    lr = get_schedule(
-        optuna_params.get("lr_schedule", ReforceXY._SCHEDULE_TYPES[1]), float(lr)
+    required_ppo_params = [
+        "clip_range",
+        "n_steps",
+        "batch_size",
+        "gamma",
+        "ent_coef",
+        "n_epochs",
+        "gae_lambda",
+        "max_grad_norm",
+        "vf_coef",
+    ]
+    for param in required_ppo_params:
+        if optuna_params.get(param) is None:
+            raise ValueError(f"Hyperopt [{model_type}]: missing '{param}' in params")
+    cr = optuna_params.get("clip_range")
+    cr = get_schedule(
+        optuna_params.get("cr_schedule", ReforceXY._SCHEDULE_TYPES[1]),
+        float(cr),
     )  # default: "constant"
 
-    if ReforceXY._MODEL_TYPES[0] in model_type:  # "PPO"
-        required_ppo_params = [
-            "clip_range",
-            "n_steps",
-            "batch_size",
-            "gamma",
-            "ent_coef",
-            "n_epochs",
-            "gae_lambda",
-            "max_grad_norm",
-            "vf_coef",
-        ]
-        for param in required_ppo_params:
-            if optuna_params.get(param) is None:
-                raise ValueError(f"Hyperopt [{model_type}]: missing '{param}' in params")
-        cr = optuna_params.get("clip_range")
-        cr = get_schedule(
-            optuna_params.get("cr_schedule", ReforceXY._SCHEDULE_TYPES[1]),
-            float(cr),
-        )  # default: "constant"
+    model_params.update(
+        {
+            "n_steps": int(optuna_params.get("n_steps")),
+            "batch_size": int(optuna_params.get("batch_size")),
+            "gamma": ReforceXY._resolve_discount_gamma(optuna_params),
+            "learning_rate": lr,
+            "ent_coef": float(optuna_params.get("ent_coef")),
+            "clip_range": cr,
+            "n_epochs": int(optuna_params.get("n_epochs")),
+            "gae_lambda": float(optuna_params.get("gae_lambda")),
+            "max_grad_norm": float(optuna_params.get("max_grad_norm")),
+            "vf_coef": float(optuna_params.get("vf_coef")),
+        }
+    )
+    if "target_kl" in optuna_params:
+        target_kl = optuna_params["target_kl"]
+        model_params["target_kl"] = None if target_kl is None else float(target_kl)
+    if ReforceXY._MODEL_TYPES[1] in model_type:  # "RecurrentPPO"
+        policy_kwargs["lstm_hidden_size"] = int(optuna_params.get("lstm_hidden_size"))
+        policy_kwargs["n_lstm_layers"] = int(optuna_params.get("n_lstm_layers"))
+        if optuna_params.get("enable_critic_lstm") is not None:
+            policy_kwargs["enable_critic_lstm"] = bool(optuna_params.get("enable_critic_lstm"))
+    return model_params, policy_kwargs
 
-        model_params.update(
-            {
-                "n_steps": int(optuna_params.get("n_steps")),
-                "batch_size": int(optuna_params.get("batch_size")),
-                "gamma": ReforceXY._resolve_discount_gamma(optuna_params),
-                "learning_rate": lr,
-                "ent_coef": float(optuna_params.get("ent_coef")),
-                "clip_range": cr,
-                "n_epochs": int(optuna_params.get("n_epochs")),
-                "gae_lambda": float(optuna_params.get("gae_lambda")),
-                "max_grad_norm": float(optuna_params.get("max_grad_norm")),
-                "vf_coef": float(optuna_params.get("vf_coef")),
-            }
-        )
-        if "target_kl" in optuna_params:
-            target_kl = optuna_params["target_kl"]
-            model_params["target_kl"] = None if target_kl is None else float(target_kl)
-        if ReforceXY._MODEL_TYPES[1] in model_type:  # "RecurrentPPO"
-            policy_kwargs["lstm_hidden_size"] = int(optuna_params.get("lstm_hidden_size"))
-            policy_kwargs["n_lstm_layers"] = int(optuna_params.get("n_lstm_layers"))
-            if optuna_params.get("enable_critic_lstm") is not None:
-                policy_kwargs["enable_critic_lstm"] = bool(optuna_params.get("enable_critic_lstm"))
-    elif ReforceXY._MODEL_TYPES[3] in model_type:  # "DQN"
-        required_dqn_params = [
-            "gamma",
-            "batch_size",
-            "buffer_size",
-            "train_freq",
-            "exploration_fraction",
-            "exploration_initial_eps",
-            "exploration_final_eps",
-            "target_update_interval",
-            "learning_starts",
-            "subsample_steps",
-        ]
-        for param in required_dqn_params:
-            if optuna_params.get(param) is None:
-                raise ValueError(f"Hyperopt [{model_type}]: missing '{param}' in params")
-        train_freq = optuna_params.get("train_freq")
-        subsample_steps = optuna_params.get("subsample_steps")
-        gradient_steps = compute_gradient_steps(train_freq, subsample_steps)
 
-        model_params.update(
-            {
-                "gamma": ReforceXY._resolve_discount_gamma(optuna_params),
-                "batch_size": int(optuna_params.get("batch_size")),
-                "learning_rate": lr,
-                "buffer_size": int(optuna_params.get("buffer_size")),
-                "train_freq": train_freq,
-                "gradient_steps": gradient_steps,
-                "exploration_fraction": float(optuna_params.get("exploration_fraction")),
-                "exploration_initial_eps": float(optuna_params.get("exploration_initial_eps")),
-                "exploration_final_eps": float(optuna_params.get("exploration_final_eps")),
-                "target_update_interval": int(optuna_params.get("target_update_interval")),
-                "learning_starts": int(optuna_params.get("learning_starts")),
-            }
-        )
-        if (
-            ReforceXY._MODEL_TYPES[4] in model_type and optuna_params.get("n_quantiles") is not None
-        ):  # "QRDQN"
-            policy_kwargs["n_quantiles"] = int(optuna_params["n_quantiles"])
-    else:
-        raise ValueError(f"Hyperopt [global]: model type '{model_type}' not supported")
+def _convert_dqn_optuna_params(
+    optuna_params: dict[str, Any], model_type: str, lr: Any
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Convert DQN-family hyperopt params; returns model and policy kwargs updates."""
+    model_params: dict[str, Any] = {}
+    policy_kwargs: dict[str, Any] = {}
+    required_dqn_params = [
+        "gamma",
+        "batch_size",
+        "buffer_size",
+        "train_freq",
+        "exploration_fraction",
+        "exploration_initial_eps",
+        "exploration_final_eps",
+        "target_update_interval",
+        "learning_starts",
+        "subsample_steps",
+    ]
+    for param in required_dqn_params:
+        if optuna_params.get(param) is None:
+            raise ValueError(f"Hyperopt [{model_type}]: missing '{param}' in params")
+    train_freq = optuna_params.get("train_freq")
+    subsample_steps = optuna_params.get("subsample_steps")
+    gradient_steps = compute_gradient_steps(train_freq, subsample_steps)
 
+    model_params.update(
+        {
+            "gamma": ReforceXY._resolve_discount_gamma(optuna_params),
+            "batch_size": int(optuna_params.get("batch_size")),
+            "learning_rate": lr,
+            "buffer_size": int(optuna_params.get("buffer_size")),
+            "train_freq": train_freq,
+            "gradient_steps": gradient_steps,
+            "exploration_fraction": float(optuna_params.get("exploration_fraction")),
+            "exploration_initial_eps": float(optuna_params.get("exploration_initial_eps")),
+            "exploration_final_eps": float(optuna_params.get("exploration_final_eps")),
+            "target_update_interval": int(optuna_params.get("target_update_interval")),
+            "learning_starts": int(optuna_params.get("learning_starts")),
+        }
+    )
+    if (
+        ReforceXY._MODEL_TYPES[4] in model_type and optuna_params.get("n_quantiles") is not None
+    ):  # "QRDQN"
+        policy_kwargs["n_quantiles"] = int(optuna_params["n_quantiles"])
+    return model_params, policy_kwargs
+
+
+def _convert_optional_policy_kwargs(
+    optuna_params: dict[str, Any], model_type: str
+) -> dict[str, Any]:
+    """Convert the optional architecture, activation, optimizer and init hyperopt params."""
+    policy_kwargs: dict[str, Any] = {}
     if optuna_params.get("net_arch"):
         net_arch_value = str(optuna_params["net_arch"])
         if net_arch_value in ReforceXY._NET_ARCH_SIZES:
@@ -5882,6 +5895,34 @@ def convert_optuna_params_to_model_params(
             )
     if optuna_params.get("ortho_init") is not None:
         policy_kwargs["ortho_init"] = bool(optuna_params["ortho_init"])
+    return policy_kwargs
+
+
+def convert_optuna_params_to_model_params(
+    model_type: str, optuna_params: dict[str, Any]
+) -> dict[str, Any]:
+    model_params: dict[str, Any] = {}
+    policy_kwargs: dict[str, Any] = {}
+
+    lr = optuna_params.get("learning_rate")
+    if lr is None:
+        raise ValueError(f"Hyperopt [{model_type}]: missing 'learning_rate' in params")
+    lr = get_schedule(
+        optuna_params.get("lr_schedule", ReforceXY._SCHEDULE_TYPES[1]), float(lr)
+    )  # default: "constant"
+
+    if ReforceXY._MODEL_TYPES[0] in model_type:  # "PPO"
+        ppo_params, ppo_policy_kwargs = _convert_ppo_optuna_params(optuna_params, model_type, lr)
+        model_params.update(ppo_params)
+        policy_kwargs.update(ppo_policy_kwargs)
+    elif ReforceXY._MODEL_TYPES[3] in model_type:  # "DQN"
+        dqn_params, dqn_policy_kwargs = _convert_dqn_optuna_params(optuna_params, model_type, lr)
+        model_params.update(dqn_params)
+        policy_kwargs.update(dqn_policy_kwargs)
+    else:
+        raise ValueError(f"Hyperopt [global]: model type '{model_type}' not supported")
+
+    policy_kwargs.update(_convert_optional_policy_kwargs(optuna_params, model_type))
 
     model_params["policy_kwargs"] = policy_kwargs
     return model_params
