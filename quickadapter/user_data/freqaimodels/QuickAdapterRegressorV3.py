@@ -5731,13 +5731,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
 
             try:
                 storage = _build_journal_storage()
-            except (
-                KeyError,
-                AssertionError,
-                TypeError,
-                ValueError,
-                json.JSONDecodeError,
-            ) as exc:
+            except (KeyError, AssertionError, TypeError, ValueError) as exc:
                 # Replay-time corruption: quarantine + retry once. ``OSError`` is
                 # excluded from the tuple — FS failures stay operator-actionable.
                 quarantined = QuickAdapterRegressorV3._optuna_quarantine_journal(
