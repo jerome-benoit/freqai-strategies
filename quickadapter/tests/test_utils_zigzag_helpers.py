@@ -81,12 +81,6 @@ class MinMaxScaleTests(QaTestCase):
 class PivotMetricTests(QaTestCase):
     """Amplitude, ratio and speed guards keep NaNs for unusable pivots."""
 
-    def test_duration_rejects_out_of_range_positions(self):
-        scan = make_scan(n=10)
-        self.assertTrue(np.isnan(scan._pivot_duration(previous_pos=-1, current_pos=5)))
-        self.assertTrue(np.isnan(scan._pivot_duration(previous_pos=5, current_pos=10)))
-        self.assertEqual(scan._pivot_duration(previous_pos=2, current_pos=5), 3.0)
-
     def test_metrics_reject_out_of_range_positions(self):
         scan = make_scan(n=10)
         amplitude, ratio, speed = scan._pivot_metrics(
@@ -292,6 +286,10 @@ class SlopeAndQuantileTests(QaTestCase):
         scan._volatility_quantile_cache[3] = float("nan")
         self.assertEqual(scan._slopes_ok_threshold(3), 0.85)
 
+
+class PivotMetricEdgeTests(QaTestCase):
+    """Non-finite pivot inputs keep the metric guards NaN."""
+
     def test_metrics_reject_infinite_amplitude(self):
         scan = make_scan(n=10)
         amplitude, ratio, speed = scan._pivot_metrics(
@@ -315,6 +313,10 @@ class SlopeAndQuantileTests(QaTestCase):
         self.assertTrue(
             np.isnan(scan._pivot_volume_weighted_efficiency_ratio(previous_pos=2, current_pos=5))
         )
+
+
+class PivotAdditionTests(QaTestCase):
+    """Backfilled pivots are not replayed."""
 
     def test_add_pivot_ignores_replayed_position(self):
         scan = make_scan(n=10)

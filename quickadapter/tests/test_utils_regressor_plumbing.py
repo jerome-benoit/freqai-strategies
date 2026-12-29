@@ -1,4 +1,4 @@
-"""Regressor refit, alias and Optuna-range plumbing contracts; requires the Freqtrade QA image."""
+"""Regressor refit, evaluation-set, CatBoost and NGBoost plumbing contracts; requires the Freqtrade QA image."""
 
 import tempfile
 import unittest

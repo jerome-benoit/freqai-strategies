@@ -4212,8 +4212,9 @@ def _pivot_span(previous_pos: int, current_pos: int, n: int) -> tuple[int, int] 
 def _minmax_scale(values: list[float]) -> list[float]:
     """Scale finite values to [0, 1]; degenerate ranges collapse to 0.5.
 
-    Returns the original list object when it holds no finite value, so callers
-    must not mutate the result in place.
+    NaNs are ignored, but infinities are not handled: an infinite extremum makes
+    the whole range non-finite. Returns the original list object when it holds no
+    finite value, so callers must not mutate the result in place.
     """
     if not values:
         return values
@@ -4302,12 +4303,6 @@ class _ZigzagScan:
         """Forget the candidate extreme after a pivot was accepted."""
         self.candidate_pivot_pos = -1
         self.candidate_pivot_value_log = np.nan
-
-    def _pivot_duration(self, *, previous_pos: int, current_pos: int) -> float:
-        """Number of candles between two pivots, NaN when out of range."""
-        if _pivot_span(previous_pos, current_pos, self.n) is None:
-            return np.nan
-        return float(abs(current_pos - previous_pos))
 
     def _pivot_metrics(
         self,

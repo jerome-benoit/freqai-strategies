@@ -19,7 +19,6 @@ from qa_support import PAIR, QaTestCase, model_config, temporary_directory
 
 from quickadapter.user_data.freqaimodels.QuickAdapterRegressorV3 import (
     QuickAdapterRegressorV3,
-    _ValidationSplit,
     hp_objective,
 )
 
@@ -1124,12 +1123,9 @@ class HpObjectiveTest(QaTestCase):
     def test_it_scores_the_validation_split_and_wires_it_into_the_fit(self):
         features = pd.DataFrame({"a": [1.0, 2.0, 3.0], "b": [4.0, 5.0, 6.0]})
         targets = pd.DataFrame({"&-s_close": [0.1, 0.2, 0.3]})
-        validation = _ValidationSplit(
-            features=pd.DataFrame({"a": [1.5], "b": [4.5]}),
-            labels=pd.DataFrame({"&-s_close": [0.15]}),
-            weights=np.array([1.0]),
-            size=0.5,
-        )
+        validation_features = pd.DataFrame({"a": [1.5], "b": [4.5]})
+        validation_labels = pd.DataFrame({"&-s_close": [0.15]})
+        validation_weights = np.array([1.0])
         fitted = mock.MagicMock()
         fitted.predict.return_value = np.array([[0.25]])
         module = "quickadapter.user_data.freqaimodels.QuickAdapterRegressorV3"
@@ -1143,7 +1139,10 @@ class HpObjectiveTest(QaTestCase):
                 X=features,
                 y=targets,
                 train_weights=np.array([1.0, 2.0, 3.0]),
-                validation=validation,
+                X_validation=validation_features,
+                y_validation=validation_labels,
+                validation_weights=validation_weights,
+                validation_size=0.5,
                 model_training_best_parameters={},
                 model_training_parameters={},
                 space_reduction=False,
@@ -1153,10 +1152,13 @@ class HpObjectiveTest(QaTestCase):
         self.assertAlmostEqual(result, 0.1, delta=1e-6)
         fit_regressor.assert_called_once()
         eval_set = fit_regressor.call_args.kwargs["eval_set"]
-        pd.testing.assert_frame_equal(eval_set[0][0], validation.features)
-        pd.testing.assert_frame_equal(eval_set[0][1], validation.labels)
+        pd.testing.assert_frame_equal(eval_set[0][0], validation_features)
+        pd.testing.assert_frame_equal(eval_set[0][1], validation_labels)
+        np.testing.assert_array_equal(
+            fit_regressor.call_args.kwargs["eval_weights"][0], validation_weights
+        )
         fitted.predict.assert_called_once()
-        pd.testing.assert_frame_equal(fitted.predict.call_args[0][0], validation.features)
+        pd.testing.assert_frame_equal(fitted.predict.call_args[0][0], validation_features)
 
 
 class JournalCorruptionRetryTest(QaTestCase):

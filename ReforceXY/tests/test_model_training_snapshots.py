@@ -163,7 +163,7 @@ class TrainingStartSnapshotTest(QaTestCase):
         with self.assertRaises(RuntimeError):
             self._snapshot(model, training_env=broken)
 
-    def test_ppp_hyperparameters_and_metrics(self):
+    def test_ppo_hyperparameters_and_metrics(self):
         entry = self._snapshot(_PPOModel())
         self.assertEqual(entry.hparam_dict["cr_schedule"], "constant")
         self.assertEqual(entry.hparam_dict["clip_range_iv"], 0.2)
@@ -190,7 +190,7 @@ class TrainingStartSnapshotTest(QaTestCase):
         entry = self._snapshot(_PPOModel(target_kl=None))
         self.assertNotIn("target_kl", entry.hparam_dict)
 
-    def test_recurrent_ppp_logs_lstm_shape(self):
+    def test_recurrent_ppo_logs_lstm_shape(self):
         entry = self._snapshot(_RecurrentPPOModel())
         self.assertEqual(entry.hparam_dict["lstm_hidden_size"], 64)
         self.assertEqual(entry.hparam_dict["n_lstm_layers"], 2)
