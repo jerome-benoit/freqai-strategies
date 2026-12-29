@@ -2198,11 +2198,19 @@ class RegressorSelectionTest(QaTestCase):
 
 class ZeroWeightDistanceFallbackTest(QaTestCase):
     def test_all_zero_sliced_label_weights_fall_back_to_uniform(self):
+        matrix = np.array([[1.0, 4.0], [2.0, 3.0], [3.0, 2.0], [4.0, 1.0]])
         with temporary_directory() as temp:
             model = QuickAdapterRegressorV3(config=model_config(temp))
             model.ft_params["label_weights"] = [0.0, 0.0, 1.0]
-            matrix = np.array([[1.0, 4.0], [2.0, 3.0], [3.0, 2.0], [4.0, 1.0]])
             distances = model._calculate_distances(
+                matrix,
+                "compromise_programming",
+                objective_indices=np.array([0, 1]),
+                original_n_objectives=3,
+            )
+            uniform_model = QuickAdapterRegressorV3(config=model_config(temp))
+            uniform_model.ft_params["label_weights"] = [1.0, 1.0, 1.0]
+            expected = uniform_model._calculate_distances(
                 matrix,
                 "compromise_programming",
                 objective_indices=np.array([0, 1]),
@@ -2210,6 +2218,7 @@ class ZeroWeightDistanceFallbackTest(QaTestCase):
             )
         self.assertEqual(distances.shape, (4,))
         self.assertTrue(np.all(np.isfinite(distances)))
+        np.testing.assert_allclose(distances, expected, rtol=1e-12, atol=1e-12)
 
 
 if __name__ == "__main__":

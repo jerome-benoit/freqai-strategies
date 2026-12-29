@@ -138,11 +138,6 @@ def _config_warning(message: str, depth: int = 1) -> None:
     logger.warning(message, stacklevel=2 + depth)
 
 
-def _config_nested_info(message: str) -> None:
-    """Log configuration text emitted by a helper nested one level deeper."""
-    logger.info(message, stacklevel=4)
-
-
 _RPC_CUSTOM_DATA_SENTINEL = "_quickadapter_rpc_custom_data_cleanup_patched"
 
 
@@ -583,45 +578,54 @@ class QuickAdapterV3(IStrategy):
     @staticmethod
     def _log_combined_weighting(col_weighting: dict[str, Any]) -> None:
         """Log the combined metric coefficients and their aggregation."""
-        _config_nested_info(
-            f"    metric_coefficients: {format_dict(col_weighting['metric_coefficients'], style=_FORMAT_STYLE_DICT)}"
+        _config_info(
+            f"    metric_coefficients: {format_dict(col_weighting['metric_coefficients'], style=_FORMAT_STYLE_DICT)}",
+            depth=2,
         )
-        _config_nested_info(f"    aggregation: {col_weighting['aggregation']}")
+        _config_info(f"    aggregation: {col_weighting['aggregation']}", depth=2)
         if col_weighting["aggregation"] == COMBINED_AGGREGATIONS[5]:  # "softmax"
-            _config_nested_info(
-                f"    softmax_temperature: {format_number(col_weighting['softmax_temperature'])}"
+            _config_info(
+                f"    softmax_temperature: {format_number(col_weighting['softmax_temperature'])}",
+                depth=2,
             )
 
     @staticmethod
     def _log_fill_method_details(col_weighting: dict[str, Any]) -> None:
         """Log the fill method and every parameter it activates."""
         fill_method = col_weighting["fill_method"]
-        _config_nested_info(f"    fill_method: {fill_method}")
+        _config_info(f"    fill_method: {fill_method}", depth=2)
         if fill_method in (
             QuickAdapterV3._FILL_EPSILON,
             QuickAdapterV3._FILL_EPSILON_GAUSSIAN,
         ):
-            _config_nested_info(f"    fill_epsilon: {format_number(col_weighting['fill_epsilon'])}")
-            _config_nested_info(
-                f"    fill_epsilon_baseline: {col_weighting['fill_epsilon_baseline']}"
+            _config_info(
+                f"    fill_epsilon: {format_number(col_weighting['fill_epsilon'])}", depth=2
+            )
+            _config_info(
+                f"    fill_epsilon_baseline: {col_weighting['fill_epsilon_baseline']}",
+                depth=2,
             )
         if fill_method in (
             QuickAdapterV3._FILL_GAUSSIAN,
             QuickAdapterV3._FILL_EPSILON_GAUSSIAN,
         ):
-            _config_nested_info(
-                f"    fill_sigma_candles: {format_number(col_weighting['fill_sigma_candles'])}"
+            _config_info(
+                f"    fill_sigma_candles: {format_number(col_weighting['fill_sigma_candles'])}",
+                depth=2,
             )
-            _config_nested_info(f"    fill_bandwidth: {col_weighting['fill_bandwidth']}")
+            _config_info(f"    fill_bandwidth: {col_weighting['fill_bandwidth']}", depth=2)
             if col_weighting["fill_bandwidth"] == FILL_BANDWIDTHS[1]:  # "knn"
-                _config_nested_info(
-                    f"    fill_sigma_min_candles: {format_number(col_weighting['fill_sigma_min_candles'])}"
+                _config_info(
+                    f"    fill_sigma_min_candles: {format_number(col_weighting['fill_sigma_min_candles'])}",
+                    depth=2,
                 )
-                _config_nested_info(
-                    f"    fill_bandwidth_neighbors: {col_weighting['fill_bandwidth_neighbors']}"
+                _config_info(
+                    f"    fill_bandwidth_neighbors: {col_weighting['fill_bandwidth_neighbors']}",
+                    depth=2,
                 )
-                _config_nested_info(
-                    f"    fill_bandwidth_alpha: {format_number(col_weighting['fill_bandwidth_alpha'])}"
+                _config_info(
+                    f"    fill_bandwidth_alpha: {format_number(col_weighting['fill_bandwidth_alpha'])}",
+                    depth=2,
                 )
 
     @staticmethod

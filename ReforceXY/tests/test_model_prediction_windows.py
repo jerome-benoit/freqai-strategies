@@ -245,9 +245,17 @@ class ReforceXYPredictionTests(QaTestCase):
         masked = RecordingRecurrentPolicy()
         model.rl_model_predict(pd.DataFrame({"f": np.arange(3.0)}), dk, masked)
 
-        self.assertIsNotNone(masked.masks[-1])
-        self.assertEqual(masked.masks[-1].ndim, 1)
-        self.assertEqual(masked.masks[-1].shape, (len(Actions),))
+        expected_long = np.array([True, False, True, False, False], dtype=np.bool_)
+        np.testing.assert_array_equal(masked.masks[-1], expected_long)
+        np.testing.assert_array_equal(
+            ReforceXY.get_action_masks(can_short=True, position=Positions.Long),
+            expected_long,
+        )
+        expected_neutral = np.array([True, True, False, True, False], dtype=np.bool_)
+        np.testing.assert_array_equal(
+            ReforceXY.get_action_masks(can_short=True, position=Positions.Neutral),
+            expected_neutral,
+        )
 
         model.inference_masking = False
         plain = RecordingRecurrentPolicy()
@@ -311,7 +319,25 @@ class ReforceXYPredictionTests(QaTestCase):
         self.assertTrue(
             any("initializing new LSTM states" in record.getMessage() for record in lstm)
         )
+        self.assertEqual(len(lstm), 2)
         self.assertEqual(len(predicted), 1)
+        messages = [record.getMessage() for record in captured.records]
+        kinds = [
+            "init"
+            if "initializing new LSTM states" in message
+            else "predict"
+            if "model.predict with LSTM" in message
+            else "action"
+            if "predicted action=" in message
+            else "other"
+            for message in messages
+            if message.startswith("Predict")
+        ]
+        self.assertEqual(kinds, ["init", "predict", "action"])
+        self.assertEqual(
+            [record.levelname for record in captured.records],
+            ["DEBUG"] * len(captured.records),
+        )
         self.assertEqual(
             [record.funcName for record in predicted],
             ["rl_model_predict"] * len(predicted),

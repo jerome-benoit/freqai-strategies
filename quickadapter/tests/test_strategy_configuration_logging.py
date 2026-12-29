@@ -94,9 +94,28 @@ class StrategyConfigurationLoggingTest(QaTestCase):
         self.assertEqual(records[0].getMessage(), "=" * 60)
         self.assertEqual(records[1].getMessage(), BANNER)
         messages = [record.getMessage() for record in records]
-        sections = [message for message in messages if message in self._section_headers()]
-        self.assertEqual(sections, self._section_headers())
-        self.assertIn("Custom Stoploss:", messages)
+        headers = [
+            message
+            for message in messages
+            if message in self._section_headers()
+            or message == "Custom Stoploss:"
+            or message.startswith("Exit Stages:")
+        ]
+        self.assertEqual(
+            headers,
+            [
+                *self._section_headers()[:-1],
+                "Custom Stoploss:",
+                next(message for message in messages if message.startswith("Exit Stages:")),
+                "Protections:",
+            ],
+        )
+        stages = [message for message in messages if message.startswith("  stage ")]
+        self.assertEqual(len(stages), len(QuickAdapterV3.exit_stages))
+        self.assertEqual(
+            [int(message.split("stage ")[1].split(":")[0]) for message in stages],
+            sorted(QuickAdapterV3.exit_stages),
+        )
 
     def test_rich_config_renders_nested_sections_with_same_attribution(self):
         records, _ = self.capture(rich=True)
@@ -104,16 +123,45 @@ class StrategyConfigurationLoggingTest(QaTestCase):
         self.assertTrue(records)
         self._assert_only_orchestrator_logs(records)
         messages = [record.getMessage() for record in records]
+        label_block = [
+            "  Weighting",
+            "    strategy",
+            "    metric_coefficients",
+            "    aggregation",
+            "    softmax_temperature",
+            "    fill_method",
+            "    fill_epsilon",
+            "    fill_epsilon_baseline",
+            "    fill_sigma_candles",
+            "    fill_bandwidth",
+            "    fill_sigma_min_candles",
+            "    fill_bandwidth_neighbors",
+            "    fill_bandwidth_alpha",
+            "    support_policy",
+            "    min_pivot_equivalent_count",
+            "    min_positive_label_weight_fraction",
+            "    min_effective_sample_size",
+            "  Smoothing",
+            "    method",
+            "    window_candles",
+            "    polyorder",
+            "    mode",
+        ]
+        prefixes = [
+            message.split(":")[0]
+            for message in messages
+            if message.startswith(("  Weighting:", "  Smoothing:", "    "))
+        ]
+        self.assertEqual(prefixes, [p for _ in LABEL_COLUMNS for p in label_block])
         for expected in (
-            "metric_coefficients",
-            "softmax_temperature",
-            "fill_bandwidth_neighbors",
-            "polyorder",
+            "    strategy: combined",
+            "    aggregation: softmax",
+            "    softmax_temperature: 1.5",
+            "    fill_bandwidth_neighbors: 5",
+            "    polyorder: 2",
+            "    mode: nearest",
         ):
-            self.assertTrue(
-                any(expected in message for message in messages),
-                msg=f"missing {expected}",
-            )
+            self.assertIn(expected, messages)
         self.assertTrue(
             any(
                 record.levelno == 30 and "Smoothing method 'savgol'" in record.getMessage()

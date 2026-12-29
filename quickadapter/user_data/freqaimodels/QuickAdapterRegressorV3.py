@@ -436,6 +436,13 @@ def _log_known_at_none_once(pair: str, context: str) -> None:
     )
 
 
+class _ValidationSplit(NamedTuple):
+    features: pd.DataFrame
+    labels: pd.DataFrame
+    weights: NDArray[np.floating]
+    size: float
+
+
 @dataclass(frozen=True, slots=True)
 class SampleWeightInputs:
     base: NDArray[np.floating]
@@ -3814,6 +3821,10 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         deployment_init_model = None if deployment_state is None else deployment_state[0]
         selection_init_model = None if validation_size != 0 else deployment_init_model
 
+        validation = _ValidationSplit(
+            X_validation, y_validation, validation_weights, validation_size
+        )
+
         start_time = time.time()
         if self._optuna_hyperopt:
             self.optuna_optimize(
@@ -3825,9 +3836,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                     X,
                     y,
                     train_weights,
-                    _ValidationSplit(
-                        X_validation, y_validation, validation_weights, validation_size
-                    ),
+                    *validation,
                     self.get_optuna_params(dk.pair, _OPTUNA_NAMESPACES.hp),
                     model_training_parameters,
                     self._optuna_config["space_reduction"],
@@ -6080,20 +6089,16 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             return False
 
 
-class _ValidationSplit(NamedTuple):
-    features: pd.DataFrame
-    labels: pd.DataFrame
-    weights: NDArray[np.floating]
-    size: float
-
-
 def hp_objective(
-    trial: optuna.trial.Trial,
+    trial: optuna.trial.Trial,  # NOSONAR public objective signature kept backward compatible
     regressor: Regressor,
     X: pd.DataFrame,
     y: pd.DataFrame,
     train_weights: NDArray[np.floating],
-    validation: _ValidationSplit,
+    X_validation: pd.DataFrame,  # NOSONAR public parameter name kept as-is
+    y_validation: pd.DataFrame,
+    validation_weights: NDArray[np.floating],
+    validation_size: float,
     model_training_best_parameters: dict[str, Any],
     model_training_parameters: dict[str, Any],
     space_reduction: bool,
@@ -6102,6 +6107,7 @@ def hp_objective(
     init_model: Any = None,
     vary_model_seed_by_trial: bool = True,
 ) -> float:
+    validation = _ValidationSplit(X_validation, y_validation, validation_weights, validation_size)
     study_model_parameters = get_optuna_study_model_parameters(
         trial,
         regressor,

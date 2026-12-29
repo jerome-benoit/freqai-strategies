@@ -449,9 +449,10 @@ class _PredictionGeometry:
 class _PredictionRun:
     """Mutable per-call state for ``ReforceXY.rl_model_predict``.
 
-    The state is mutable on purpose: the frame buffer, the recurrent state and
-    ``episode_start`` are updated in place so the arrays handed to the model
-    keep their original identity.
+    The frame buffer keeps its identity, but prediction rebinds ``lstm_states``
+    to the array returned by the model and reset replaces ``episode_start`` with
+    a new array. Only after a successful prediction is that new array flipped
+    in place, so no field other than the frame buffer guarantees identity.
     """
 
     model: Any
@@ -3486,7 +3487,7 @@ class ReforceXY(BaseReinforcementLearningModel):
                     study_name,
                     trial.number,
                     label,
-                    type(e).__name__,
+                    ReforceXY._trial_error_category(e),
                     e,
                     exc_info=True,
                 )
@@ -3498,6 +3499,17 @@ class ReforceXY(BaseReinforcementLearningModel):
                 self.progressbar_callback.on_training_end()
             ReforceXY._close_trial_environments(train_env, eval_env)
         return nan_encountered
+
+    @staticmethod
+    def _trial_error_category(error: Exception) -> str:
+        """Fixed exception category reported by the hyperopt trial warning."""
+        if isinstance(error, AssertionError):
+            return "AssertionError"
+        if isinstance(error, FloatingPointError):
+            return "FloatingPointError"
+        if isinstance(error, ValueError):
+            return "ValueError"
+        return "RuntimeError"
 
     @staticmethod
     def _is_nan_inf_error(error: Exception) -> bool:
@@ -5124,7 +5136,7 @@ class MyRLEnv(Base5ActionRLEnv):
         return history
 
     @staticmethod
-    def _plot_trade_markers(ax, fig, trades, history_type, history_price):
+    def _plot_trade_markers(ax, fig, trades, history_type):
         """Overlay long/short enter and exit markers on the price panel."""
 
         def transform_y_offset(ax, offset):
@@ -5230,7 +5242,7 @@ class MyRLEnv(Base5ActionRLEnv):
             history_type = trades.get("type")
             history_price = trades.get("price")
             if history_type is not None and history_price is not None:
-                MyRLEnv._plot_trade_markers(axs[0], fig, trades, history_type, history_price)
+                MyRLEnv._plot_trade_markers(axs[0], fig, trades, history_type)
 
             axs[1].set_ylabel("pnl")
             pnl_plotted = MyRLEnv._plot_history_series(axs[1], ticks, history, "pnl", "gray", "pnl")
@@ -5453,7 +5465,7 @@ class InfoMetricsCallback(TensorboardCallback):
             exclude=("stdout", "log", "json", "csv"),
         )
 
-    def _on_step(self) -> bool:  # NOSONAR stop signalled via is_pruned
+    def _on_step(self) -> bool:  # NOSONAR metrics-only callback always continues training
         if self.throttle > 1 and (self.num_timesteps % self.throttle) != 0:
             return True
 

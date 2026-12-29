@@ -316,7 +316,11 @@ class TrialEvalMonitoringTest(QaTestCase):
         logger = self.record_logger()
         env = self.callback(best_mean_reward="abc")
         env._record_eval_metrics(1.0)
-        self.assertEqual(logger.record.call_count, 3)
+        recorded = [call.args[0] for call in logger.record.call_args_list]
+        self.assertEqual(
+            recorded,
+            ["eval/idx", "eval/num_timesteps", "eval/last_mean_reward"],
+        )
 
     def test_finite_best_mean_reward_is_recorded(self):
         logger = self.record_logger()
