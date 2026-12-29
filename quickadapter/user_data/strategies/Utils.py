@@ -4196,6 +4196,12 @@ class ZigzagResult:
         )
 
 
+def _swing_candle_count(span: tuple[int, int]) -> float:
+    """Number of candles inside a validated pivot span."""
+    start_pos, end_pos = span
+    return float(end_pos - start_pos - 1)
+
+
 def _pivot_span(previous_pos: int, current_pos: int, n: int) -> tuple[int, int] | None:
     """Candle span of a pivot pair, or None when either position is out of range."""
     if previous_pos < 0 or current_pos < 0 or previous_pos >= n or current_pos >= n:
@@ -4332,7 +4338,7 @@ class _ZigzagScan:
             else np.nan
         )
 
-        duration = float(end_pos - start_pos - 1)
+        duration = _swing_candle_count(span)
         speed = amplitude / duration if np.isfinite(duration) and duration > 0 else np.nan
 
         return (
@@ -4348,7 +4354,7 @@ class _ZigzagScan:
             return np.nan
         start_pos, end_pos = span
 
-        duration = float(end_pos - start_pos - 1)
+        duration = _swing_candle_count(span)
         if not np.isfinite(duration) or duration == 0:
             return np.nan
 
@@ -4569,28 +4575,32 @@ class _ZigzagScan:
         """First orientation pivot, or None when no side ever becomes significant."""
         high_pos = 0
         low_pos = 0
+        high_extreme = self.highs_log[high_pos]
+        low_extreme = self.lows_log[low_pos]
 
         for i in range(1, self.n):
-            if self.highs_log[i] > self.highs_log[high_pos]:
+            if self.highs_log[i] > high_extreme:
                 high_pos = i
-            if self.lows_log[i] < self.lows_log[low_pos]:
+                high_extreme = self.highs_log[i]
+            if self.lows_log[i] < low_extreme:
                 low_pos = i
+                low_extreme = self.lows_log[i]
 
-            move_from_high = abs(self.lows_log[i] - self.highs_log[high_pos])
-            move_from_low = abs(self.highs_log[i] - self.lows_log[low_pos])
+            move_from_high = abs(self.lows_log[i] - high_extreme)
+            move_from_low = abs(self.highs_log[i] - low_extreme)
             high_significant = move_from_high >= np.log1p(self.thresholds[high_pos])
             low_significant = move_from_low >= np.log1p(self.thresholds[low_pos])
 
             if high_significant and low_significant:
                 if move_from_high > move_from_low:
-                    return high_pos, self.highs_log[high_pos], TrendDirection.UP, i
-                return low_pos, self.lows_log[low_pos], TrendDirection.DOWN, i
+                    return high_pos, high_extreme, TrendDirection.UP, i
+                return low_pos, low_extreme, TrendDirection.DOWN, i
 
             if high_significant:
-                return high_pos, self.highs_log[high_pos], TrendDirection.UP, i
+                return high_pos, high_extreme, TrendDirection.UP, i
 
             if low_significant:
-                return low_pos, self.lows_log[low_pos], TrendDirection.DOWN, i
+                return low_pos, low_extreme, TrendDirection.DOWN, i
 
         return None
 
@@ -4606,10 +4616,13 @@ class _ZigzagScan:
         pullback = self.lows_log if rising else self.highs_log
         reversal = TrendDirection.DOWN if rising else TrendDirection.UP
 
-        candidate_extreme = extremes[self.candidate_pivot_pos]
-        extends = extremes[i] > candidate_extreme if rising else extremes[i] < candidate_extreme
-        if np.isnan(self.candidate_pivot_value_log) or extends:
+        if np.isnan(self.candidate_pivot_value_log):
             self._update_candidate(i, extremes[i])
+        else:
+            candidate_extreme = extremes[self.candidate_pivot_pos]
+            extends = extremes[i] > candidate_extreme if rising else extremes[i] < candidate_extreme
+            if extends:
+                self._update_candidate(i, extremes[i])
 
         move = abs(pullback[i] - self.candidate_pivot_value_log)
         if move >= np.log1p(self.thresholds[self.candidate_pivot_pos]) and (
@@ -5154,12 +5167,17 @@ def _fit_ngboost(fit: _RegressorFit, seed_param: str) -> Any:
     return model
 
 
-def _resolve_catboost_train_dir(
+def _set_default_catboost_train_dir(
     parameters: dict[str, Any],
     model_path: Path | None,
     trial: optuna.trial.Trial | None,
 ) -> None:
-    """Point CatBoost at a per-trial info directory when a model path is given."""
+    """Default ``train_dir`` in place, leaving an explicit value untouched.
+
+    Without a trial the info directory lives under ``model_path``; with a trial
+    it is created under ``model_path/hp_trial_<n>`` so concurrent trials never
+    share CatBoost artifacts.
+    """
     if model_path is None or "train_dir" in parameters:
         return
     if trial is None:
@@ -5179,7 +5197,10 @@ def _prepare_catboost_cpu_parameters(parameters: dict[str, Any]) -> None:
 
 
 def _prepare_catboost_gpu_parameters(parameters: dict[str, Any], loss_function: str) -> None:
-    """Drop CPU-only options and reset complexity for GPU training."""
+    """Drop CPU-only options and default complexity for GPU training.
+
+    An explicitly configured ``max_ctr_complexity`` is preserved.
+    """
     parameters.pop("gpu_vram_gb", None)
     parameters.pop("n_jobs", None)
     parameters.setdefault("max_ctr_complexity", 4)
@@ -5195,7 +5216,7 @@ def _fit_catboost(fit: _RegressorFit) -> Any:
     init_model = fit.init_model
     parameters.setdefault("loss_function", _CATBOOST_DEFAULT_LOSS)
 
-    _resolve_catboost_train_dir(parameters, fit.model_path, trial)
+    _set_default_catboost_train_dir(parameters, fit.model_path, trial)
 
     task_type = parameters.get("task_type", _CATBOOST_TASK_TYPES[0])  # "CPU"
     loss_function = parameters.get("loss_function", _CATBOOST_DEFAULT_LOSS)

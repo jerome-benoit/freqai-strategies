@@ -46,6 +46,12 @@ class ScriptedPolicy(RecordingPolicy):
         return np.array([action]), None
 
 
+def seed_cached_state(model) -> None:
+    """Seed the per-pair live caches that prediction must purge or reuse."""
+    model._lstm_states_cache["BTC/USDT"] = (1, None, None)
+    model._frame_buffers["BTC/USDT"] = (object(), deque())
+
+
 class ReforceXYPredictionTests(QaTestCase):
     """rl_model_predict must keep positions, caches and early exits identical."""
 
@@ -305,6 +311,11 @@ class ReforceXYPredictionTests(QaTestCase):
         self.assertTrue(
             any("initializing new LSTM states" in record.getMessage() for record in lstm)
         )
+        self.assertEqual(len(predicted), 1)
+        self.assertEqual(
+            [record.funcName for record in predicted],
+            ["rl_model_predict"] * len(predicted),
+        )
         self.assertEqual(
             predicted[-1].getMessage(), "Predict [BTC/USDT]: predicted action=Neutral (0)"
         )
@@ -317,6 +328,7 @@ class ReforceXYPredictionTests(QaTestCase):
 
         for width in (5, 0):
             with self.subTest(width=width):
+                seed_cached_state(model)
                 model.CONV_WIDTH = width
                 result = model.rl_model_predict(
                     pd.DataFrame({"f": [1.0, 2.0]}), dk, RecordingPolicy()
@@ -324,13 +336,14 @@ class ReforceXYPredictionTests(QaTestCase):
                 self.assertEqual(len(result), 2)
                 self.assertEqual(list(result.columns), ["&-action"])
                 self.assertTrue(result["&-action"].isna().all())
+                self.assertNotIn("BTC/USDT", model._lstm_states_cache)
+                self.assertNotIn("BTC/USDT", model._frame_buffers)
 
     def test_invalid_dates_purge_cached_state(self):
         model = self.model()
         model.recurrent = False
         dk = SimpleNamespace(pair="BTC/USDT", label_list=["&-action"], data_dictionary={})
-        model._lstm_states_cache["BTC/USDT"] = (1, None, None)
-        model._frame_buffers["BTC/USDT"] = (object(), deque())
+        seed_cached_state(model)
 
         model.rl_model_predict(pd.DataFrame({"f": [1.0]}), dk, RecordingPolicy())
 

@@ -21,7 +21,7 @@ from Utils import (
     _pop_early_stopping_rounds,
     _prepare_catboost_cpu_parameters,
     _prepare_catboost_gpu_parameters,
-    _resolve_catboost_train_dir,
+    _set_default_catboost_train_dir,
     _validate_ngboost_lognormal,
     fit_regressor,
     get_ngboost_dist,
@@ -97,6 +97,19 @@ class _RecordingTrial:
 
 def recording_trial() -> _RecordingTrial:
     return _RecordingTrial()
+
+
+def random_evaluation_frames(
+    seed: int,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Seeded train and evaluation frames for the evaluation-set fit tests."""
+    rng = np.random.default_rng(seed)
+    return (
+        pd.DataFrame({"f1": rng.random(30)}),
+        pd.DataFrame({"y": rng.random(30)}),
+        pd.DataFrame({"f1": rng.random(10)}),
+        pd.DataFrame({"y": rng.random(10)}),
+    )
 
 
 def validation_split() -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]:
@@ -482,13 +495,36 @@ class UtilsRegressorPlumbingTest(QaTestCase):
                 )
 
 
-class FitRegressorEvalSetBranchTest(QaTestCase):
+class UtilsRegressorEvaluationTest(QaTestCase):
+    def test_evaluation_set_drives_early_stopping_for_every_regressor(self):
+        cases = (
+            (13, "xgboost", {"n_estimators": 5, "early_stopping_rounds": 3, "verbose": -1}),
+            (17, "lightgbm", {"n_estimators": 5, "early_stopping_rounds": 3, "verbose": -1}),
+        )
+        for seed, regressor, parameters in cases:
+            with self.subTest(regressor=regressor):
+                X, y, X_val, y_val = random_evaluation_frames(seed)
+                model = fit_regressor(
+                    regressor,
+                    X,
+                    y,
+                    np.ones(30),
+                    [(X_val, y_val)],
+                    [np.ones(10)],
+                    parameters,
+                )
+                self.assertEqual(model.predict(X).shape, (30,))
+                if regressor == "xgboost":
+                    boosted = model.get_booster().num_boosted_rounds()
+                    self.assertGreaterEqual(boosted, 1)
+                    self.assertLessEqual(boosted, 5)
+                    self.assertIsNotNone(model.best_iteration)
+                else:
+                    self.assertGreaterEqual(model.best_iteration_, 1)
+                    self.assertLessEqual(model.best_iteration_, 5)
+
     def test_histgradientboosting_fits_with_evaluation_set(self):
-        rng = np.random.default_rng(7)
-        X = pd.DataFrame({"f1": rng.random(30)})
-        y = pd.DataFrame({"y": rng.random(30)})
-        X_val = pd.DataFrame({"f1": rng.random(10)})
-        y_val = pd.DataFrame({"y": rng.random(10)})
+        X, y, X_val, y_val = random_evaluation_frames(7)
         model = fit_regressor(
             "histgradientboostingregressor",
             X,
@@ -501,11 +537,7 @@ class FitRegressorEvalSetBranchTest(QaTestCase):
         self.assertEqual(model.predict(X).shape, (30,))
 
     def test_ngboost_fits_with_evaluation_set(self):
-        rng = np.random.default_rng(11)
-        X = pd.DataFrame({"f1": rng.random(30)})
-        y = pd.DataFrame({"y": rng.random(30)})
-        X_val = pd.DataFrame({"f1": rng.random(10)})
-        y_val = pd.DataFrame({"y": rng.random(10)})
+        X, y, X_val, y_val = random_evaluation_frames(11)
         model = fit_regressor(
             "ngboost",
             X,
@@ -517,46 +549,8 @@ class FitRegressorEvalSetBranchTest(QaTestCase):
         )
         self.assertEqual(model.predict(X).shape, (30,))
 
-    def test_xgboost_fits_with_evaluation_set(self):
-        rng = np.random.default_rng(13)
-        X = pd.DataFrame({"f1": rng.random(30)})
-        y = pd.DataFrame({"y": rng.random(30)})
-        X_val = pd.DataFrame({"f1": rng.random(10)})
-        y_val = pd.DataFrame({"y": rng.random(10)})
-        model = fit_regressor(
-            "xgboost",
-            X,
-            y,
-            np.ones(30),
-            [(X_val, y_val)],
-            [np.ones(10)],
-            {"n_estimators": 5, "early_stopping_rounds": 3},
-        )
-        self.assertEqual(model.predict(X).shape, (30,))
-
-    def test_lightgbm_fits_with_evaluation_set(self):
-        rng = np.random.default_rng(17)
-        X = pd.DataFrame({"f1": rng.random(30)})
-        y = pd.DataFrame({"y": rng.random(30)})
-        X_val = pd.DataFrame({"f1": rng.random(10)})
-        y_val = pd.DataFrame({"y": rng.random(10)})
-        model = fit_regressor(
-            "lightgbm",
-            X,
-            y,
-            np.ones(30),
-            [(X_val, y_val)],
-            [np.ones(10)],
-            {"n_estimators": 5, "early_stopping_rounds": 3, "verbose": -1},
-        )
-        self.assertEqual(model.predict(X).shape, (30,))
-
     def test_catboost_fits_with_evaluation_set(self):
-        rng = np.random.default_rng(19)
-        X = pd.DataFrame({"f1": rng.random(30)})
-        y = pd.DataFrame({"y": rng.random(30)})
-        X_val = pd.DataFrame({"f1": rng.random(10)})
-        y_val = pd.DataFrame({"y": rng.random(10)})
+        X, y, X_val, y_val = random_evaluation_frames(19)
         with tempfile.TemporaryDirectory() as directory:
             model = fit_regressor(
                 "catboost",
@@ -569,7 +563,10 @@ class FitRegressorEvalSetBranchTest(QaTestCase):
                 model_path=Path(directory),
             )
         self.assertEqual(model.predict(X).shape, (30,))
+        self.assertGreaterEqual(model.best_iteration_, 0)
 
+
+class UtilsCatBoostTrainingTest(QaTestCase):
     def test_catboost_cpu_parameters_use_thread_count(self):
         parameters = {"n_jobs": 4}
         _prepare_catboost_cpu_parameters(parameters)
@@ -590,19 +587,53 @@ class FitRegressorEvalSetBranchTest(QaTestCase):
             parameters: dict[str, Any] = {}
             trial = recording_trial()
             trial.number = 3  # type: ignore[attr-defined]
-            _resolve_catboost_train_dir(parameters, Path(directory), trial)
+            _set_default_catboost_train_dir(parameters, Path(directory), trial)
             trial_dir = Path(directory) / "hp_trial_3"
             self.assertTrue(trial_dir.is_dir())
             self.assertEqual(parameters["train_dir"], str(trial_dir / "catboost_info"))
 
+            other_trial = recording_trial()
+            other_trial.number = 7  # type: ignore[attr-defined]
+            other_parameters: dict[str, Any] = {}
+            _set_default_catboost_train_dir(other_parameters, Path(directory), other_trial)
+            self.assertTrue((Path(directory) / "hp_trial_7").is_dir())
+            self.assertEqual(
+                other_parameters["train_dir"],
+                str(Path(directory) / "hp_trial_7" / "catboost_info"),
+            )
+            self.assertNotEqual(parameters["train_dir"], other_parameters["train_dir"])
+
             plain: dict[str, Any] = {}
-            _resolve_catboost_train_dir(plain, Path(directory), None)
+            _set_default_catboost_train_dir(plain, Path(directory), None)
             self.assertEqual(plain["train_dir"], str(Path(directory) / "catboost_info"))
+
+    def test_explicit_catboost_train_dir_is_preserved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parameters: dict[str, Any] = {"train_dir": str(Path(directory) / "explicit")}
+            _set_default_catboost_train_dir(parameters, Path(directory), None)
+            self.assertEqual(parameters["train_dir"], str(Path(directory) / "explicit"))
+
+
+class UtilsNgboostValidationTest(QaTestCase):
+    def test_ngboost_lognormal_accepts_positive_labels(self):
+        self.assertIsNone(_validate_ngboost_lognormal(pd.DataFrame({"y": [0.5, 1.0]}), None, None))
 
     def test_ngboost_lognormal_rejects_non_positive_labels(self):
         labels = pd.DataFrame({"y": [0.0, 1.0]})
         with self.assertRaises(ValueError):
             _validate_ngboost_lognormal(labels, None, None)
+
+    def test_ngboost_lognormal_rejects_non_finite_training_labels(self):
+        for values in ([float("nan")], [float("inf")], [1.0, float("-inf")]):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                _validate_ngboost_lognormal(pd.DataFrame({"y": values}), None, None)
+
+    def test_ngboost_lognormal_rejects_non_positive_evaluation_labels(self):
+        labels = pd.DataFrame({"y": [0.5, 1.0]})
+        evaluation = [(labels, pd.DataFrame({"y": [-2.0]}))]
+        for trial, expected in ((None, ValueError), (recording_trial(), optuna.TrialPruned)):
+            with self.subTest(trial=trial), self.assertRaises(expected):
+                _validate_ngboost_lognormal(labels, evaluation, trial)
 
     def test_ngboost_lognormal_prunes_with_trial(self):
         labels = pd.DataFrame({"y": [-1.0]})

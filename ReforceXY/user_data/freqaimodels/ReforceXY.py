@@ -589,13 +589,17 @@ def _advance_virtual_tracking(run: _PredictionRun, end_idx: int, action: int) ->
 
 
 def _log_predicted_action(pair: str, action: int, stacklevel: int) -> None:
-    """Log the chosen action from wherever the prediction ran."""
+    """Log the chosen action, attributed to the calling prediction method.
+
+    ``stacklevel`` points at the prediction method that invoked this helper,
+    so one frame is added for the helper itself.
+    """
     logger.debug(
         "Predict [%s]: predicted action=%s (%d)",
         pair,
         Actions(action).name,
         action,
-        stacklevel=stacklevel,
+        stacklevel=stacklevel + 1,
     )
 
 

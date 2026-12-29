@@ -345,12 +345,13 @@ class ZigzagLoggingTests(QaTestCase):
                 frame, natr_period=2, natr_multiplier=1.0, logger=logging.getLogger("zigzag.test")
             )
 
-        self.assertTrue(
-            any(
-                "non-finite or non-positive OHLC" in record.getMessage()
-                for record in captured.records
-            )
-        )
+        invalid = [
+            record
+            for record in captured.records
+            if "non-finite or non-positive OHLC" in record.getMessage()
+        ]
+        self.assertEqual(len(invalid), 1)
+        self.assertEqual(invalid[0].levelname, "DEBUG")
 
 
 if __name__ == "__main__":
