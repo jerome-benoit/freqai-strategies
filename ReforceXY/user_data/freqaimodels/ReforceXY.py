@@ -2923,6 +2923,14 @@ class ReforceXY(BaseReinforcementLearningModel):
                     study_name,
                 )
 
+    @staticmethod
+    def _sanitize_log_params(params: dict[str, Any]) -> dict[str, Any]:
+        """Keep file-loaded parameter values on a single log line."""
+        return {
+            key: (value.replace("\r", "_").replace("\n", "_") if isinstance(value, str) else value)
+            for key, value in params.items()
+        }
+
     def _resolve_hyperopt_best_params(
         self,
         study: Study,
@@ -2971,8 +2979,8 @@ class ReforceXY(BaseReinforcementLearningModel):
         logger.info(
             "Hyperopt [%s]: best params: %s",
             study_name,
-            best_trial_params,
-            stacklevel=2,  # NOSONAR hyperopt parameters are configuration, not credentials
+            ReforceXY._sanitize_log_params(best_trial_params),
+            stacklevel=2,
         )
         return best_trial_params
 

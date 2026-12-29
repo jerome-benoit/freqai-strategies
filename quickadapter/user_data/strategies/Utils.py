@@ -2901,9 +2901,7 @@ def compute_label_weight_imputation_dependency_mask(
     release_index = -1
     if every_component_has_finite and first_finite_indices and min(first_finite_indices) >= 1:
         stable_length = min(first_finite_indices)
-        if bool(
-            np.all(combined_weights[:stable_length] == 0.0)
-        ):  # NOSONAR all-zero weights trigger the deliberate fallback below
+        if not combined_weights[:stable_length].any():
             leading_stable[:stable_length] = True
             release_index = max(first_finite_indices)
     return LabelWeightImputationMasks(dependency_mask, leading_stable, release_index)

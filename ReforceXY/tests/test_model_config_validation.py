@@ -139,6 +139,13 @@ class UnsetUnsupportedTest(QaTestCase):
             self.assertTrue(any("continual_learning" in message for message in caught.output))
             self.assertTrue(any("RecurrentPPO" in message for message in caught.output))
 
+    def test_sanitize_log_params_keeps_file_values_on_one_line(self) -> None:
+        sanitized = ReforceXY._sanitize_log_params(
+            {"policy_kwargs": "attack\r\nfake=entry", "seed": 7}
+        )
+        self.assertEqual(sanitized["policy_kwargs"], "attack__fake=entry")
+        self.assertEqual(sanitized["seed"], 7)
+
     def test_warnings_attribute_to_the_public_entry_point(self):
         with tempfile.TemporaryDirectory() as temp:
             owner = self._owner(temp)
