@@ -3482,20 +3482,12 @@ class ReforceXY(BaseReinforcementLearningModel):
                 e
             ):
                 label = "NaN" if isinstance(e, AssertionError) else "NaN/Inf"
-                if isinstance(e, AssertionError):
-                    category = "AssertionError"
-                elif isinstance(e, FloatingPointError):
-                    category = "FloatingPointError"
-                elif isinstance(e, ValueError):
-                    category = "ValueError"
-                else:
-                    category = "RuntimeError"
                 logger.warning(
                     "Hyperopt [%s]: trial #%d encountered %s (%s): %r",
                     study_name,
                     trial.number,
                     label,
-                    category,
+                    ReforceXY._trial_error_category(e),
                     e,
                     exc_info=True,
                 )
@@ -3507,6 +3499,17 @@ class ReforceXY(BaseReinforcementLearningModel):
                 self.progressbar_callback.on_training_end()
             ReforceXY._close_trial_environments(train_env, eval_env)
         return nan_encountered
+
+    @staticmethod
+    def _trial_error_category(error: Exception) -> str:
+        """Fixed exception category reported by the hyperopt trial warning."""
+        if isinstance(error, AssertionError):
+            return "AssertionError"
+        if isinstance(error, FloatingPointError):
+            return "FloatingPointError"
+        if isinstance(error, ValueError):
+            return "ValueError"
+        return "RuntimeError"
 
     @staticmethod
     def _is_nan_inf_error(error: Exception) -> bool:
