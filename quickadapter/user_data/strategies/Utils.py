@@ -3224,6 +3224,198 @@ def weight_fill_radius(weighting_config: dict[str, Any]) -> int:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _ConfirmationContext:
+    """Loop-invariant indexes and bounds used while scoring confirmations."""
+
+    pivot_positions: NDArray[np.integer]
+    pivot_confirmations: NDArray[np.integer]
+    confirmation_group_ends: NDArray[np.integer]
+    pivot_spacing: int
+    last_future_pivot_position: int
+    neighbors: int
+
+
+@dataclass(frozen=True, slots=True)
+class _PivotRadiusWindow:
+    """Confirmable neighbor radii of one pivot and their precomputed bounds."""
+
+    within_radius: int
+    closer_radius: int
+    closer_left: int
+    closer_right: int
+    within_left: int
+    within_right: int
+    future_closer_end: int
+    future_within_end: int
+
+
+def _largest_radius_below_cap(alpha_value: float, cap: float, n: int, *, strict: bool) -> int:
+    """Largest candle radius whose scaled distance stays below ``cap``."""
+    lower, upper = 0, n
+    while lower < upper:
+        middle = (lower + upper) // 2
+        below_cap = alpha_value * middle < cap if strict else alpha_value * middle <= cap
+        if below_cap:
+            lower = middle + 1
+        else:
+            upper = middle
+    return lower - 1
+
+
+def _pivot_radius_window(
+    alpha_value: float,
+    raw_sigma: float,
+    sigma_min: float,
+    sigma_max: float,
+    pivot_positions: NDArray[np.int64],
+    pivot_position: int,
+    kth_distance: float,
+    n: int,
+) -> _PivotRadiusWindow:
+    """Window of confirmable neighbors around one pivot, per sigma regime."""
+    if raw_sigma >= sigma_max:
+        radius = _largest_radius_below_cap(alpha_value, sigma_max, n, strict=True)
+        within_radius = radius
+        closer_radius = radius
+    elif raw_sigma <= sigma_min:
+        radius = _largest_radius_below_cap(alpha_value, sigma_min, n, strict=False)
+        within_radius = radius
+        closer_radius = radius
+    else:
+        within_radius = int(kth_distance)
+        closer_radius = within_radius - 1
+    return _PivotRadiusWindow(
+        within_radius=within_radius,
+        closer_radius=closer_radius,
+        closer_left=int(
+            np.searchsorted(
+                pivot_positions,
+                pivot_position - closer_radius,
+                side="left",
+            )
+        ),
+        closer_right=int(
+            np.searchsorted(
+                pivot_positions,
+                pivot_position + closer_radius,
+                side="right",
+            )
+        ),
+        within_left=int(
+            np.searchsorted(
+                pivot_positions,
+                pivot_position - within_radius,
+                side="left",
+            )
+        ),
+        within_right=int(
+            np.searchsorted(
+                pivot_positions,
+                pivot_position + within_radius,
+                side="right",
+            )
+        ),
+        future_closer_end=pivot_position + closer_radius,
+        future_within_end=pivot_position + within_radius,
+    )
+
+
+def _is_stable_confirmation(
+    context: _ConfirmationContext,
+    bound: int,
+    window: _PivotRadiusWindow,
+    raw_sigma: float,
+    sigma_min: float,
+    sigma_max: float,
+) -> bool:
+    """Whether confirmation ``bound`` already makes the pivot's sigma stable."""
+    prefix_end = bound + 1
+    confirmed_neighbors = bound
+    if context.pivot_confirmations[bound] == context.pivot_confirmations[0]:
+        # Initial-orientation replay may confirm several pivots
+        # atomically. The last replayed pivot's internal confirmation
+        # is hidden by that watermark, but its successor must still be
+        # at least ``pivot_spacing`` candles later.
+        first_future_pivot_position = int(context.pivot_positions[bound]) + context.pivot_spacing
+    else:
+        first_future_pivot_position = int(context.pivot_confirmations[bound]) + 1
+    has_future = first_future_pivot_position <= context.last_future_pivot_position
+    confirmed_rank = min(context.neighbors, confirmed_neighbors)
+    confirmed_closer = max(
+        0,
+        min(prefix_end, window.closer_right) - window.closer_left - 1,
+    )
+    confirmed_within = max(
+        0,
+        min(prefix_end, window.within_right) - window.within_left - 1,
+    )
+    last_future_closer_position = min(
+        context.last_future_pivot_position,
+        window.future_closer_end,
+    )
+    future_closer = (
+        0
+        if last_future_closer_position < first_future_pivot_position
+        else (last_future_closer_position - first_future_pivot_position) // context.pivot_spacing
+        + 1
+    )
+    all_future_within = (
+        not has_future or context.last_future_pivot_position <= window.future_within_end
+    )
+
+    if raw_sigma >= sigma_max:
+        prefix_matches = confirmed_neighbors == 0 or confirmed_closer < confirmed_rank
+        suffix_matches = (
+            future_closer == 0
+            if confirmed_neighbors == 0
+            else confirmed_closer + future_closer < context.neighbors
+        )
+        return prefix_matches and suffix_matches
+    if raw_sigma <= sigma_min:
+        return (
+            confirmed_neighbors > 0
+            and confirmed_within >= confirmed_rank
+            and (confirmed_neighbors >= context.neighbors or all_future_within)
+        )
+    return (
+        confirmed_neighbors > 0
+        and confirmed_closer < confirmed_rank <= confirmed_within
+        and confirmed_closer + future_closer < context.neighbors
+        and (confirmed_neighbors >= context.neighbors or all_future_within)
+    )
+
+
+def _first_stable_confirmation(
+    context: _ConfirmationContext,
+    pivot_index: int,
+    window: _PivotRadiusWindow,
+    raw_sigma: float,
+    sigma_min: float,
+    sigma_max: float,
+) -> int:
+    """First confirmation bound whose stability predicate holds."""
+    # Prefixes are evaluated only after complete confirmation groups. The
+    # stability predicate is monotone because each group removes suffixes
+    # from the same finite set of possible continuations.
+    left = int(np.searchsorted(context.confirmation_group_ends, pivot_index, side="left"))
+    right = context.confirmation_group_ends.size
+    while left < right:
+        middle = (left + right) // 2
+        if _is_stable_confirmation(
+            context,
+            int(context.confirmation_group_ends[middle]),
+            window,
+            raw_sigma,
+            sigma_min,
+            sigma_max,
+        ):
+            right = middle
+        else:
+            left = middle + 1
+    return left
+
+
 def _compute_knn_pivot_sigma_availability(
     pivot_indices: NDArray[np.integer],
     known_at_positions: NDArray[np.integer],
@@ -3263,120 +3455,36 @@ def _compute_knn_pivot_sigma_availability(
     sigma_min = min(float(sigma_min_candles), float(sigma_candles))
     sigma_max = float(sigma_candles)
     alpha_value = float(alpha)
+    context = _ConfirmationContext(
+        pivot_positions=pivot_positions,
+        pivot_confirmations=pivot_confirmations,
+        confirmation_group_ends=confirmation_group_ends,
+        pivot_spacing=pivot_spacing,
+        last_future_pivot_position=last_future_pivot_position,
+        neighbors=neighbors,
+    )
     for i, (pivot_position, kth_distance) in enumerate(
         zip(pivot_positions, kth_distances, strict=False)
     ):
         raw_sigma = alpha_value * kth_distance
-        if raw_sigma >= sigma_max:
-            lower, upper = 0, n
-            while lower < upper:
-                middle = (lower + upper) // 2
-                if alpha_value * middle < sigma_max:
-                    lower = middle + 1
-                else:
-                    upper = middle
-            closer_radius = lower - 1
-            within_radius = closer_radius
-        elif raw_sigma <= sigma_min:
-            lower, upper = 0, n
-            while lower < upper:
-                middle = (lower + upper) // 2
-                if alpha_value * middle <= sigma_min:
-                    lower = middle + 1
-                else:
-                    upper = middle
-            within_radius = lower - 1
-            closer_radius = within_radius
-        else:
-            within_radius = int(kth_distance)
-            closer_radius = within_radius - 1
-        closer_left = int(
-            np.searchsorted(
-                pivot_positions,
-                pivot_position - closer_radius,
-                side="left",
-            )
+        window = _pivot_radius_window(
+            alpha_value,
+            raw_sigma,
+            sigma_min,
+            sigma_max,
+            pivot_positions,
+            int(pivot_position),
+            kth_distance,
+            n,
         )
-        closer_right = int(
-            np.searchsorted(
-                pivot_positions,
-                pivot_position + closer_radius,
-                side="right",
-            )
+        left = _first_stable_confirmation(
+            context,
+            i,
+            window,
+            raw_sigma,
+            sigma_min,
+            sigma_max,
         )
-        within_left = int(
-            np.searchsorted(
-                pivot_positions,
-                pivot_position - within_radius,
-                side="left",
-            )
-        )
-        within_right = int(
-            np.searchsorted(
-                pivot_positions,
-                pivot_position + within_radius,
-                side="right",
-            )
-        )
-        future_closer_end = pivot_position + closer_radius
-        future_within_end = pivot_position + within_radius
-
-        # Prefixes are evaluated only after complete confirmation groups. The
-        # stability predicate is monotone because each group removes suffixes
-        # from the same finite set of possible continuations.
-        left = int(np.searchsorted(confirmation_group_ends, i, side="left"))
-        right = confirmation_group_ends.size
-        while left < right:
-            middle = (left + right) // 2
-            bound = int(confirmation_group_ends[middle])
-            prefix_end = bound + 1
-            confirmed_neighbors = bound
-            if pivot_confirmations[bound] == pivot_confirmations[0]:
-                # Initial-orientation replay may confirm several pivots
-                # atomically. The last replayed pivot's internal confirmation
-                # is hidden by that watermark, but its successor must still be
-                # at least ``pivot_spacing`` candles later.
-                first_future_pivot_position = int(pivot_positions[bound]) + pivot_spacing
-            else:
-                first_future_pivot_position = int(pivot_confirmations[bound]) + 1
-            has_future = first_future_pivot_position <= last_future_pivot_position
-            confirmed_rank = min(neighbors, confirmed_neighbors)
-            confirmed_closer = max(0, min(prefix_end, closer_right) - closer_left - 1)
-            confirmed_within = max(0, min(prefix_end, within_right) - within_left - 1)
-            last_future_closer_position = min(last_future_pivot_position, future_closer_end)
-            future_closer = (
-                0
-                if last_future_closer_position < first_future_pivot_position
-                else (last_future_closer_position - first_future_pivot_position) // pivot_spacing
-                + 1
-            )
-            all_future_within = not has_future or last_future_pivot_position <= future_within_end
-
-            if raw_sigma >= sigma_max:
-                prefix_matches = confirmed_neighbors == 0 or confirmed_closer < confirmed_rank
-                suffix_matches = (
-                    future_closer == 0
-                    if confirmed_neighbors == 0
-                    else confirmed_closer + future_closer < neighbors
-                )
-                stable = prefix_matches and suffix_matches
-            elif raw_sigma <= sigma_min:
-                stable = (
-                    confirmed_neighbors > 0
-                    and confirmed_within >= confirmed_rank
-                    and (confirmed_neighbors >= neighbors or all_future_within)
-                )
-            else:
-                stable = (
-                    confirmed_neighbors > 0
-                    and confirmed_closer < confirmed_rank <= confirmed_within
-                    and confirmed_closer + future_closer < neighbors
-                    and (confirmed_neighbors >= neighbors or all_future_within)
-                )
-            if stable:
-                right = middle
-            else:
-                left = middle + 1
         if left < confirmation_group_ends.size:
             bound = int(confirmation_group_ends[left])
             availability[i] = pivot_confirmations[bound]
@@ -5140,6 +5248,10 @@ def _fit_ngboost(fit: _RegressorFit, seed_param: str) -> Any:
             max_depth=fit.parameters.pop("max_depth", None),
             min_samples_split=fit.parameters.pop("min_samples_split", 2),
             min_samples_leaf=fit.parameters.pop("min_samples_leaf", 1),
+            # Cost-complexity pruning stays at its sklearn default (0.0 = off);
+            # stating it explicitly keeps the estimator's full hyperparameter
+            # surface visible next to the other tuned tree parameters.
+            ccp_alpha=0.0,
             random_state=fit.parameters[seed_param],
         ),
         **fit.parameters,
