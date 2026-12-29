@@ -1,14 +1,17 @@
 """Direct unit tests for the extracted zigzag scan helpers; requires the Freqtrade QA image."""
 
+import logging
 import math
 import unittest
 
 import numpy as np
+import pandas as pd
 from qa_support import QaTestCase
 from Utils import (
     TrendDirection,
     _minmax_scale,
     _pivot_span,
+    _zigzag,
     _ZigzagScan,
 )
 
@@ -80,13 +83,13 @@ class PivotMetricTests(QaTestCase):
 
     def test_duration_rejects_out_of_range_positions(self):
         scan = make_scan(n=10)
-        self.assertTrue(np.isnan(scan.pivot_duration(previous_pos=-1, current_pos=5)))
-        self.assertTrue(np.isnan(scan.pivot_duration(previous_pos=5, current_pos=10)))
-        self.assertEqual(scan.pivot_duration(previous_pos=2, current_pos=5), 3.0)
+        self.assertTrue(np.isnan(scan._pivot_duration(previous_pos=-1, current_pos=5)))
+        self.assertTrue(np.isnan(scan._pivot_duration(previous_pos=5, current_pos=10)))
+        self.assertEqual(scan._pivot_duration(previous_pos=2, current_pos=5), 3.0)
 
     def test_metrics_reject_out_of_range_positions(self):
         scan = make_scan(n=10)
-        amplitude, ratio, speed = scan.pivot_metrics(
+        amplitude, ratio, speed = scan._pivot_metrics(
             previous_pos=5,
             previous_value_log=4.0,
             current_pos=10,
@@ -98,7 +101,7 @@ class PivotMetricTests(QaTestCase):
 
     def test_metrics_reject_non_finite_pivot_values(self):
         scan = make_scan(n=10)
-        amplitude, ratio, speed = scan.pivot_metrics(
+        amplitude, ratio, speed = scan._pivot_metrics(
             previous_pos=2,
             previous_value_log=float("nan"),
             current_pos=5,
@@ -110,7 +113,7 @@ class PivotMetricTests(QaTestCase):
 
     def test_metrics_compute_amplitude_ratio_and_speed(self):
         scan = make_scan(n=10, thresholds=np.full(10, 0.01))
-        amplitude, ratio, speed = scan.pivot_metrics(
+        amplitude, ratio, speed = scan._pivot_metrics(
             previous_pos=2,
             previous_value_log=4.0,
             current_pos=5,
@@ -126,22 +129,22 @@ class PivotVolumeRateTests(QaTestCase):
 
     def test_zero_duration_is_nan(self):
         scan = make_scan(n=10)
-        self.assertTrue(np.isnan(scan.pivot_volume_rate(previous_pos=5, current_pos=5)))
+        self.assertTrue(np.isnan(scan._pivot_volume_rate(previous_pos=5, current_pos=5)))
 
     def test_out_of_range_position_is_nan(self):
         scan = make_scan(n=10)
-        self.assertTrue(np.isnan(scan.pivot_volume_rate(previous_pos=-1, current_pos=5)))
+        self.assertTrue(np.isnan(scan._pivot_volume_rate(previous_pos=-1, current_pos=5)))
 
     def test_zero_and_negative_volumes_are_nan(self):
         zero = make_scan(n=10, volumes=np.zeros(10))
-        self.assertTrue(np.isnan(zero.pivot_volume_rate(previous_pos=2, current_pos=5)))
+        self.assertTrue(np.isnan(zero._pivot_volume_rate(previous_pos=2, current_pos=5)))
 
         negative = make_scan(n=10, volumes=-np.ones(10))
-        self.assertTrue(np.isnan(negative.pivot_volume_rate(previous_pos=2, current_pos=5)))
+        self.assertTrue(np.isnan(negative._pivot_volume_rate(previous_pos=2, current_pos=5)))
 
     def test_uniform_volume_rates_to_one(self):
         scan = make_scan(n=10, volumes=np.full(10, 4.0))
-        self.assertAlmostEqual(scan.pivot_volume_rate(previous_pos=2, current_pos=5), 1.0)
+        self.assertAlmostEqual(scan._pivot_volume_rate(previous_pos=2, current_pos=5), 1.0)
 
 
 class PivotEfficiencyTests(QaTestCase):
@@ -149,39 +152,39 @@ class PivotEfficiencyTests(QaTestCase):
 
     def test_efficiency_guards(self):
         scan = make_scan(n=10)
-        self.assertTrue(np.isnan(scan.pivot_efficiency_ratio(previous_pos=-1, current_pos=5)))
-        self.assertTrue(np.isnan(scan.pivot_efficiency_ratio(previous_pos=2, current_pos=2)))
+        self.assertTrue(np.isnan(scan._pivot_efficiency_ratio(previous_pos=-1, current_pos=5)))
+        self.assertTrue(np.isnan(scan._pivot_efficiency_ratio(previous_pos=2, current_pos=2)))
 
         flat = make_scan(n=10, closes_log=np.full(10, 5.0))
-        self.assertTrue(np.isnan(flat.pivot_efficiency_ratio(previous_pos=2, current_pos=5)))
+        self.assertTrue(np.isnan(flat._pivot_efficiency_ratio(previous_pos=2, current_pos=5)))
 
     def test_efficiency_of_a_trend_is_one(self):
         scan = make_scan(n=10)
-        self.assertAlmostEqual(scan.pivot_efficiency_ratio(previous_pos=2, current_pos=5), 1.0)
+        self.assertAlmostEqual(scan._pivot_efficiency_ratio(previous_pos=2, current_pos=5), 1.0)
 
     def test_volume_weighted_efficiency_guards(self):
         scan = make_scan(n=10)
         self.assertTrue(
-            np.isnan(scan.pivot_volume_weighted_efficiency_ratio(previous_pos=-1, current_pos=5))
+            np.isnan(scan._pivot_volume_weighted_efficiency_ratio(previous_pos=-1, current_pos=5))
         )
         self.assertTrue(
-            np.isnan(scan.pivot_volume_weighted_efficiency_ratio(previous_pos=2, current_pos=2))
+            np.isnan(scan._pivot_volume_weighted_efficiency_ratio(previous_pos=2, current_pos=2))
         )
 
         zero = make_scan(n=10, volumes=np.zeros(10))
         self.assertTrue(
-            np.isnan(zero.pivot_volume_weighted_efficiency_ratio(previous_pos=2, current_pos=5))
+            np.isnan(zero._pivot_volume_weighted_efficiency_ratio(previous_pos=2, current_pos=5))
         )
 
         flat = make_scan(n=10, closes_log=np.full(10, 5.0))
         self.assertTrue(
-            np.isnan(flat.pivot_volume_weighted_efficiency_ratio(previous_pos=2, current_pos=5))
+            np.isnan(flat._pivot_volume_weighted_efficiency_ratio(previous_pos=2, current_pos=5))
         )
 
     def test_volume_weighted_efficiency_of_a_trend_is_one(self):
         scan = make_scan(n=10)
         self.assertAlmostEqual(
-            scan.pivot_volume_weighted_efficiency_ratio(previous_pos=2, current_pos=5),
+            scan._pivot_volume_weighted_efficiency_ratio(previous_pos=2, current_pos=5),
             1.0,
         )
 
@@ -192,7 +195,7 @@ class SlopeAndQuantileTests(QaTestCase):
     def test_slope_ok_rejects_non_forward_steps(self):
         scan = make_scan(n=10)
         self.assertFalse(
-            scan.slope_ok(
+            scan._slope_ok(
                 pos=3,
                 candidate_pivot_pos=3,
                 direction=TrendDirection.UP,
@@ -200,7 +203,7 @@ class SlopeAndQuantileTests(QaTestCase):
             )
         )
         self.assertFalse(
-            scan.slope_ok(
+            scan._slope_ok(
                 pos=2,
                 candidate_pivot_pos=3,
                 direction=TrendDirection.UP,
@@ -211,7 +214,7 @@ class SlopeAndQuantileTests(QaTestCase):
     def test_slope_ok_honours_direction(self):
         scan = make_scan(n=10)
         self.assertTrue(
-            scan.slope_ok(
+            scan._slope_ok(
                 pos=6,
                 candidate_pivot_pos=3,
                 direction=TrendDirection.UP,
@@ -219,7 +222,7 @@ class SlopeAndQuantileTests(QaTestCase):
             )
         )
         self.assertFalse(
-            scan.slope_ok(
+            scan._slope_ok(
                 pos=6,
                 candidate_pivot_pos=3,
                 direction=TrendDirection.NEUTRAL,
@@ -229,7 +232,7 @@ class SlopeAndQuantileTests(QaTestCase):
 
         falling = make_scan(n=10, closes_log=np.log(np.linspace(110.0, 100.0, 10)))
         self.assertTrue(
-            falling.slope_ok(
+            falling._slope_ok(
                 pos=6,
                 candidate_pivot_pos=3,
                 direction=TrendDirection.DOWN,
@@ -237,7 +240,7 @@ class SlopeAndQuantileTests(QaTestCase):
             )
         )
         self.assertFalse(
-            falling.slope_ok(
+            falling._slope_ok(
                 pos=6,
                 candidate_pivot_pos=3,
                 direction=TrendDirection.UP,
@@ -247,14 +250,14 @@ class SlopeAndQuantileTests(QaTestCase):
 
     def test_slope_ok_is_cached(self):
         scan = make_scan(n=10)
-        first = scan.slope_ok(
+        first = scan._slope_ok(
             pos=6,
             candidate_pivot_pos=3,
             direction=TrendDirection.UP,
             min_slope=0.0,
         )
         scan.closes_log[6] = -1.0
-        second = scan.slope_ok(
+        second = scan._slope_ok(
             pos=6,
             candidate_pivot_pos=3,
             direction=TrendDirection.UP,
@@ -264,34 +267,34 @@ class SlopeAndQuantileTests(QaTestCase):
 
     def test_slopes_ok_threshold_interpolates_volatility(self):
         scan = make_scan(n=10, period=5)
-        self.assertEqual(scan.slopes_ok_threshold(3), 0.85)
+        self.assertEqual(scan._slopes_ok_threshold(3), 0.85)
 
         low = make_scan(n=10, period=5, natr_values=np.zeros(10))
-        low.volatility_quantiles[3] = 0.0
-        self.assertEqual(low.slopes_ok_threshold(3), 0.95)
+        low._volatility_quantile_cache[3] = 0.0
+        self.assertEqual(low._slopes_ok_threshold(3), 0.95)
 
         high = make_scan(n=10, period=5, natr_values=np.zeros(10))
-        high.volatility_quantiles[3] = 1.0
-        self.assertEqual(high.slopes_ok_threshold(3), 0.75)
+        high._volatility_quantile_cache[3] = 1.0
+        self.assertEqual(high._slopes_ok_threshold(3), 0.75)
 
     def test_volatility_quantile_is_cached(self):
         scan = make_scan(n=10, period=5)
-        first = scan.volatility_quantile(6)
+        first = scan._volatility_quantile(6)
         scan.natr_values[6] = 99.0
-        self.assertEqual(scan.volatility_quantile(6), first)
+        self.assertEqual(scan._volatility_quantile(6), first)
 
     def test_volatility_quantile_at_frame_edge_is_nan(self):
         scan = make_scan(n=5, period=1)
-        self.assertTrue(np.isnan(scan.volatility_quantile(5)))
+        self.assertTrue(np.isnan(scan._volatility_quantile(5)))
 
     def test_slopes_ok_threshold_nan_quantile_uses_midpoint(self):
         scan = make_scan(n=10, period=5)
-        scan.volatility_quantiles[3] = float("nan")
-        self.assertEqual(scan.slopes_ok_threshold(3), 0.85)
+        scan._volatility_quantile_cache[3] = float("nan")
+        self.assertEqual(scan._slopes_ok_threshold(3), 0.85)
 
     def test_metrics_reject_infinite_amplitude(self):
         scan = make_scan(n=10)
-        amplitude, ratio, speed = scan.pivot_metrics(
+        amplitude, ratio, speed = scan._pivot_metrics(
             previous_pos=2,
             previous_value_log=4.0,
             current_pos=5,
@@ -304,19 +307,19 @@ class SlopeAndQuantileTests(QaTestCase):
     def test_efficiency_rejects_non_finite_paths(self):
         scan = make_scan(n=10)
         scan.closes_log[3:6] = np.nan
-        self.assertTrue(np.isnan(scan.pivot_efficiency_ratio(previous_pos=2, current_pos=5)))
+        self.assertTrue(np.isnan(scan._pivot_efficiency_ratio(previous_pos=2, current_pos=5)))
 
     def test_volume_weighted_efficiency_rejects_non_finite_paths(self):
         scan = make_scan(n=10)
         scan.closes_log[2:6] = np.array([0.0, 1e308, -1e308, 0.0])
         self.assertTrue(
-            np.isnan(scan.pivot_volume_weighted_efficiency_ratio(previous_pos=2, current_pos=5))
+            np.isnan(scan._pivot_volume_weighted_efficiency_ratio(previous_pos=2, current_pos=5))
         )
 
     def test_add_pivot_ignores_replayed_position(self):
         scan = make_scan(n=10)
-        scan.add_pivot(5, 4.0, TrendDirection.UP, 6, 6)
-        scan.add_pivot(5, 4.0, TrendDirection.UP, 7, 7)
+        scan._add_pivot(5, 4.0, TrendDirection.UP, 6, 6)
+        scan._add_pivot(5, 4.0, TrendDirection.UP, 7, 7)
 
         self.assertEqual(scan.indices, [5])
         self.assertEqual(scan.last_resolved_pos, 7)
@@ -327,11 +330,6 @@ class ZigzagLoggingTests(QaTestCase):
     """Invalid OHLC rows are reported once per scan."""
 
     def test_invalid_price_rows_are_logged(self):
-        import logging
-
-        import pandas as pd
-        from Utils import _zigzag
-
         frame = pd.DataFrame(
             {
                 "open": [100.0, 101.0, 102.0],

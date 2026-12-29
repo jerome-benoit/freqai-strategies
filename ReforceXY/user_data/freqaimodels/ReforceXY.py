@@ -435,16 +435,29 @@ class _Samplers(NamedTuple):
     auto: Literal["auto"] = "auto"
 
 
+@dataclass(frozen=True)
+class _PredictionGeometry:
+    """Window geometry shared by the prediction helpers."""
+
+    window_size: int
+    frame_stacking: int
+    frame_stacking_enabled: bool
+    step: pd.Timedelta
+
+
 @dataclass
 class _PredictionRun:
-    """Mutable per-call state for ``ReforceXY.rl_model_predict``."""
+    """Mutable per-call state for ``ReforceXY.rl_model_predict``.
+
+    The state is mutable on purpose: the frame buffer, the recurrent state and
+    ``episode_start`` are updated in place so the arrays handed to the model
+    keep their original identity.
+    """
 
     model: Any
     dk: FreqaiDataKitchen
     np_dataframe: NDArray[np.float32]
-    window_size: int
-    frame_stacking: int
-    frame_stacking_enabled: bool
+    geometry: _PredictionGeometry
     add_state_info: bool
     inference_masking: bool
     produced: NDArray[np.bool_]
@@ -503,10 +516,10 @@ def _stack_observations(
     run: _PredictionRun, np_observation: NDArray[np.float32]
 ) -> NDArray[np.float32]:
     """Stack the retained frame window into the model observation shape."""
-    if run.frame_stacking_enabled:
+    if run.geometry.frame_stacking_enabled:
         run.frame_buffer.append(np_observation.copy())
-        if len(run.frame_buffer) < run.frame_stacking:
-            pad_count = run.frame_stacking - len(run.frame_buffer)
+        if len(run.frame_buffer) < run.geometry.frame_stacking:
+            pad_count = run.geometry.frame_stacking - len(run.frame_buffer)
             if run.zero_frame is None:
                 run.zero_frame = np.zeros_like(np_observation, dtype=np.float32)
             padded = [run.zero_frame] * pad_count + list(run.frame_buffer)
@@ -517,8 +530,13 @@ def _stack_observations(
     return np_observation.reshape(1, np_observation.shape[0], np_observation.shape[1])
 
 
-def _reset_episode(run: _PredictionRun) -> None:
-    """Restart the recurrent episode after an invalid or non-predicted row."""
+def _reset_recurrent_state(run: _PredictionRun) -> None:
+    """Restart the recurrent state and flag a new episode for the model.
+
+    ``episode_start`` is replaced here and flipped in place right after a
+    successful prediction; both behaviours feed the same array held by the
+    cache, so neither may be "simplified" into the other.
+    """
     run.lstm_states = None
     run.episode_start = np.array([True], dtype=bool)
 
@@ -537,14 +555,14 @@ def _window_is_valid(
     return bool(source_valid[start_idx:end].all() and contiguous)
 
 
-def _window_write_flag(
+def _prediction_write_value(
     valid: bool, frame_stacking_enabled: bool, frame_validity: deque[bool]
 ) -> int:
-    """Whether the prediction row may be written for this window."""
+    """``do_predict`` value for this window: 1 only when every frame is valid."""
     return int(valid and (not frame_stacking_enabled or all(frame_validity)))
 
 
-def _prediction_window_is_contiguous(
+def _window_is_contiguous(
     dates: pd.DatetimeIndex | None, start_idx: int, end: int, step: pd.Timedelta
 ) -> bool:
     """Whether one prediction window spans consecutive, non-null candle dates."""
@@ -557,19 +575,27 @@ def _prediction_window_is_contiguous(
     )
 
 
-def _advance_virtual_tracking(
-    run: _PredictionRun, start_idx: int, window_size: int, action: int
-) -> None:
+def _advance_virtual_tracking(run: _PredictionRun, end_idx: int, action: int) -> None:
     """Update backtest-only virtual position and trade duration for one row."""
     previous_virtual_position = run.virtual_position
-    prediction_index = start_idx + window_size - 1
     do_predict = getattr(run.dk, "do_predict", None)
-    if do_predict is None or do_predict[prediction_index] == 1:
+    if do_predict is None or do_predict[end_idx - 1] == 1:
         run.virtual_position = _update_virtual_position(action, run.virtual_position)
     run.virtual_trade_duration = _update_virtual_trade_duration(
         run.virtual_position,
         previous_virtual_position,
         run.virtual_trade_duration,
+    )
+
+
+def _log_predicted_action(pair: str, action: int, stacklevel: int) -> None:
+    """Log the chosen action from wherever the prediction ran."""
+    logger.debug(
+        "Predict [%s]: predicted action=%s (%d)",
+        pair,
+        Actions(action).name,
+        action,
+        stacklevel=stacklevel,
     )
 
 
@@ -2238,38 +2264,38 @@ class ReforceXY(BaseReinforcementLearningModel):
         finally:
             dk.data_dictionary.pop("prediction_dates", None)
 
-    def _initial_virtual_state(self, pair: str, add_state_info: bool) -> tuple[Positions, int]:
+    def _initial_virtual_state(
+        self, pair: str, add_state_info: bool, inference_masking: bool
+    ) -> tuple[Positions, int]:
         """Seed the virtual position and duration used before live state exists."""
-        if self.live and (add_state_info or (self.action_masking and self.inference_masking)):
+        if self.live and (add_state_info or inference_masking):
             position, _, trade_duration = self.get_state_info(pair)
             return ReforceXY._normalize_position(position), trade_duration
         return Positions.Neutral, 0
 
-    def _prepare_frame_validity(
+    def _prepare_window_validity(
         self,
         pair: str,
         model: Any,
         dates: pd.DatetimeIndex | None,
         n: int,
-        window_size: int,
-        frame_stacking: int,
-        step: pd.Timedelta,
+        geometry: _PredictionGeometry,
     ) -> deque[bool]:
-        """Seed window validity and drop stale live caches for this pair."""
+        """Seed per-window validity and drop stale live caches for this pair."""
         if not hasattr(self, "_observation_cache"):
             self._observation_cache = {}
         cached = self._observation_cache.get(pair)
         adjacent = (
             dates is not None
             and len(dates) == n
-            and n == window_size
+            and n == geometry.window_size
             and cached is not None
             and cached[0] is model
-            and dates[-1] - cached[1] == step
+            and dates[-1] - cached[1] == geometry.step
         )
         frame_validity: deque[bool] = deque(
-            cached[2] if adjacent and cached is not None else (),
-            maxlen=max(1, frame_stacking),
+            cached[2] if adjacent else (),
+            maxlen=max(1, geometry.frame_stacking),
         )
         if not adjacent:
             self._frame_buffers.pop(pair, None)
@@ -2277,7 +2303,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         return frame_validity
 
     def _prepare_lstm_states(
-        self, pair: str, model_id: int, n: int, window_size: int
+        self, pair: str, model_id: int, n: int, geometry: _PredictionGeometry
     ) -> tuple[
         tuple[NDArray[np.float32], NDArray[np.float32]] | None,
         NDArray[np.bool_],
@@ -2286,7 +2312,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         cache_valid = (
             self.live
             and self.recurrent
-            and n == window_size
+            and n == geometry.window_size
             and pair in self._lstm_states_cache
             and self._lstm_states_cache[pair][0] == model_id
         )
@@ -2312,7 +2338,7 @@ class ReforceXY(BaseReinforcementLearningModel):
 
     def _build_state_observation(
         self, run: _PredictionRun, np_observation: NDArray[np.float32]
-    ) -> tuple[NDArray[np.float32], Any]:
+    ) -> tuple[NDArray[np.float32], Positions]:
         """Append the state block and resolve the action-mask position."""
         if not run.add_state_info:
             return np_observation, run.virtual_position
@@ -2368,13 +2394,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         )
         run.episode_start[:] = False
         action = int(action.item())
-        logger.debug(
-            "Predict [%s]: predicted action=%s (%d)",
-            run.dk.pair,
-            Actions(action).name,
-            action,
-            stacklevel=3,
-        )
+        _log_predicted_action(run.dk.pair, action, stacklevel=3)
         return action
 
     def _predict_feedforward(
@@ -2392,13 +2412,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         )
         action, _ = run.model.predict(observations, deterministic=True, **action_masks_param)
         action = int(action.item())
-        logger.debug(
-            "Predict [%s]: predicted action=%s (%d)",
-            run.dk.pair,
-            Actions(action).name,
-            action,
-            stacklevel=3,
-        )
+        _log_predicted_action(run.dk.pair, action, stacklevel=3)
         return action
 
     def _resolve_frame_buffer(
@@ -2406,17 +2420,19 @@ class ReforceXY(BaseReinforcementLearningModel):
         pair: str,
         model: Any,
         n: int,
-        window_size: int,
-        frame_stacking_enabled: bool,
-        frame_stacking: int,
+        geometry: _PredictionGeometry,
     ) -> deque[NDArray[np.float32]]:
         """Reuse the live frame buffer when the same model and window continue."""
         frame_buffer: deque[NDArray[np.float32]] = deque(
-            maxlen=frame_stacking if frame_stacking_enabled else None
+            maxlen=geometry.frame_stacking if geometry.frame_stacking_enabled else None
         )
-        if self.live and frame_stacking_enabled:
+        if self.live and geometry.frame_stacking_enabled:
             cached_frames = self._frame_buffers.get(pair)
-            if cached_frames is not None and cached_frames[0] is model and n == window_size:
+            if (
+                cached_frames is not None
+                and cached_frames[0] is model
+                and n == geometry.window_size
+            ):
                 frame_buffer = cached_frames[1]
         return frame_buffer
 
@@ -2425,7 +2441,6 @@ class ReforceXY(BaseReinforcementLearningModel):
         run: _PredictionRun,
         model_id: int,
         dates: pd.DatetimeIndex | None,
-        n: int,
     ) -> None:
         """Persist live recurrent, frame and observation caches for this pair."""
         if self.live and self.recurrent:
@@ -2434,18 +2449,17 @@ class ReforceXY(BaseReinforcementLearningModel):
                 run.lstm_states,
                 run.episode_start,
             )
-        if self.live and run.frame_stacking_enabled:
+        if self.live and run.geometry.frame_stacking_enabled:
             self._frame_buffers[run.dk.pair] = (run.model, run.frame_buffer)
-        if self.live and dates is not None and len(dates) == n:
+        if self.live and dates is not None:
             self._observation_cache[run.dk.pair] = (
                 run.model,
                 dates[-1],
                 tuple(run.frame_validity),
             )
 
-    def _predict_window(self, run: _PredictionRun, start_idx: int) -> int:
+    def _predict_window(self, run: _PredictionRun, start_idx: int, end_idx: int) -> int:
         """Predict one window and record the produced row."""
-        end_idx = start_idx + run.window_size
         np_observation = run.np_dataframe[start_idx:end_idx, :]
         action_masks_param: dict[str, Any] = {}
         np_observation, action_mask_position = self._build_state_observation(run, np_observation)
@@ -2453,10 +2467,10 @@ class ReforceXY(BaseReinforcementLearningModel):
 
         if not np.isfinite(observations).all():
             run.dk.do_predict[end_idx - 1] = 0
-            _reset_episode(run)
+            _reset_recurrent_state(run)
             return Actions.Neutral.value
         if self.recurrent and run.dk.do_predict[end_idx - 1] != 1:
-            _reset_episode(run)
+            _reset_recurrent_state(run)
             return Actions.Neutral.value
 
         if run.inference_masking:
@@ -2481,43 +2495,40 @@ class ReforceXY(BaseReinforcementLearningModel):
         :param model: Any = the trained model used to inference the features.
         """
         add_state_info: bool = self.rl_config.get("add_state_info", False)
+        inference_masking: bool = self.action_masking and self.inference_masking
         virtual_position, virtual_trade_duration = self._initial_virtual_state(
-            dk.pair, add_state_info
+            dk.pair, add_state_info, inference_masking
         )
         np_dataframe: NDArray[np.float32] = dataframe.to_numpy(dtype=np.float32, copy=False)
         n = np_dataframe.shape[0]
         produced = np.zeros(n, dtype=bool)
         dk.__dict__["_reforcexy_prediction_produced"] = produced
-        window_size: int = self.CONV_WIDTH
-        frame_stacking: int = self.frame_stacking
-        frame_stacking_enabled: bool = bool(frame_stacking) and frame_stacking > 1
-        inference_masking: bool = self.action_masking and self.inference_masking
+        geometry = _PredictionGeometry(
+            window_size=self.CONV_WIDTH,
+            frame_stacking=self.frame_stacking,
+            frame_stacking_enabled=bool(self.frame_stacking) and self.frame_stacking > 1,
+            step=pd.Timedelta(seconds=self.base_tf_seconds),
+        )
+        window_size = geometry.window_size
         source_valid = np.asarray(getattr(dk, "do_predict", np.ones(n))) == 1
         source_valid = source_valid & np.isfinite(np_dataframe).all(axis=1)
         dk.do_predict = np.zeros(n, dtype=np.int_)
         dates = _resolve_prediction_dates(dk, n)
-        step = pd.Timedelta(seconds=self.base_tf_seconds)
-        frame_validity = self._prepare_frame_validity(
-            dk.pair, model, dates, n, window_size, frame_stacking, step
-        )
+        frame_validity = self._prepare_window_validity(dk.pair, model, dates, n, geometry)
 
         if window_size <= 0 or n < window_size:
             return DataFrame(
                 {label: [np.nan] * n for label in dk.label_list}, index=dataframe.index
             )
 
-        frame_buffer = self._resolve_frame_buffer(
-            dk.pair, model, n, window_size, frame_stacking_enabled, frame_stacking
-        )
+        frame_buffer = self._resolve_frame_buffer(dk.pair, model, n, geometry)
         model_id = id(model)
-        lstm_states, episode_start = self._prepare_lstm_states(dk.pair, model_id, n, window_size)
+        lstm_states, episode_start = self._prepare_lstm_states(dk.pair, model_id, n, geometry)
         run = _PredictionRun(
             model=model,
             dk=dk,
             np_dataframe=np_dataframe,
-            window_size=window_size,
-            frame_stacking=frame_stacking,
-            frame_stacking_enabled=frame_stacking_enabled,
+            geometry=geometry,
             add_state_info=add_state_info,
             inference_masking=inference_masking,
             produced=produced,
@@ -2531,27 +2542,27 @@ class ReforceXY(BaseReinforcementLearningModel):
 
         predicted_actions: list[int] = []
         for start_idx in range(0, n - window_size + 1):
-            end = start_idx + window_size
-            contiguous = _prediction_window_is_contiguous(dates, start_idx, end, step)
-            if _window_gap_requires_reset(dates, start_idx, end, step):
+            end_idx = start_idx + window_size
+            contiguous = _window_is_contiguous(dates, start_idx, end_idx, geometry.step)
+            if _window_gap_requires_reset(dates, start_idx, end_idx, geometry.step):
                 run.frame_buffer.clear()
                 run.frame_validity.clear()
-                _reset_episode(run)
-            valid = _window_is_valid(source_valid, start_idx, end, contiguous)
+                _reset_recurrent_state(run)
+            valid = _window_is_valid(source_valid, start_idx, end_idx, contiguous)
             run.frame_validity.append(valid)
-            run.dk.do_predict[end - 1] = _window_write_flag(
-                valid, run.frame_stacking_enabled, run.frame_validity
+            run.dk.do_predict[end_idx - 1] = _prediction_write_value(
+                valid, geometry.frame_stacking_enabled, run.frame_validity
             )
-            action = self._predict_window(run, start_idx)
+            action = self._predict_window(run, start_idx, end_idx)
             predicted_actions.append(action)
             if not self.live:
-                _advance_virtual_tracking(run, start_idx, window_size, action)
+                _advance_virtual_tracking(run, end_idx, action)
 
         pad_count = max(0, n - len(predicted_actions))
         actions_list = ([np.nan] * pad_count) + predicted_actions
         actions_df = DataFrame({"action": actions_list}, index=dataframe.index)
 
-        self._cache_prediction_run(run, model_id, dates, n)
+        self._cache_prediction_run(run, model_id, dates)
 
         return DataFrame(dict.fromkeys(dk.label_list, actions_df["action"]))
 
