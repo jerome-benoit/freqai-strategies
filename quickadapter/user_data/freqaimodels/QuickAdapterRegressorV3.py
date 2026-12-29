@@ -6089,8 +6089,8 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             return False
 
 
-def hp_objective(  # NOSONAR public objective signature kept backward compatible
-    trial: optuna.trial.Trial,
+def hp_objective(
+    trial: optuna.trial.Trial,  # NOSONAR public objective signature kept backward compatible
     regressor: Regressor,
     X: pd.DataFrame,
     y: pd.DataFrame,
