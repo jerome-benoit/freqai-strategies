@@ -250,7 +250,7 @@ def safe_divide(
     valid_mask = (
         np.isfinite(numerator_arr)
         & np.isfinite(denominator_arr)
-        & (denominator_arr != 0.0)  # NOSONAR
+        & (denominator_arr != 0.0)  # NOSONAR zero denominators are filtered before the division
     )
     with np.errstate(divide="ignore", invalid="ignore"):
         result = np.divide(
@@ -2533,7 +2533,7 @@ def _gaussian_fill_weights(
         pivot_sigmas,
         strict=False,
     ):
-        if pivot_weight == 0.0:  # NOSONAR
+        if pivot_weight == 0.0:  # NOSONAR zero pivot weight is handled explicitly below
             continue
         start = max(0, int(pivot) - support_radius)
         stop = min(n_values, int(pivot) + support_radius + 1)
@@ -2901,7 +2901,7 @@ def compute_label_weight_imputation_dependency_mask(
     release_index = -1
     if every_component_has_finite and first_finite_indices and min(first_finite_indices) >= 1:
         stable_length = min(first_finite_indices)
-        if bool(np.all(combined_weights[:stable_length] == 0.0)):  # NOSONAR
+        if not combined_weights[:stable_length].any():
             leading_stable[:stable_length] = True
             release_index = max(first_finite_indices)
     return LabelWeightImputationMasks(dependency_mask, leading_stable, release_index)
@@ -5065,7 +5065,7 @@ def _fit_histgradientboosting(fit: _RegressorFit) -> Any:
 
     _apply_verbosity_alias(parameters)
 
-    X_val = None  # NOSONAR
+    X_val = None  # NOSONAR None is valid while fit.has_eval_set is False
     y_val = None
     if fit.has_eval_set:
         X_val, y_val = fit.eval_set[0]
@@ -5075,7 +5075,7 @@ def _fit_histgradientboosting(fit: _RegressorFit) -> Any:
     if fit.eval_weights is not None and len(fit.eval_weights) > 0:
         sample_weight_val = fit.eval_weights[0]
 
-    model = HistGradientBoostingRegressor(  # NOSONAR
+    model = HistGradientBoostingRegressor(  # NOSONAR backend keyword arguments are explicit
         early_stopping=early_stopping,
         scoring="neg_root_mean_squared_error",
         **parameters,
@@ -5084,9 +5084,9 @@ def _fit_histgradientboosting(fit: _RegressorFit) -> Any:
         X=fit.X,
         y=fit.y.to_numpy().ravel(),
         sample_weight=fit.train_weights,
-        X_val=X_val,  # NOSONAR
-        y_val=y_val,  # NOSONAR
-        sample_weight_val=sample_weight_val,  # NOSONAR
+        X_val=X_val,  # NOSONAR optional validation features, forwarded when present
+        y_val=y_val,  # NOSONAR optional validation targets, forwarded when present
+        sample_weight_val=sample_weight_val,  # NOSONAR optional validation weights, forwarded when present
     )
     return model
 

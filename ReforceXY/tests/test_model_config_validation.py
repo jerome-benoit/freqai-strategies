@@ -1,5 +1,6 @@
 """Unit tests for ReforceXY configuration validation in unset_unsupported."""
 
+import logging
 import tempfile
 import unittest
 from pathlib import Path
@@ -137,6 +138,29 @@ class UnsetUnsupportedTest(QaTestCase):
             self.assertEqual(owner.frame_stacking, 2)
             self.assertTrue(any("continual_learning" in message for message in caught.output))
             self.assertTrue(any("RecurrentPPO" in message for message in caught.output))
+
+    def test_sanitize_log_params_keeps_file_values_on_one_line(self) -> None:
+        sanitized = ReforceXY._sanitize_log_params(
+            {"policy_kwargs": "attack\r\nfake=entry", "seed": 7}
+        )
+        self.assertEqual(sanitized["policy_kwargs"], "attack__fake=entry")
+        self.assertEqual(sanitized["seed"], 7)
+
+    def test_warnings_attribute_to_the_public_entry_point(self):
+        with tempfile.TemporaryDirectory() as temp:
+            owner = self._owner(temp)
+            owner.n_envs = 0
+            owner.n_eval_episodes = 0
+            owner.multiprocessing = True
+            owner.frame_stacking = 1
+            with self.assertLogs(level="WARNING") as caught:
+                owner.unset_unsupported()
+        self.assertTrue(caught.records)
+        self.assertEqual(
+            {record.funcName for record in caught.records},
+            {"unset_unsupported"},
+        )
+        self.assertTrue(all(record.levelno == logging.WARNING for record in caught.records))
 
 
 if __name__ == "__main__":

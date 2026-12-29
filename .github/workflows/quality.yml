@@ -118,7 +118,14 @@ jobs:
         id: sonar-version
         if: env.RUN_SONAR_SCAN == 'true'
         run: |
-          version="$(git describe --tags --abbrev=0 --match 'sonar-baseline-*')"
+          # The QA job checks out the full history, so the PR base revision is
+          # already reachable together with every sonar-baseline-* tag.
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            revision="${{ github.event.pull_request.base.sha }}"
+          else
+            revision="HEAD"
+          fi
+          version="$(git describe --tags --abbrev=0 --match 'sonar-baseline-*' "$revision")"
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
       - name: SonarQube Scan
         if: env.RUN_SONAR_SCAN == 'true'

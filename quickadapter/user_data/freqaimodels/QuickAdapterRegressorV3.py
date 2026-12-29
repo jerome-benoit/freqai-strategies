@@ -562,13 +562,6 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
     _STORAGE_SQLITE: Final[str] = _OPTUNA_STORAGE_BACKENDS[1]  # "sqlite"
 
     _OPTUNA_JOURNAL_QUARANTINE_TAG: Final[str] = "corrupt"
-    _OPTUNA_JOURNAL_RECOVERABLE_ERRORS: Final[tuple[type[Exception], ...]] = (
-        KeyError,
-        AssertionError,
-        TypeError,
-        ValueError,
-        json.JSONDecodeError,
-    )
     _OPTUNA_JOURNAL_QUARANTINE_TIE_BREAK_LIMIT: Final[int] = 99
     _OPTUNA_JOURNAL_OP_CODE_KEY: Final[str] = "op_code"
     _OPTUNA_JOURNAL_OPERATION_CODES: Final[frozenset[int]] = frozenset(range(10))
@@ -5347,7 +5340,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                     mode=_VALIDATION_MODES[1],  # "raise"
                 )
                 sliced_weights = label_weights_array[objective_indices]
-                if np.all(sliced_weights == 0.0):  # NOSONAR
+                if not sliced_weights.any():
                     logger.warning(
                         "label_weights sliced to non-constant objectives "
                         "is all-zero (indices=%s, original=%s); "
@@ -5738,7 +5731,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
 
             try:
                 storage = _build_journal_storage()
-            except QuickAdapterRegressorV3._OPTUNA_JOURNAL_RECOVERABLE_ERRORS as exc:  # NOSONAR
+            except (KeyError, AssertionError, TypeError, ValueError) as exc:
                 # Replay-time corruption: quarantine + retry once. ``OSError`` is
                 # excluded from the tuple — FS failures stay operator-actionable.
                 quarantined = QuickAdapterRegressorV3._optuna_quarantine_journal(

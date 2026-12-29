@@ -1127,17 +1127,22 @@ class ReforceXY(BaseReinforcementLearningModel):
         )
         return ReforceXY._action_masks_cache[cache_key]
 
+    @staticmethod
+    def _warn_unsupported(message: str, *args: Any) -> None:
+        """Report unsupported configuration from the ``unset_unsupported`` caller."""
+        logger.warning(message, *args, stacklevel=3)
+
     def _unset_invalid_env_counts(self) -> None:
         """Reset n_envs and n_eval_envs to their defaults when they are not positive integers."""
         if not isinstance(self.n_envs, int) or self.n_envs < 1:
-            logger.warning(
+            ReforceXY._warn_unsupported(
                 "Config [global]: n_envs=%r invalid; defaulting to %d",
                 self.n_envs,
                 ReforceXY.DEFAULT_N_ENVS,
             )
             self.n_envs = ReforceXY.DEFAULT_N_ENVS
         if not isinstance(self.n_eval_envs, int) or self.n_eval_envs < 1:
-            logger.warning(
+            ReforceXY._warn_unsupported(
                 "Config [global]: n_eval_envs=%r invalid; defaulting to %d",
                 self.n_eval_envs,
                 ReforceXY.DEFAULT_N_EVAL_ENVS,
@@ -1147,19 +1152,19 @@ class ReforceXY(BaseReinforcementLearningModel):
     def _normalize_parallelism_flags(self) -> None:
         """Disable parallelism that cannot run with a single environment or with plotting."""
         if self.multiprocessing and self.n_envs <= 1:
-            logger.warning(
+            ReforceXY._warn_unsupported(
                 "Config [global]: multiprocessing=True requires n_envs=%d>1; defaulting to False",
                 self.n_envs,
             )
             self.multiprocessing = False
         if self.eval_multiprocessing and self.n_eval_envs <= 1:
-            logger.warning(
+            ReforceXY._warn_unsupported(
                 "Config [global]: eval_multiprocessing=True requires n_eval_envs=%d>1; defaulting to False",
                 self.n_eval_envs,
             )
             self.eval_multiprocessing = False
         if self.multiprocessing and self.plot_new_best:
-            logger.warning(
+            ReforceXY._warn_unsupported(
                 "Config [global]: plot_new_best=True incompatible with multiprocessing=True; defaulting to False"
             )
             self.plot_new_best = False
@@ -1167,14 +1172,14 @@ class ReforceXY(BaseReinforcementLearningModel):
     def _normalize_frame_stacking(self) -> None:
         """Reset invalid frame stacking and drop the redundant single-frame setting."""
         if not isinstance(self.frame_stacking, int) or self.frame_stacking < 0:
-            logger.warning(
+            ReforceXY._warn_unsupported(
                 "Config [global]: frame_stacking=%r invalid; defaulting to %d",
                 self.frame_stacking,
                 ReforceXY.DEFAULT_FRAME_STACKING,
             )
             self.frame_stacking = ReforceXY.DEFAULT_FRAME_STACKING
         if self.frame_stacking == 1:
-            logger.warning(
+            ReforceXY._warn_unsupported(
                 "Config [global]: frame_stacking=1 equivalent to no stacking; defaulting to 0"
             )
             self.frame_stacking = 0
@@ -1182,28 +1187,28 @@ class ReforceXY(BaseReinforcementLearningModel):
     def _unset_invalid_trial_budgets(self) -> None:
         """Reset invalid evaluation and optuna purge budgets to their defaults."""
         if not isinstance(self.n_eval_steps, int) or self.n_eval_steps <= 0:
-            logger.warning(
+            ReforceXY._warn_unsupported(
                 "Config [global]: n_eval_steps=%r invalid; defaulting to %d",
                 self.n_eval_steps,
                 ReforceXY.DEFAULT_N_EVAL_STEPS,
             )
             self.n_eval_steps = ReforceXY.DEFAULT_N_EVAL_STEPS
         if not isinstance(self.n_eval_episodes, int) or self.n_eval_episodes <= 0:
-            logger.warning(
+            ReforceXY._warn_unsupported(
                 "Config [global]: n_eval_episodes=%r invalid; defaulting to %d",
                 self.n_eval_episodes,
                 ReforceXY.DEFAULT_N_EVAL_EPISODES,
             )
             self.n_eval_episodes = ReforceXY.DEFAULT_N_EVAL_EPISODES
         if not isinstance(self.optuna_purge_period, int) or self.optuna_purge_period < 0:
-            logger.warning(
+            ReforceXY._warn_unsupported(
                 "Config [global]: purge_period=%r invalid; defaulting to %d",
                 self.optuna_purge_period,
                 ReforceXY.DEFAULT_OPTUNA_PURGE_PERIOD,
             )
             self.optuna_purge_period = ReforceXY.DEFAULT_OPTUNA_PURGE_PERIOD
         if self.rl_config_optuna.get("continuous", False) and self.optuna_purge_period > 0:
-            logger.warning(
+            ReforceXY._warn_unsupported(
                 "Config [global]: purge_period has no effect when continuous=True; defaulting to 0"
             )
             self.optuna_purge_period = 0
@@ -1216,7 +1221,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         if MyRLEnv.is_unsupported_pbrs_config(
             hold_potential_enabled, self.rl_config.get("add_state_info", False)
         ):
-            logger.warning(
+            ReforceXY._warn_unsupported(
                 "Config [global]: hold_potential_enabled=True requires add_state_info=True; "
                 "enabling add_state_info"
             )
@@ -1225,7 +1230,7 @@ class ReforceXY(BaseReinforcementLearningModel):
             "tensorboard_throttle", ReforceXY.DEFAULT_TENSORBOARD_THROTTLE
         )
         if not isinstance(tensorboard_throttle, int) or tensorboard_throttle < 1:
-            logger.warning(
+            ReforceXY._warn_unsupported(
                 "Config [global]: tensorboard_throttle=%r invalid; defaulting to %d",
                 tensorboard_throttle,
                 ReforceXY.DEFAULT_TENSORBOARD_THROTTLE,
@@ -1235,13 +1240,13 @@ class ReforceXY(BaseReinforcementLearningModel):
     def _unset_stacking_conflicts(self) -> None:
         """Warn about frame stacking conflicts with continual learning and recurrent models."""
         if self.continual_learning and bool(self.frame_stacking):
-            logger.warning(
+            ReforceXY._warn_unsupported(
                 "Config [global]: continual_learning=True incompatible with frame_stacking=%d; defaulting to False",
                 self.frame_stacking,
             )
             self.continual_learning = False
         if self.recurrent and bool(self.frame_stacking):
-            logger.warning(
+            ReforceXY._warn_unsupported(
                 "Config [global]: RecurrentPPO with frame_stacking=%d is redundant; "
                 "LSTM already captures temporal dependencies. Consider setting frame_stacking=0",
                 self.frame_stacking,
@@ -1796,8 +1801,8 @@ class ReforceXY(BaseReinforcementLearningModel):
         )
         return state
 
+    @staticmethod
     def _transform_split(
-        self,
         split: str,
         data_dictionary: dict[str, Any],
         dk: FreqaiDataKitchen,
@@ -1828,9 +1833,8 @@ class ReforceXY(BaseReinforcementLearningModel):
         transformed_labels.index = labels.index
         return transformed, transformed_labels, transformed_weights
 
-    def _augment_train_features(
-        self, transformed: pd.DataFrame, dk: FreqaiDataKitchen
-    ) -> pd.DataFrame:
+    @staticmethod
+    def _augment_train_features(transformed: pd.DataFrame, dk: FreqaiDataKitchen) -> pd.DataFrame:
         """Fit the noise augmentation step on the training split, when deploying."""
         # Noise.transform is a no-op; only augmentation may be fitted.
         for name, transformer in dk.feature_pipeline.steps:
@@ -1858,11 +1862,11 @@ class ReforceXY(BaseReinforcementLearningModel):
             features = data_dictionary[f"{split}_features"]
             if split == "test" and features.empty:
                 continue
-            transformed, transformed_labels, transformed_weights = self._transform_split(
+            transformed, transformed_labels, transformed_weights = ReforceXY._transform_split(
                 split, data_dictionary, dk, deployment_state
             )
             if split == "train" and deployment_state is not None:
-                transformed = self._augment_train_features(transformed, dk)
+                transformed = ReforceXY._augment_train_features(transformed, dk)
             dd[f"{split}_features"] = transformed
             dd[f"{split}_labels"] = transformed_labels
             dd[f"{split}_weights"] = transformed_weights
@@ -2919,6 +2923,14 @@ class ReforceXY(BaseReinforcementLearningModel):
                     study_name,
                 )
 
+    @staticmethod
+    def _sanitize_log_params(params: dict[str, Any]) -> dict[str, Any]:
+        """Keep file-loaded parameter values on a single log line."""
+        return {
+            key: (value.replace("\r", "_").replace("\n", "_") if isinstance(value, str) else value)
+            for key, value in params.items()
+        }
+
     def _resolve_hyperopt_best_params(
         self,
         study: Study,
@@ -2964,7 +2976,12 @@ class ReforceXY(BaseReinforcementLearningModel):
             "policy_kwargs", {}
         ).get("shared_lstm", False):
             best_trial_params = {**best_trial_params, "enable_critic_lstm": False}
-        logger.info("Hyperopt [%s]: best params: %s", study_name, best_trial_params)  # NOSONAR
+        logger.info(
+            "Hyperopt [%s]: best params: %s",
+            study_name,
+            ReforceXY._sanitize_log_params(best_trial_params),
+            stacklevel=2,
+        )
         return best_trial_params
 
     def optimize(
@@ -3272,8 +3289,8 @@ class ReforceXY(BaseReinforcementLearningModel):
             return None
         return best_trial_params["params"]
 
+    @staticmethod
     def _make_vec_env(
-        self,
         env_fns: list[Callable[[], BaseEnvironment]],
         multiprocessing_enabled: bool,
         n_envs: int,
@@ -3347,10 +3364,12 @@ class ReforceXY(BaseReinforcementLearningModel):
 
         train_env = eval_env = None
         try:
-            train_env = self._make_vec_env(train_fns, self.multiprocessing, self.n_envs)
+            train_env = ReforceXY._make_vec_env(train_fns, self.multiprocessing, self.n_envs)
             eval_env = None
             if eval_fns:
-                eval_env = self._make_vec_env(eval_fns, self.eval_multiprocessing, self.n_eval_envs)
+                eval_env = ReforceXY._make_vec_env(
+                    eval_fns, self.eval_multiprocessing, self.n_eval_envs
+                )
 
             train_env, eval_env = self._stack_and_monitor_envs(train_env, eval_env)
 
@@ -4090,8 +4109,9 @@ class MyRLEnv(Base5ActionRLEnv):
         """
         return hold_potential_enabled and not add_state_info
 
+    @staticmethod
     def _classify_transition(
-        self, previous_position: Positions, next_position: Positions
+        previous_position: Positions, next_position: Positions
     ) -> tuple[bool, bool, bool]:
         """Classify a transition as entry, exit, hold, or neutral self-loop."""
         is_entry = previous_position == Positions.Neutral and next_position in (
@@ -4233,7 +4253,7 @@ class MyRLEnv(Base5ActionRLEnv):
         else:
             next_duration_ratio = next_trade_duration / max_trade_duration
 
-        is_entry, is_exit, is_hold = self._classify_transition(previous_position, next_position)
+        is_entry, is_exit, is_hold = MyRLEnv._classify_transition(previous_position, next_position)
 
         gamma = self._potential_gamma
 
