@@ -1862,11 +1862,11 @@ class ReforceXY(BaseReinforcementLearningModel):
             features = data_dictionary[f"{split}_features"]
             if split == "test" and features.empty:
                 continue
-            transformed, transformed_labels, transformed_weights = self._transform_split(
+            transformed, transformed_labels, transformed_weights = ReforceXY._transform_split(
                 split, data_dictionary, dk, deployment_state
             )
             if split == "train" and deployment_state is not None:
-                transformed = self._augment_train_features(transformed, dk)
+                transformed = ReforceXY._augment_train_features(transformed, dk)
             dd[f"{split}_features"] = transformed
             dd[f"{split}_labels"] = transformed_labels
             dd[f"{split}_weights"] = transformed_weights
@@ -3356,10 +3356,12 @@ class ReforceXY(BaseReinforcementLearningModel):
 
         train_env = eval_env = None
         try:
-            train_env = self._make_vec_env(train_fns, self.multiprocessing, self.n_envs)
+            train_env = ReforceXY._make_vec_env(train_fns, self.multiprocessing, self.n_envs)
             eval_env = None
             if eval_fns:
-                eval_env = self._make_vec_env(eval_fns, self.eval_multiprocessing, self.n_eval_envs)
+                eval_env = ReforceXY._make_vec_env(
+                    eval_fns, self.eval_multiprocessing, self.n_eval_envs
+                )
 
             train_env, eval_env = self._stack_and_monitor_envs(train_env, eval_env)
 
@@ -4243,7 +4245,7 @@ class MyRLEnv(Base5ActionRLEnv):
         else:
             next_duration_ratio = next_trade_duration / max_trade_duration
 
-        is_entry, is_exit, is_hold = self._classify_transition(previous_position, next_position)
+        is_entry, is_exit, is_hold = MyRLEnv._classify_transition(previous_position, next_position)
 
         gamma = self._potential_gamma
 
