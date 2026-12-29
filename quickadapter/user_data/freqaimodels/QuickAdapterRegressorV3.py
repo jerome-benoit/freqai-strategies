@@ -5347,7 +5347,9 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                     mode=_VALIDATION_MODES[1],  # "raise"
                 )
                 sliced_weights = label_weights_array[objective_indices]
-                if np.all(sliced_weights == 0.0):  # NOSONAR
+                if np.all(
+                    sliced_weights == 0.0
+                ):  # NOSONAR all-zero weights trigger the explicit uniform fallback below
                     logger.warning(
                         "label_weights sliced to non-constant objectives "
                         "is all-zero (indices=%s, original=%s); "
@@ -5738,7 +5740,9 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
 
             try:
                 storage = _build_journal_storage()
-            except QuickAdapterRegressorV3._OPTUNA_JOURNAL_RECOVERABLE_ERRORS as exc:  # NOSONAR
+            except (
+                QuickAdapterRegressorV3._OPTUNA_JOURNAL_RECOVERABLE_ERRORS
+            ) as exc:  # NOSONAR only recoverable journal errors are caught here
                 # Replay-time corruption: quarantine + retry once. ``OSError`` is
                 # excluded from the tuple — FS failures stay operator-actionable.
                 quarantined = QuickAdapterRegressorV3._optuna_quarantine_journal(

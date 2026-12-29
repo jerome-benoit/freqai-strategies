@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import numpy as np
 import optuna
@@ -518,10 +519,35 @@ class UtilsRegressorEvaluationTest(QaTestCase):
                     boosted = model.get_booster().num_boosted_rounds()
                     self.assertGreaterEqual(boosted, 1)
                     self.assertLessEqual(boosted, 5)
-                    self.assertIsNotNone(model.best_iteration)
+                    self.assertIsInstance(model.best_iteration, int)
+                    self.assertGreaterEqual(model.best_iteration, 0)
+                    self.assertLess(model.best_iteration, 5)
                 else:
                     self.assertGreaterEqual(model.best_iteration_, 1)
                     self.assertLessEqual(model.best_iteration_, 5)
+
+    def test_evaluation_split_reaches_the_histgradientboosting_fit(self):
+        from sklearn.ensemble import HistGradientBoostingRegressor
+
+        X, y, X_val, y_val = random_evaluation_frames(23)
+        eval_weights = np.full(10, 2.0)
+        with mock.patch.object(HistGradientBoostingRegressor, "fit", autospec=True) as fit:
+            fit_regressor(
+                "histgradientboostingregressor",
+                X,
+                y,
+                np.ones(30),
+                [(X_val, y_val)],
+                [eval_weights],
+                {"max_iter": 2, "early_stopping": False, "verbose": -1},
+            )
+        kwargs = fit.call_args.kwargs
+        pd.testing.assert_frame_equal(kwargs["X"], X)
+        np.testing.assert_array_equal(kwargs["y"], y.to_numpy().ravel())
+        np.testing.assert_array_equal(kwargs["sample_weight"], np.ones(30))
+        pd.testing.assert_frame_equal(kwargs["X_val"], X_val)
+        np.testing.assert_array_equal(kwargs["y_val"], y_val.to_numpy().ravel())
+        np.testing.assert_array_equal(kwargs["sample_weight_val"], eval_weights)
 
     def test_histgradientboosting_fits_with_evaluation_set(self):
         X, y, X_val, y_val = random_evaluation_frames(7)

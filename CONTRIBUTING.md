@@ -135,6 +135,34 @@ uvx ruff@latest check .
 uvx ruff@latest format --check .
 ```
 
+Run the regression suites the way CI does, with an isolated network, no new
+privileges and a Cobertura report for the coverage floor:
+
+```shell
+coverage_dir="$(mktemp -d)"
+docker run --rm \
+  --network=none \
+  --security-opt=no-new-privileges \
+  --mount "type=bind,src=$PWD,dst=/workspace,readonly" \
+  --mount "type=bind,src=$coverage_dir,dst=/coverage-output" \
+  --workdir /workspace \
+  --env PYTHONPATH=/workspace/quickadapter/user_data/strategies \
+  --env COVERAGE_RCFILE=/workspace/quickadapter/.coveragerc \
+  --env COVERAGE_FILE=/tmp/.coverage \
+  --env COVERAGE_XML=/coverage-output/quickadapter.xml \
+  --entrypoint sh \
+  freqai-strategies-quickadapter-qa \
+  /workspace/scripts/run-coverage.sh -s quickadapter/tests -v
+```
+
+For ReforceXY use `freqai-strategies-reforcexy-qa`,
+`PYTHONPATH=/workspace/ReforceXY/user_data/strategies`,
+`COVERAGE_RCFILE=/workspace/ReforceXY/.coveragerc` and `-s ReforceXY/tests`.
+CI adds a second ReforceXY pass with `--env FREQAI_QA_SHUFFLE_SEED=1`. The
+coverage directory must be writable by the image UID; CI grants it with
+`setfacl -m "u:${qa_uid}:rwx" "$coverage_dir"` after reading the UID from the
+image.
+
 BasedPyright must run inside the matching Freqtrade QA image. The repository
 wrapper records the sorted repository-relative identities of every configured
 Python source, requires that inventory to match BasedPyright's analyzed-file
