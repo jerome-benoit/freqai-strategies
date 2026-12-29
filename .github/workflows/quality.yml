@@ -118,9 +118,10 @@ jobs:
         id: sonar-version
         if: env.RUN_SONAR_SCAN == 'true'
         run: |
+          # The QA job checks out the full history, so the PR base revision is
+          # already reachable together with every sonar-baseline-* tag.
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
-            revision="FETCH_HEAD"
+            revision="${{ github.event.pull_request.base.sha }}"
           else
             revision="HEAD"
           fi
