@@ -10,7 +10,7 @@ import re
 import stat
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import IntEnum
 from functools import lru_cache, singledispatch
@@ -4196,6 +4196,486 @@ class ZigzagResult:
         )
 
 
+def _pivot_span(previous_pos: int, current_pos: int, n: int) -> tuple[int, int] | None:
+    """Candle span of a pivot pair, or None when either position is out of range."""
+    if previous_pos < 0 or current_pos < 0 or previous_pos >= n or current_pos >= n:
+        return None
+    return min(previous_pos, current_pos), max(previous_pos, current_pos) + 1
+
+
+def _minmax_scale(values: list[float]) -> list[float]:
+    """Scale finite values to [0, 1]; degenerate ranges collapse to 0.5."""
+    if not values:
+        return values
+
+    arr = np.asarray(values, dtype=float)
+    valid_mask = np.isfinite(arr)
+    if not valid_mask.any():
+        return values
+
+    min_val = np.nanmin(arr)
+    max_val = np.nanmax(arr)
+    range_val = max_val - min_val
+    if range_val < 10 * np.finfo(float).eps:
+        return [0.5 if np.isfinite(v) else np.nan for v in values]
+
+    scaled_arr = (arr - min_val) / range_val
+    return scaled_arr.tolist()
+
+
+@dataclass
+class _ZigzagScan:
+    """Mutable state of one zigzag orientation and confirmation scan."""
+
+    n: int
+    natr_period: int
+    thresholds: NDArray[np.floating]
+    closes_log: NDArray[np.float64]
+    highs_log: NDArray[np.float64]
+    lows_log: NDArray[np.float64]
+    volumes: NDArray[np.floating]
+    natr_values: NDArray[np.floating]
+    natr_warmup_end_pos: int
+    known_at_positions: NDArray[np.integer]
+    volatility_quantiles: dict[int, float] = field(default_factory=dict)
+    slope_ok_cache: dict[tuple[int, int, TrendDirection, float], bool] = field(default_factory=dict)
+    indices: list[int] = field(default_factory=list)
+    values_log: list[float] = field(default_factory=list)
+    directions: list[TrendDirection] = field(default_factory=list)
+    amplitudes: list[float] = field(default_factory=list)
+    amplitude_threshold_ratios: list[float] = field(default_factory=list)
+    volume_rates: list[float] = field(default_factory=list)
+    speeds: list[float] = field(default_factory=list)
+    efficiency_ratios: list[float] = field(default_factory=list)
+    volume_weighted_efficiency_ratios: list[float] = field(default_factory=list)
+    last_resolved_pos: int = -1
+    latest_confirmation_pos: int = -1
+    last_pivot_pos: int = -1
+    candidate_pivot_pos: int = -1
+    candidate_pivot_value_log: float = np.nan
+
+    def volatility_quantile(self, pos: int) -> float:
+        """Backward-filled NATR quantile of the current value, cached per position."""
+        if pos not in self.volatility_quantiles:
+            pos_plus_1 = pos + 1
+            start_pos = max(0, pos_plus_1 - self.natr_period)
+            end_pos = min(pos_plus_1, self.n)
+            if start_pos >= end_pos:
+                self.volatility_quantiles[pos] = np.nan
+            else:
+                self.volatility_quantiles[pos] = float(
+                    calculate_quantile(
+                        self.natr_values[start_pos:end_pos],
+                        self.natr_values[pos],
+                    )
+                )
+
+        return self.volatility_quantiles[pos]
+
+    def slopes_ok_threshold(
+        self, pos: int, min_threshold: float = 0.75, max_threshold: float = 0.95
+    ) -> float:
+        """Interpolate the confirmation threshold from the volatility quantile."""
+        volatility_quantile = self.volatility_quantile(pos)
+        if np.isnan(volatility_quantile):
+            return midpoint(min_threshold, max_threshold)
+
+        return float(max_threshold - (max_threshold - min_threshold) * volatility_quantile)
+
+    def update_candidate(self, pos: int, value_log: float) -> None:
+        """Track the extreme candle seen so far for the current direction."""
+        if 0 <= pos < self.n:
+            self.candidate_pivot_pos = pos
+            self.candidate_pivot_value_log = value_log
+
+    def reset_candidate(self) -> None:
+        """Forget the candidate extreme after a pivot was accepted."""
+        self.candidate_pivot_pos = -1
+        self.candidate_pivot_value_log = np.nan
+
+    def pivot_duration(self, *, previous_pos: int, current_pos: int) -> float:
+        """Number of candles between two pivots, NaN when out of range."""
+        if _pivot_span(previous_pos, current_pos, self.n) is None:
+            return np.nan
+        return float(abs(current_pos - previous_pos))
+
+    def pivot_metrics(
+        self,
+        *,
+        previous_pos: int,
+        previous_value_log: float,
+        current_pos: int,
+        current_value_log: float,
+    ) -> tuple[float, float, float]:
+        """Amplitude, amplitude/threshold ratio and speed between two pivots."""
+        span = _pivot_span(previous_pos, current_pos, self.n)
+        if span is None:
+            return np.nan, np.nan, np.nan
+
+        if not np.isfinite(previous_value_log) or not np.isfinite(current_value_log):
+            return np.nan, np.nan, np.nan
+
+        amplitude = abs(current_value_log - previous_value_log)
+        if not (np.isfinite(amplitude) and amplitude >= 0):
+            return np.nan, np.nan, np.nan
+
+        start_pos, end_pos = span
+        median_threshold_log = np.nanmedian(np.log1p(self.thresholds[start_pos:end_pos]))
+
+        amplitude_threshold_ratio = (
+            amplitude / median_threshold_log
+            if np.isfinite(median_threshold_log) and median_threshold_log > 0
+            else np.nan
+        )
+
+        duration = self.pivot_duration(
+            previous_pos=previous_pos,
+            current_pos=current_pos,
+        )
+
+        speed = amplitude / duration if np.isfinite(duration) and duration > 0 else np.nan
+
+        return (
+            float(amplitude),
+            float(amplitude_threshold_ratio),
+            float(speed),
+        )
+
+    def pivot_volume_rate(self, *, previous_pos: int, current_pos: int) -> float:
+        """Average volume per candle divided by its median, NaN when unusable."""
+        span = _pivot_span(previous_pos, current_pos, self.n)
+        if span is None:
+            return np.nan
+        start_pos, end_pos = span
+
+        duration = self.pivot_duration(
+            previous_pos=previous_pos,
+            current_pos=current_pos,
+        )
+        if not np.isfinite(duration) or duration == 0:
+            return np.nan
+
+        avg_volume_per_candle = np.nansum(self.volumes[start_pos:end_pos]) / (end_pos - start_pos)
+        median_volume = np.nanmedian(self.volumes[start_pos:end_pos])
+        if (
+            np.isfinite(avg_volume_per_candle)
+            and avg_volume_per_candle >= 0
+            and np.isfinite(median_volume)
+            and median_volume > 0
+        ):
+            return float(avg_volume_per_candle / median_volume)
+        return np.nan
+
+    def pivot_efficiency_ratio(self, *, previous_pos: int, current_pos: int) -> float:
+        """Kaufman efficiency ratio of the price path between two pivots."""
+        span = _pivot_span(previous_pos, current_pos, self.n)
+        if span is None:
+            return np.nan
+        start_pos, end_pos = span
+        if (end_pos - start_pos) < 2:
+            return np.nan
+
+        path_length = np.nansum(np.abs(np.diff(self.closes_log[start_pos:end_pos])))
+        net_move = abs(self.closes_log[end_pos - 1] - self.closes_log[start_pos])
+
+        if not (np.isfinite(path_length) and np.isfinite(net_move)):
+            return np.nan
+        if np.isclose(path_length, 0.0):
+            return np.nan
+
+        return float(net_move / path_length)
+
+    def pivot_volume_weighted_efficiency_ratio(
+        self, *, previous_pos: int, current_pos: int
+    ) -> float:
+        """Efficiency ratio weighted by traded volume between two pivots."""
+        span = _pivot_span(previous_pos, current_pos, self.n)
+        if span is None:
+            return np.nan
+        start_pos, end_pos = span
+        if (end_pos - start_pos) < 2:
+            return np.nan
+
+        volumes_slice = self.volumes[start_pos + 1 : end_pos]
+        total_volume = np.nansum(volumes_slice)
+        if not np.isfinite(total_volume) or np.isclose(total_volume, 0.0):
+            return np.nan
+
+        vw_close_diffs = np.diff(self.closes_log[start_pos:end_pos]) * (
+            volumes_slice / total_volume
+        )
+        vw_path_length = np.nansum(np.abs(vw_close_diffs))
+        vw_net_move = abs(np.nansum(vw_close_diffs))
+
+        if not (np.isfinite(vw_path_length) and np.isfinite(vw_net_move)):
+            return np.nan
+        if np.isclose(vw_path_length, 0.0):
+            return np.nan
+
+        return float(vw_net_move / vw_path_length)
+
+    def slope_ok(
+        self,
+        pos: int,
+        candidate_pivot_pos: int,
+        direction: TrendDirection,
+        min_slope: float,
+    ) -> bool:
+        """Whether one slope step confirms the direction, cached per step."""
+        cache_key = (
+            pos,
+            candidate_pivot_pos,
+            direction,
+            min_slope,
+        )
+
+        if cache_key in self.slope_ok_cache:
+            return self.slope_ok_cache[cache_key]
+
+        if pos <= candidate_pivot_pos:
+            self.slope_ok_cache[cache_key] = False
+            return self.slope_ok_cache[cache_key]
+
+        candidate_pivot_close_log = self.closes_log[candidate_pivot_pos]
+        current_close_log = self.closes_log[pos]
+
+        slope_close_log = (current_close_log - candidate_pivot_close_log) / (
+            pos - candidate_pivot_pos
+        )
+
+        if direction == TrendDirection.UP:
+            self.slope_ok_cache[cache_key] = slope_close_log > min_slope
+        elif direction == TrendDirection.DOWN:
+            self.slope_ok_cache[cache_key] = slope_close_log < -min_slope
+        else:
+            self.slope_ok_cache[cache_key] = False
+
+        return self.slope_ok_cache[cache_key]
+
+    def is_pivot_confirmed(
+        self,
+        pos: int,
+        candidate_pivot_pos: int,
+        direction: TrendDirection,
+        min_slope: float = np.finfo(float).eps,
+    ) -> bool:
+        """Whether the confirming slopes satisfy persistence and volatility limits."""
+        start_pos = min(candidate_pivot_pos + 1, self.n)
+        end_pos = min(pos + 1, self.n)
+        n_slopes = max(0, end_pos - start_pos)
+
+        if n_slopes < _ZIGZAG_MIN_CONFIRMATION_SLOPES:
+            return False
+
+        n_slopes_ok = 0
+        for i in range(start_pos, end_pos):
+            n_slopes_ok += self.slope_ok(
+                pos=i,
+                candidate_pivot_pos=candidate_pivot_pos,
+                direction=direction,
+                min_slope=min_slope,
+            )
+
+        for max_slopes, allowed_failures in _ZIGZAG_PERSISTENCE_LIMITS:
+            if n_slopes <= max_slopes:
+                if n_slopes - n_slopes_ok > allowed_failures:
+                    return False
+                break
+
+        slopes_ok_threshold = self.slopes_ok_threshold(candidate_pivot_pos)
+
+        return (n_slopes_ok / n_slopes) >= slopes_ok_threshold
+
+    def add_pivot(
+        self,
+        pos: int,
+        value_log: float,
+        direction: TrendDirection,
+        confirmed_at_pos: int,
+        resolve_through_pos: int,
+    ) -> None:
+        """Append a pivot and backfill the previous pivot's swing metrics."""
+        # Monotonic confirmation watermark: a pivot replayed after the initial
+        # orientation (scan restarts at initial_pivot_pos+1, before the
+        # orientation confirmation candle i) must not claim availability earlier
+        # than i, since its label depends on that orientation. Fold the latest
+        # confirmation seen so far so ``known_at`` never understates it.
+        confirmed_at_pos = max(
+            confirmed_at_pos,
+            resolve_through_pos,
+            self.natr_warmup_end_pos,
+            self.latest_confirmation_pos,
+        )
+        self.latest_confirmation_pos = confirmed_at_pos
+        self.known_at_positions[self.last_resolved_pos + 1 : resolve_through_pos + 1] = (
+            confirmed_at_pos
+        )
+        self.last_resolved_pos = max(self.last_resolved_pos, resolve_through_pos)
+        if self.indices and pos == self.indices[-1]:
+            return
+
+        # These swing metrics are backfilled onto the previous pivot from the
+        # adjacent closing pivot, confirmed at this pivot's ``known_at``. The weight
+        # is therefore causally available one pivot later than its label;
+        # ``compute_label_weight_known_at_lookahead`` derives that lag so the causal
+        # purge masks weights on max(label, weight) availability.
+        if (
+            self.values_log
+            and self.last_pivot_pos >= 0
+            and len(self.values_log) == len(self.amplitudes)
+        ):
+            (
+                amplitude,
+                amplitude_threshold_ratio,
+                speed,
+            ) = self.pivot_metrics(
+                previous_pos=self.last_pivot_pos,
+                previous_value_log=self.values_log[-1],
+                current_pos=pos,
+                current_value_log=value_log,
+            )
+            volume_rate = self.pivot_volume_rate(
+                previous_pos=self.last_pivot_pos,
+                current_pos=pos,
+            )
+            efficiency_ratio = self.pivot_efficiency_ratio(
+                previous_pos=self.last_pivot_pos,
+                current_pos=pos,
+            )
+            volume_weighted_efficiency_ratio = self.pivot_volume_weighted_efficiency_ratio(
+                previous_pos=self.last_pivot_pos,
+                current_pos=pos,
+            )
+
+            self.amplitudes[-1] = amplitude
+            self.amplitude_threshold_ratios[-1] = amplitude_threshold_ratio
+            self.volume_rates[-1] = volume_rate
+            self.speeds[-1] = speed
+            self.efficiency_ratios[-1] = efficiency_ratio
+            self.volume_weighted_efficiency_ratios[-1] = volume_weighted_efficiency_ratio
+
+        self.indices.append(pos)
+        self.values_log.append(value_log)
+        self.directions.append(direction)
+
+        self.amplitudes.append(np.nan)
+        self.amplitude_threshold_ratios.append(np.nan)
+        self.volume_rates.append(np.nan)
+        self.speeds.append(np.nan)
+        self.efficiency_ratios.append(np.nan)
+        self.volume_weighted_efficiency_ratios.append(np.nan)
+
+        self.last_pivot_pos = pos
+        self.reset_candidate()
+
+    def initial_pivot(self) -> tuple[int, float, TrendDirection, int] | None:
+        """First orientation pivot, or None when no side ever becomes significant."""
+        start_pos = 0
+        initial_high_pos = start_pos
+        initial_low_pos = start_pos
+        initial_high_log = self.highs_log[initial_high_pos]
+        initial_low_log = self.lows_log[initial_low_pos]
+
+        for i in range(start_pos + 1, self.n):
+            if self.highs_log[i] > initial_high_log:
+                initial_high_log, initial_high_pos = self.highs_log[i], i
+            if self.lows_log[i] < initial_low_log:
+                initial_low_log, initial_low_pos = self.lows_log[i], i
+
+            initial_move_from_high = abs(self.lows_log[i] - initial_high_log)
+            initial_move_from_low = abs(self.highs_log[i] - initial_low_log)
+            is_initial_high_move_significant: bool = initial_move_from_high >= np.log1p(
+                self.thresholds[initial_high_pos]
+            )
+            is_initial_low_move_significant: bool = initial_move_from_low >= np.log1p(
+                self.thresholds[initial_low_pos]
+            )
+
+            if is_initial_high_move_significant and is_initial_low_move_significant:
+                if initial_move_from_high > initial_move_from_low:
+                    return initial_high_pos, initial_high_log, TrendDirection.UP, i
+                return initial_low_pos, initial_low_log, TrendDirection.DOWN, i
+
+            if is_initial_high_move_significant:
+                return initial_high_pos, initial_high_log, TrendDirection.UP, i
+
+            if is_initial_low_move_significant:
+                return initial_low_pos, initial_low_log, TrendDirection.DOWN, i
+
+        return None
+
+    def track(self, state: TrendDirection) -> None:
+        """Continue the scan from the orientation pivot to the end of the frame."""
+        for i in range(self.last_pivot_pos + 1, self.n):
+            if state == TrendDirection.UP:
+                state = self.track_up(i, state)
+            else:
+                state = self.track_down(i, state)
+
+    def track_up(self, i: int, state: TrendDirection) -> TrendDirection:
+        """Advance one candle while scanning upwards, confirming reversals down."""
+        if (
+            np.isnan(self.candidate_pivot_value_log)
+            or self.highs_log[i] > self.highs_log[self.candidate_pivot_pos]
+        ):
+            self.update_candidate(i, self.highs_log[i])
+        move_down = abs(self.lows_log[i] - self.candidate_pivot_value_log)
+        if move_down >= np.log1p(self.thresholds[self.candidate_pivot_pos]) and (
+            self.is_pivot_confirmed(i, self.candidate_pivot_pos, TrendDirection.DOWN)
+        ):
+            self.add_pivot(
+                self.candidate_pivot_pos,
+                self.highs_log[self.candidate_pivot_pos],
+                TrendDirection.UP,
+                i,
+                i,
+            )
+            state = TrendDirection.DOWN
+
+        return state
+
+    def track_down(self, i: int, state: TrendDirection) -> TrendDirection:
+        """Advance one candle while scanning downwards, confirming reversals up."""
+        if (
+            np.isnan(self.candidate_pivot_value_log)
+            or self.lows_log[i] < self.lows_log[self.candidate_pivot_pos]
+        ):
+            self.update_candidate(i, self.lows_log[i])
+        move_up = abs(self.highs_log[i] - self.candidate_pivot_value_log)
+        if move_up >= np.log1p(self.thresholds[self.candidate_pivot_pos]) and (
+            self.is_pivot_confirmed(i, self.candidate_pivot_pos, TrendDirection.UP)
+        ):
+            self.add_pivot(
+                self.candidate_pivot_pos,
+                self.lows_log[self.candidate_pivot_pos],
+                TrendDirection.DOWN,
+                i,
+                i,
+            )
+            state = TrendDirection.UP
+
+        return state
+
+    def result(self, *, normalize: bool) -> ZigzagResult:
+        """Assemble the scan output, optionally min-max scaling the swing metrics."""
+        return ZigzagResult(
+            indices=self.indices,
+            values_log=self.values_log,
+            directions=self.directions,
+            amplitudes=(_minmax_scale(self.amplitudes) if normalize else self.amplitudes),
+            amplitude_threshold_ratios=(
+                _minmax_scale(self.amplitude_threshold_ratios)
+                if normalize
+                else self.amplitude_threshold_ratios
+            ),
+            volume_rates=(_minmax_scale(self.volume_rates) if normalize else self.volume_rates),
+            speeds=_minmax_scale(self.speeds) if normalize else self.speeds,
+            efficiency_ratios=self.efficiency_ratios,
+            volume_weighted_efficiency_ratios=self.volume_weighted_efficiency_ratios,
+            known_at_positions=self.known_at_positions,
+        )
+
+
 def _zigzag(
     df: pd.DataFrame,
     natr_period: int = DEFAULT_LABEL_NATR_PERIOD,
@@ -4255,488 +4735,28 @@ def _zigzag(
         lows_log = np.where(np.isfinite(lows) & (lows > 0.0), np.log(lows), np.nan)
     volumes = df.get("volume").to_numpy()
 
-    pivots_indices: list[int] = []
-    pivots_values_log: list[float] = []
-    pivots_directions: list[TrendDirection] = []
-    pivots_amplitudes: list[float] = []
-    pivots_amplitude_threshold_ratios: list[float] = []
-    pivots_volume_rates: list[float] = []
-    pivots_speeds: list[float] = []
-    pivots_efficiency_ratios: list[float] = []
-    pivots_volume_weighted_efficiency_ratios: list[float] = []
-    known_at_positions: NDArray[np.integer] = np.full(n, n, dtype=np.int64)
-    last_resolved_pos = -1
-    latest_confirmation_pos = -1
-    last_pivot_pos: int = -1
-
-    candidate_pivot_pos: int = -1
-    candidate_pivot_value_log: float = np.nan
-
-    volatility_quantile_cache: dict[int, float] = {}
-
-    def calculate_volatility_quantile(pos: int) -> float:
-        if pos not in volatility_quantile_cache:
-            pos_plus_1 = pos + 1
-            start_pos = max(0, pos_plus_1 - natr_period)
-            end_pos = min(pos_plus_1, n)
-            if start_pos >= end_pos:
-                volatility_quantile_cache[pos] = np.nan
-            else:
-                volatility_quantile_cache[pos] = calculate_quantile(
-                    natr_values[start_pos:end_pos], natr_values[pos]
-                )
-
-        return volatility_quantile_cache[pos]
-
-    def calculate_slopes_ok_threshold(
-        pos: int,
-        min_threshold: float = 0.75,
-        max_threshold: float = 0.95,
-    ) -> float:
-        volatility_quantile = calculate_volatility_quantile(pos)
-        if np.isnan(volatility_quantile):
-            return midpoint(min_threshold, max_threshold)
-
-        return max_threshold - (max_threshold - min_threshold) * volatility_quantile
-
-    def update_candidate_pivot(pos: int, value_log: float):
-        nonlocal candidate_pivot_pos, candidate_pivot_value_log
-        if 0 <= pos < n:
-            candidate_pivot_pos = pos
-            candidate_pivot_value_log = value_log
-
-    def reset_candidate_pivot():
-        nonlocal candidate_pivot_pos, candidate_pivot_value_log
-        candidate_pivot_pos = -1
-        candidate_pivot_value_log = np.nan
-
-    def minmax_scale(values: list[float]) -> list[float]:
-        if not values:
-            return values
-
-        arr = np.asarray(values, dtype=float)
-        valid_mask = np.isfinite(arr)
-        if not valid_mask.any():
-            return values
-
-        min_val = np.nanmin(arr)
-        max_val = np.nanmax(arr)
-        range_val = max_val - min_val
-        if range_val < 10 * np.finfo(float).eps:
-            return [0.5 if np.isfinite(v) else np.nan for v in values]
-
-        scaled_arr = (arr - min_val) / range_val
-        return scaled_arr.tolist()
-
-    def calculate_pivot_metrics(
-        *,
-        previous_pos: int,
-        previous_value_log: float,
-        current_pos: int,
-        current_value_log: float,
-    ) -> tuple[float, float, float]:
-        if previous_pos < 0 or current_pos < 0:
-            return np.nan, np.nan, np.nan
-        if previous_pos >= n or current_pos >= n:
-            return np.nan, np.nan, np.nan
-
-        if not np.isfinite(previous_value_log) or not np.isfinite(current_value_log):
-            return np.nan, np.nan, np.nan
-
-        amplitude = abs(current_value_log - previous_value_log)
-        if not (np.isfinite(amplitude) and amplitude >= 0):
-            return np.nan, np.nan, np.nan
-
-        start_pos = min(previous_pos, current_pos)
-        end_pos = max(previous_pos, current_pos) + 1
-        median_threshold_log = np.nanmedian(np.log1p(thresholds[start_pos:end_pos]))
-
-        amplitude_threshold_ratio = (
-            amplitude / median_threshold_log
-            if np.isfinite(median_threshold_log) and median_threshold_log > 0
-            else np.nan
-        )
-
-        duration = calculate_pivot_duration(
-            previous_pos=previous_pos,
-            current_pos=current_pos,
-        )
-
-        speed = amplitude / duration if np.isfinite(duration) and duration > 0 else np.nan
-
-        return (
-            amplitude,
-            amplitude_threshold_ratio,
-            speed,
-        )
-
-    def calculate_pivot_duration(
-        *,
-        previous_pos: int,
-        current_pos: int,
-    ) -> float:
-        if previous_pos < 0 or current_pos < 0:
-            return np.nan
-        if previous_pos >= n or current_pos >= n:
-            return np.nan
-
-        return float(abs(current_pos - previous_pos))
-
-    def calculate_pivot_volume_rate(
-        *,
-        previous_pos: int,
-        current_pos: int,
-    ) -> float:
-        if previous_pos < 0 or current_pos < 0:
-            return np.nan
-        if previous_pos >= n or current_pos >= n:
-            return np.nan
-
-        duration = calculate_pivot_duration(
-            previous_pos=previous_pos,
-            current_pos=current_pos,
-        )
-        if not np.isfinite(duration) or duration == 0:
-            return np.nan
-
-        start_pos = min(previous_pos, current_pos)
-        end_pos = max(previous_pos, current_pos) + 1
-        avg_volume_per_candle = np.nansum(volumes[start_pos:end_pos]) / (end_pos - start_pos)
-        median_volume = np.nanmedian(volumes[start_pos:end_pos])
-        if (
-            np.isfinite(avg_volume_per_candle)
-            and avg_volume_per_candle >= 0
-            and np.isfinite(median_volume)
-            and median_volume > 0
-        ):
-            return avg_volume_per_candle / median_volume
-        return np.nan
-
-    def calculate_pivot_efficiency_ratio(
-        *,
-        previous_pos: int,
-        current_pos: int,
-    ) -> float:
-        if previous_pos < 0 or current_pos < 0:
-            return np.nan
-        if previous_pos >= n or current_pos >= n:
-            return np.nan
-
-        start_pos = min(previous_pos, current_pos)
-        end_pos = max(previous_pos, current_pos) + 1
-        if (end_pos - start_pos) < 2:
-            return np.nan
-
-        path_length = np.nansum(np.abs(np.diff(closes_log[start_pos:end_pos])))
-        net_move = abs(closes_log[end_pos - 1] - closes_log[start_pos])
-
-        if not (np.isfinite(path_length) and np.isfinite(net_move)):
-            return np.nan
-        if np.isclose(path_length, 0.0):
-            return np.nan
-
-        return net_move / path_length
-
-    def calculate_pivot_volume_weighted_efficiency_ratio(
-        *,
-        previous_pos: int,
-        current_pos: int,
-    ) -> float:
-        if previous_pos < 0 or current_pos < 0:
-            return np.nan
-        if previous_pos >= n or current_pos >= n:
-            return np.nan
-
-        start_pos = min(previous_pos, current_pos)
-        end_pos = max(previous_pos, current_pos) + 1
-        if (end_pos - start_pos) < 2:
-            return np.nan
-
-        volumes_slice = volumes[start_pos + 1 : end_pos]
-        total_volume = np.nansum(volumes_slice)
-        if not np.isfinite(total_volume) or np.isclose(total_volume, 0.0):
-            return np.nan
-
-        vw_close_diffs = np.diff(closes_log[start_pos:end_pos]) * (volumes_slice / total_volume)
-        vw_path_length = np.nansum(np.abs(vw_close_diffs))
-        vw_net_move = abs(np.nansum(vw_close_diffs))
-
-        if not (np.isfinite(vw_path_length) and np.isfinite(vw_net_move)):
-            return np.nan
-        if np.isclose(vw_path_length, 0.0):
-            return np.nan
-
-        return vw_net_move / vw_path_length
-
-    def add_pivot(
-        pos: int,
-        value_log: float,
-        direction: TrendDirection,
-        confirmed_at_pos: int,
-        resolve_through_pos: int,
-    ) -> None:
-        nonlocal last_pivot_pos, last_resolved_pos, latest_confirmation_pos
-        # Monotonic confirmation watermark: a pivot replayed after the initial
-        # orientation (scan restarts at initial_pivot_pos+1, before the
-        # orientation confirmation candle i) must not claim availability earlier
-        # than i, since its label depends on that orientation. Fold the latest
-        # confirmation seen so far so ``known_at`` never understates it.
-        confirmed_at_pos = max(
-            confirmed_at_pos,
-            resolve_through_pos,
-            natr_warmup_end_pos,
-            latest_confirmation_pos,
-        )
-        latest_confirmation_pos = confirmed_at_pos
-        known_at_positions[last_resolved_pos + 1 : resolve_through_pos + 1] = confirmed_at_pos
-        last_resolved_pos = max(last_resolved_pos, resolve_through_pos)
-        if pivots_indices and pos == pivots_indices[-1]:
-            return
-
-        # These swing metrics are backfilled onto the previous pivot from the
-        # adjacent closing pivot, confirmed at this pivot's ``known_at``. The weight
-        # is therefore causally available one pivot later than its label;
-        # ``compute_label_weight_known_at_lookahead`` derives that lag so the causal
-        # purge masks weights on max(label, weight) availability.
-        if (
-            pivots_values_log
-            and last_pivot_pos >= 0
-            and len(pivots_values_log) == len(pivots_amplitudes)
-        ):
-            amplitude, amplitude_threshold_ratio, speed = calculate_pivot_metrics(
-                previous_pos=last_pivot_pos,
-                previous_value_log=pivots_values_log[-1],
-                current_pos=pos,
-                current_value_log=value_log,
-            )
-            volume_rate = calculate_pivot_volume_rate(
-                previous_pos=last_pivot_pos,
-                current_pos=pos,
-            )
-            efficiency_ratio = calculate_pivot_efficiency_ratio(
-                previous_pos=last_pivot_pos,
-                current_pos=pos,
-            )
-            volume_weighted_efficiency_ratio = calculate_pivot_volume_weighted_efficiency_ratio(
-                previous_pos=last_pivot_pos,
-                current_pos=pos,
-            )
-
-            pivots_amplitudes[-1] = amplitude
-            pivots_amplitude_threshold_ratios[-1] = amplitude_threshold_ratio
-            pivots_volume_rates[-1] = volume_rate
-            pivots_speeds[-1] = speed
-            pivots_efficiency_ratios[-1] = efficiency_ratio
-            pivots_volume_weighted_efficiency_ratios[-1] = volume_weighted_efficiency_ratio
-
-        pivots_indices.append(pos)
-        pivots_values_log.append(value_log)
-        pivots_directions.append(direction)
-
-        pivots_amplitudes.append(np.nan)
-        pivots_amplitude_threshold_ratios.append(np.nan)
-        pivots_volume_rates.append(np.nan)
-        pivots_speeds.append(np.nan)
-        pivots_efficiency_ratios.append(np.nan)
-        pivots_volume_weighted_efficiency_ratios.append(np.nan)
-
-        last_pivot_pos = pos
-        reset_candidate_pivot()
-
-    slope_ok_cache: dict[tuple[int, int, TrendDirection, float], bool] = {}
-
-    def get_slope_ok(
-        pos: int,
-        candidate_pivot_pos: int,
-        direction: TrendDirection,
-        min_slope: float,
-    ) -> bool:
-        cache_key = (
-            pos,
-            candidate_pivot_pos,
-            direction,
-            min_slope,
-        )
-
-        if cache_key in slope_ok_cache:
-            return slope_ok_cache[cache_key]
-
-        if pos <= candidate_pivot_pos:
-            slope_ok_cache[cache_key] = False
-            return slope_ok_cache[cache_key]
-
-        candidate_pivot_close_log = closes_log[candidate_pivot_pos]
-        current_close_log = closes_log[pos]
-
-        slope_close_log = (current_close_log - candidate_pivot_close_log) / (
-            pos - candidate_pivot_pos
-        )
-
-        if direction == TrendDirection.UP:
-            slope_ok_cache[cache_key] = slope_close_log > min_slope
-        elif direction == TrendDirection.DOWN:
-            slope_ok_cache[cache_key] = slope_close_log < -min_slope
-        else:
-            slope_ok_cache[cache_key] = False
-
-        return slope_ok_cache[cache_key]
-
-    def is_pivot_confirmed(
-        pos: int,
-        candidate_pivot_pos: int,
-        direction: TrendDirection,
-        min_slope: float = np.finfo(float).eps,
-    ) -> bool:
-        start_pos = min(candidate_pivot_pos + 1, n)
-        end_pos = min(pos + 1, n)
-        n_slopes = max(0, end_pos - start_pos)
-
-        if n_slopes < _ZIGZAG_MIN_CONFIRMATION_SLOPES:
-            return False
-
-        n_slopes_ok = 0
-        for i in range(start_pos, end_pos):
-            n_slopes_ok += get_slope_ok(
-                pos=i,
-                candidate_pivot_pos=candidate_pivot_pos,
-                direction=direction,
-                min_slope=min_slope,
-            )
-
-        for max_slopes, allowed_failures in _ZIGZAG_PERSISTENCE_LIMITS:
-            if n_slopes <= max_slopes:
-                if n_slopes - n_slopes_ok > allowed_failures:
-                    return False
-                break
-
-        slopes_ok_threshold = calculate_slopes_ok_threshold(candidate_pivot_pos)
-
-        return (n_slopes_ok / n_slopes) >= slopes_ok_threshold
-
-    start_pos = 0
-    initial_high_pos = start_pos
-    initial_low_pos = start_pos
-    initial_high_log = highs_log[initial_high_pos]
-    initial_low_log = lows_log[initial_low_pos]
-    for i in range(start_pos + 1, n):
-        if highs_log[i] > initial_high_log:
-            initial_high_log, initial_high_pos = highs_log[i], i
-        if lows_log[i] < initial_low_log:
-            initial_low_log, initial_low_pos = lows_log[i], i
-
-        initial_move_from_high = abs(lows_log[i] - highs_log[initial_high_pos])
-        initial_move_from_low = abs(highs_log[i] - lows_log[initial_low_pos])
-        is_initial_high_move_significant: bool = initial_move_from_high >= np.log1p(
-            thresholds[initial_high_pos]
-        )
-        is_initial_low_move_significant: bool = initial_move_from_low >= np.log1p(
-            thresholds[initial_low_pos]
-        )
-        if is_initial_high_move_significant and is_initial_low_move_significant:
-            if initial_move_from_high > initial_move_from_low:
-                add_pivot(
-                    initial_high_pos,
-                    initial_high_log,
-                    TrendDirection.UP,
-                    i,
-                    initial_high_pos,
-                )
-                state = TrendDirection.DOWN
-                break
-            else:
-                add_pivot(
-                    initial_low_pos,
-                    initial_low_log,
-                    TrendDirection.DOWN,
-                    i,
-                    initial_low_pos,
-                )
-                state = TrendDirection.UP
-                break
-        else:
-            if is_initial_high_move_significant:
-                add_pivot(
-                    initial_high_pos,
-                    initial_high_log,
-                    TrendDirection.UP,
-                    i,
-                    initial_high_pos,
-                )
-                state = TrendDirection.DOWN
-                break
-            elif is_initial_low_move_significant:
-                add_pivot(
-                    initial_low_pos,
-                    initial_low_log,
-                    TrendDirection.DOWN,
-                    i,
-                    initial_low_pos,
-                )
-                state = TrendDirection.UP
-                break
-    else:
-        return ZigzagResult(
-            indices=[],
-            values_log=[],
-            directions=[],
-            amplitudes=[],
-            amplitude_threshold_ratios=[],
-            volume_rates=[],
-            speeds=[],
-            efficiency_ratios=[],
-            volume_weighted_efficiency_ratios=[],
-            known_at_positions=known_at_positions,
-        )
-
-    for i in range(last_pivot_pos + 1, n):
-        if state == TrendDirection.UP:
-            if np.isnan(candidate_pivot_value_log) or highs_log[i] > highs_log[candidate_pivot_pos]:
-                update_candidate_pivot(i, highs_log[i])
-            move_down = abs(lows_log[i] - candidate_pivot_value_log)
-            if move_down >= np.log1p(thresholds[candidate_pivot_pos]) and is_pivot_confirmed(
-                i, candidate_pivot_pos, TrendDirection.DOWN
-            ):
-                add_pivot(
-                    candidate_pivot_pos,
-                    highs_log[candidate_pivot_pos],
-                    TrendDirection.UP,
-                    i,
-                    i,
-                )
-                state = TrendDirection.DOWN
-
-        elif state == TrendDirection.DOWN:
-            if np.isnan(candidate_pivot_value_log) or lows_log[i] < lows_log[candidate_pivot_pos]:
-                update_candidate_pivot(i, lows_log[i])
-            move_up = abs(highs_log[i] - candidate_pivot_value_log)
-            if move_up >= np.log1p(thresholds[candidate_pivot_pos]) and is_pivot_confirmed(
-                i, candidate_pivot_pos, TrendDirection.UP
-            ):
-                add_pivot(
-                    candidate_pivot_pos,
-                    lows_log[candidate_pivot_pos],
-                    TrendDirection.DOWN,
-                    i,
-                    i,
-                )
-                state = TrendDirection.UP
-
-    return ZigzagResult(
-        indices=pivots_indices,
-        values_log=pivots_values_log,
-        directions=pivots_directions,
-        amplitudes=(minmax_scale(pivots_amplitudes) if normalize else pivots_amplitudes),
-        amplitude_threshold_ratios=(
-            minmax_scale(pivots_amplitude_threshold_ratios)
-            if normalize
-            else pivots_amplitude_threshold_ratios
-        ),
-        volume_rates=(minmax_scale(pivots_volume_rates) if normalize else pivots_volume_rates),
-        speeds=minmax_scale(pivots_speeds) if normalize else pivots_speeds,
-        efficiency_ratios=pivots_efficiency_ratios,
-        volume_weighted_efficiency_ratios=pivots_volume_weighted_efficiency_ratios,
-        known_at_positions=known_at_positions,
+    scan = _ZigzagScan(
+        n=n,
+        natr_period=natr_period,
+        thresholds=thresholds,
+        closes_log=closes_log,
+        highs_log=highs_log,
+        lows_log=lows_log,
+        volumes=volumes,
+        natr_values=natr_values,
+        natr_warmup_end_pos=natr_warmup_end_pos,
+        known_at_positions=np.full(n, n, dtype=np.int64),
     )
+
+    initial = scan.initial_pivot()
+    if initial is None:
+        return scan.result(normalize=normalize)
+
+    pos, value_log, direction, confirmed_at_pos = initial
+    scan.add_pivot(pos, value_log, direction, confirmed_at_pos, pos)
+    scan.track(TrendDirection.DOWN if direction == TrendDirection.UP else TrendDirection.UP)
+
+    return scan.result(normalize=normalize)
 
 
 def zigzag(
