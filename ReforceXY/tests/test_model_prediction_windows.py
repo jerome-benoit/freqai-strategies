@@ -46,8 +46,8 @@ class ScriptedPolicy(RecordingPolicy):
         return np.array([action]), None
 
 
-class PredictionWindowTests(QaTestCase):
-    """The prediction window must keep positions, caches and early exits identical."""
+class ReforceXYPredictionTests(QaTestCase):
+    """rl_model_predict must keep positions, caches and early exits identical."""
 
     def model(self, *, live=True):
         temp = tempfile.TemporaryDirectory()
@@ -284,7 +284,7 @@ class PredictionWindowTests(QaTestCase):
         self.assertEqual(seen, [False])
         self.assertTrue(dk.__dict__["_reforcexy_prediction_produced"][-1])
 
-    def test_logs_keep_prediction_function_name(self):
+    def test_prediction_log_messages(self):
         model = self.model()
         model.recurrent = True
         model.CONV_WIDTH = 3
@@ -310,12 +310,10 @@ class PredictionWindowTests(QaTestCase):
         )
         self.assertTrue(all(record.levelno == logging.DEBUG for record in captured.records))
 
-    def test_short_window_returns_nan_actions_and_purge_caches(self):
+    def test_short_window_returns_nan_actions(self):
         model = self.model()
         model.recurrent = False
         dk = SimpleNamespace(pair="BTC/USDT", label_list=["&-action"], data_dictionary={})
-        model._lstm_states_cache["BTC/USDT"] = (1, None, None)
-        model._frame_buffers["BTC/USDT"] = (object(), deque())
 
         for width in (5, 0):
             with self.subTest(width=width):
@@ -326,6 +324,15 @@ class PredictionWindowTests(QaTestCase):
                 self.assertEqual(len(result), 2)
                 self.assertEqual(list(result.columns), ["&-action"])
                 self.assertTrue(result["&-action"].isna().all())
+
+    def test_invalid_dates_purge_cached_state(self):
+        model = self.model()
+        model.recurrent = False
+        dk = SimpleNamespace(pair="BTC/USDT", label_list=["&-action"], data_dictionary={})
+        model._lstm_states_cache["BTC/USDT"] = (1, None, None)
+        model._frame_buffers["BTC/USDT"] = (object(), deque())
+
+        model.rl_model_predict(pd.DataFrame({"f": [1.0]}), dk, RecordingPolicy())
 
         self.assertNotIn("BTC/USDT", model._lstm_states_cache)
         self.assertNotIn("BTC/USDT", model._frame_buffers)
