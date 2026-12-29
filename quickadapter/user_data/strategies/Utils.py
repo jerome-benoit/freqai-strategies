@@ -4949,6 +4949,299 @@ def _apply_verbosity_alias(model_training_parameters: dict[str, Any]) -> None:
         model_training_parameters["verbose"] = verbosity
 
 
+@dataclass
+class _RegressorFit:
+    """Inputs shared by the per-regressor fitting helpers."""
+
+    X: pd.DataFrame
+    y: pd.DataFrame
+    train_weights: NDArray[np.floating]
+    eval_set: list[tuple[pd.DataFrame, pd.DataFrame]] | None
+    eval_weights: list[NDArray[np.floating]] | None
+    has_eval_set: bool
+    parameters: dict[str, Any]
+    fit_callbacks: list[RegressorCallback]
+    trial: optuna.trial.Trial | None
+    init_model: Any
+    model_path: Path | None
+
+
+def _fit_xgboost(fit: _RegressorFit) -> Any:
+    from xgboost import XGBRegressor
+    from xgboost.callback import EarlyStopping
+
+    early_stopping_rounds = _pop_early_stopping_rounds(fit.parameters, fit.has_eval_set)
+
+    if early_stopping_rounds is not None:
+        fit.fit_callbacks.append(
+            EarlyStopping(
+                rounds=early_stopping_rounds,
+                metric_name=_REGRESSOR_EVAL_METRIC,
+                data_name="validation_0",
+                save_best=True,
+            )
+        )
+
+    if fit.trial is not None and fit.has_eval_set:
+        fit.fit_callbacks.append(
+            optuna.integration.XGBoostPruningCallback(fit.trial, "validation_0-rmse")
+        )
+
+    model = XGBRegressor(
+        objective="reg:squarederror",
+        eval_metric=_REGRESSOR_EVAL_METRIC,
+        callbacks=fit.fit_callbacks if fit.fit_callbacks else None,
+        **fit.parameters,
+    )
+    model.fit(
+        X=fit.X,
+        y=fit.y,
+        sample_weight=fit.train_weights,
+        eval_set=fit.eval_set,
+        sample_weight_eval_set=fit.eval_weights,
+        xgb_model=fit.init_model,
+    )
+    return model
+
+
+def _fit_lightgbm(fit: _RegressorFit) -> Any:
+    from lightgbm import LGBMRegressor, early_stopping
+
+    early_stopping_rounds = _pop_early_stopping_rounds(fit.parameters, fit.has_eval_set)
+
+    if early_stopping_rounds is not None:
+        fit.fit_callbacks.append(
+            early_stopping(
+                stopping_rounds=early_stopping_rounds,
+                first_metric_only=True,
+                verbose=False,
+            )
+        )
+
+    if fit.trial is not None and fit.has_eval_set:
+        fit.fit_callbacks.append(
+            optuna.integration.LightGBMPruningCallback(
+                fit.trial, _REGRESSOR_EVAL_METRIC, valid_name="valid_0"
+            )
+        )
+
+    model = LGBMRegressor(objective="regression", **fit.parameters)
+    model.fit(
+        X=fit.X,
+        y=fit.y,
+        sample_weight=fit.train_weights,
+        eval_set=fit.eval_set,
+        eval_sample_weight=fit.eval_weights,
+        eval_metric=_REGRESSOR_EVAL_METRIC,
+        init_model=fit.init_model,
+        callbacks=fit.fit_callbacks if fit.fit_callbacks else None,
+    )
+    return model
+
+
+def _fit_histgradientboosting(fit: _RegressorFit) -> Any:
+    from sklearn.ensemble import HistGradientBoostingRegressor
+
+    parameters = fit.parameters
+    parameters.setdefault("loss", "squared_error")
+    early_stopping = parameters.pop("early_stopping", True)
+    parameters.pop("n_jobs", None)
+    parameters.pop("l2_regularization_zero", None)
+
+    early_stopping_rounds = parameters.pop("early_stopping_rounds", None)
+    if "n_iter_no_change" not in parameters:
+        if early_stopping_rounds is not None:
+            parameters["n_iter_no_change"] = early_stopping_rounds
+        else:
+            parameters["n_iter_no_change"] = _EARLY_STOPPING_ROUNDS_DEFAULT
+
+    _apply_verbosity_alias(parameters)
+
+    X_val = None  # NOSONAR
+    y_val = None
+    if fit.has_eval_set:
+        X_val, y_val = fit.eval_set[0]
+        y_val = y_val.to_numpy().ravel()
+
+    sample_weight_val = None
+    if fit.eval_weights is not None and len(fit.eval_weights) > 0:
+        sample_weight_val = fit.eval_weights[0]
+
+    model = HistGradientBoostingRegressor(  # NOSONAR
+        early_stopping=early_stopping,
+        scoring="neg_root_mean_squared_error",
+        **parameters,
+    )
+    model.fit(
+        X=fit.X,
+        y=fit.y.to_numpy().ravel(),
+        sample_weight=fit.train_weights,
+        X_val=X_val,  # NOSONAR
+        y_val=y_val,  # NOSONAR
+        sample_weight_val=sample_weight_val,  # NOSONAR
+    )
+    return model
+
+
+def _validate_ngboost_lognormal(
+    y: pd.DataFrame,
+    eval_set: list[tuple[pd.DataFrame, pd.DataFrame]] | None,
+    trial: optuna.trial.Trial | None,
+) -> None:
+    """Reject labels the lognormal distribution cannot consume."""
+    label_sets = [y] + ([labels for _, labels in eval_set] if eval_set else [])
+    if any(
+        not np.all(np.isfinite(values) & (values > 0))
+        for values in (labels.to_numpy() for labels in label_sets)
+    ):
+        message = (
+            "NGBoost lognormal requires strictly positive finite training and evaluation labels"
+        )
+        if trial is not None:
+            raise optuna.TrialPruned(message)
+        raise ValueError(message)
+
+
+def _fit_ngboost(fit: _RegressorFit, seed_param: str) -> Any:
+    from ngboost import NGBRegressor
+    from sklearn.tree import DecisionTreeRegressor
+
+    _apply_verbosity_alias(fit.parameters)
+
+    fit.parameters.pop("n_jobs", None)
+
+    early_stopping_rounds = _pop_early_stopping_rounds(fit.parameters, fit.has_eval_set)
+
+    dist = fit.parameters.pop("dist", _NGBOOST_DISTRIBUTIONS[0])  # "normal"
+    if dist == _NGBOOST_DISTRIBUTIONS[1]:  # "lognormal"
+        _validate_ngboost_lognormal(fit.y, fit.eval_set, fit.trial)
+
+    x_val = None
+    y_val = None
+    val_sample_weight = None
+    if fit.has_eval_set:
+        x_val, y_val = fit.eval_set[0]
+        y_val = y_val.to_numpy().ravel()
+        if fit.eval_weights is not None and len(fit.eval_weights) > 0:
+            val_sample_weight = fit.eval_weights[0]
+
+    model = NGBRegressor(
+        Dist=get_ngboost_dist(dist),
+        Base=DecisionTreeRegressor(
+            criterion="friedman_mse",
+            max_depth=fit.parameters.pop("max_depth", None),
+            min_samples_split=fit.parameters.pop("min_samples_split", 2),
+            min_samples_leaf=fit.parameters.pop("min_samples_leaf", 1),
+            random_state=fit.parameters[seed_param],
+        ),
+        **fit.parameters,
+    )
+
+    model.fit(
+        X=fit.X,
+        Y=fit.y.to_numpy().ravel(),
+        sample_weight=fit.train_weights,
+        X_val=x_val,
+        Y_val=y_val,
+        val_sample_weight=val_sample_weight,
+        early_stopping_rounds=early_stopping_rounds,
+    )
+    if early_stopping_rounds is not None and model.best_val_loss_itr is not None:
+        selected_count = model.best_val_loss_itr + 1
+        del model.base_models[selected_count:]
+        del model.scalings[selected_count:]
+        del model.col_idxs[selected_count:]
+    return model
+
+
+def _resolve_catboost_train_dir(
+    parameters: dict[str, Any],
+    model_path: Path | None,
+    trial: optuna.trial.Trial | None,
+) -> None:
+    """Point CatBoost at a per-trial info directory when a model path is given."""
+    if model_path is None or "train_dir" in parameters:
+        return
+    if trial is None:
+        parameters["train_dir"] = str(model_path / "catboost_info")
+        return
+    trial_path = model_path / f"hp_trial_{trial.number}"
+    trial_path.mkdir(parents=True, exist_ok=True)
+    parameters["train_dir"] = str(trial_path / "catboost_info")
+
+
+def _prepare_catboost_cpu_parameters(parameters: dict[str, Any]) -> None:
+    """Translate generic parallelism defaults into CatBoost CPU parameters."""
+    n_jobs = parameters.pop("n_jobs", None)
+    if n_jobs is not None:
+        parameters.setdefault("thread_count", n_jobs)
+    parameters.setdefault("max_ctr_complexity", 2)
+
+
+def _prepare_catboost_gpu_parameters(parameters: dict[str, Any], loss_function: str) -> None:
+    """Drop CPU-only options and reset complexity for GPU training."""
+    parameters.pop("gpu_vram_gb", None)
+    parameters.pop("n_jobs", None)
+    parameters.setdefault("max_ctr_complexity", 4)
+    if loss_function not in _CATBOOST_GPU_RSM_LOSS_FUNCTIONS:
+        parameters.pop("rsm", None)
+
+
+def _fit_catboost(fit: _RegressorFit) -> Any:
+    from catboost import CatBoostRegressor, Pool
+
+    parameters = fit.parameters
+    trial = fit.trial
+    init_model = fit.init_model
+    parameters.setdefault("loss_function", _CATBOOST_DEFAULT_LOSS)
+
+    _resolve_catboost_train_dir(parameters, fit.model_path, trial)
+
+    task_type = parameters.get("task_type", _CATBOOST_TASK_TYPES[0])  # "CPU"
+    loss_function = parameters.get("loss_function", _CATBOOST_DEFAULT_LOSS)
+    if task_type == _CATBOOST_TASK_TYPES[1]:  # "GPU"
+        _prepare_catboost_gpu_parameters(parameters, loss_function)
+        # CatBoost init_model is CPU-only and raises on GPU; drop it so
+        # continual_learning cold-starts there instead.
+        init_model = None
+    else:
+        _prepare_catboost_cpu_parameters(parameters)
+
+    early_stopping_rounds = _pop_early_stopping_rounds(parameters, fit.has_eval_set)
+
+    _apply_verbosity_alias(parameters)
+
+    pruning_callback = None
+    if trial is not None and fit.has_eval_set and task_type != _CATBOOST_TASK_TYPES[1]:  # "GPU"
+        pruning_callback = optuna.integration.CatBoostPruningCallback(trial, _CATBOOST_DEFAULT_LOSS)
+        fit.fit_callbacks.append(pruning_callback)
+
+    model = CatBoostRegressor(**parameters)
+
+    model.fit(
+        Pool(data=fit.X, label=fit.y, weight=fit.train_weights),
+        eval_set=(
+            Pool(
+                data=fit.eval_set[0][0],
+                label=fit.eval_set[0][1],
+                weight=fit.eval_weights[0],
+            )
+            if fit.has_eval_set and fit.eval_set is not None and fit.eval_weights is not None
+            else None
+        ),
+        early_stopping_rounds=early_stopping_rounds
+        if early_stopping_rounds is not None and fit.has_eval_set
+        else None,
+        use_best_model=bool(early_stopping_rounds is not None and fit.has_eval_set),
+        callbacks=fit.fit_callbacks if fit.fit_callbacks else None,
+        init_model=init_model,
+    )
+
+    if pruning_callback is not None:
+        pruning_callback.check_pruned()
+    return model
+
+
 def fit_regressor(
     regressor: Regressor,
     X: pd.DataFrame,
@@ -4984,237 +5277,31 @@ def fit_regressor(
             model_training_parameters[spec.seed_param] + trial.number
         )
 
+    fit = _RegressorFit(
+        X=X,
+        y=y,
+        train_weights=train_weights,
+        eval_set=eval_set,
+        eval_weights=eval_weights,
+        has_eval_set=has_eval_set,
+        parameters=model_training_parameters,
+        fit_callbacks=fit_callbacks,
+        trial=trial,
+        init_model=init_model,
+        model_path=model_path,
+    )
+
     if regressor == _REGRESSOR_SPECS.xgboost.name:
-        from xgboost import XGBRegressor
-        from xgboost.callback import EarlyStopping
-
-        early_stopping_rounds = _pop_early_stopping_rounds(model_training_parameters, has_eval_set)
-
-        if early_stopping_rounds is not None:
-            fit_callbacks.append(
-                EarlyStopping(
-                    rounds=early_stopping_rounds,
-                    metric_name=_REGRESSOR_EVAL_METRIC,
-                    data_name="validation_0",
-                    save_best=True,
-                )
-            )
-
-        if trial is not None and has_eval_set:
-            fit_callbacks.append(
-                optuna.integration.XGBoostPruningCallback(trial, "validation_0-rmse")
-            )
-
-        model = XGBRegressor(
-            objective="reg:squarederror",
-            eval_metric=_REGRESSOR_EVAL_METRIC,
-            callbacks=fit_callbacks if fit_callbacks else None,
-            **model_training_parameters,
-        )
-        model.fit(
-            X=X,
-            y=y,
-            sample_weight=train_weights,
-            eval_set=eval_set,
-            sample_weight_eval_set=eval_weights,
-            xgb_model=init_model,
-        )
-    elif regressor == _REGRESSOR_SPECS.lightgbm.name:
-        from lightgbm import LGBMRegressor, early_stopping
-
-        early_stopping_rounds = _pop_early_stopping_rounds(model_training_parameters, has_eval_set)
-
-        if early_stopping_rounds is not None:
-            fit_callbacks.append(
-                early_stopping(
-                    stopping_rounds=early_stopping_rounds,
-                    first_metric_only=True,
-                    verbose=False,
-                )
-            )
-
-        if trial is not None and has_eval_set:
-            fit_callbacks.append(
-                optuna.integration.LightGBMPruningCallback(
-                    trial, _REGRESSOR_EVAL_METRIC, valid_name="valid_0"
-                )
-            )
-
-        model = LGBMRegressor(objective="regression", **model_training_parameters)
-        model.fit(
-            X=X,
-            y=y,
-            sample_weight=train_weights,
-            eval_set=eval_set,
-            eval_sample_weight=eval_weights,
-            eval_metric=_REGRESSOR_EVAL_METRIC,
-            init_model=init_model,
-            callbacks=fit_callbacks if fit_callbacks else None,
-        )
-    elif regressor == _REGRESSOR_SPECS.histgradientboostingregressor.name:
-        from sklearn.ensemble import HistGradientBoostingRegressor
-
-        model_training_parameters.setdefault("loss", "squared_error")
-        early_stopping = model_training_parameters.pop("early_stopping", True)
-        model_training_parameters.pop("n_jobs", None)
-        model_training_parameters.pop("l2_regularization_zero", None)
-
-        early_stopping_rounds = model_training_parameters.pop("early_stopping_rounds", None)
-        if "n_iter_no_change" not in model_training_parameters:
-            if early_stopping_rounds is not None:
-                model_training_parameters["n_iter_no_change"] = early_stopping_rounds
-            else:
-                model_training_parameters["n_iter_no_change"] = _EARLY_STOPPING_ROUNDS_DEFAULT
-
-        _apply_verbosity_alias(model_training_parameters)
-
-        X_val = None  # NOSONAR
-        y_val = None
-        if has_eval_set:
-            X_val, y_val = eval_set[0]
-            y_val = y_val.to_numpy().ravel()
-
-        sample_weight_val = None
-        if eval_weights is not None and len(eval_weights) > 0:
-            sample_weight_val = eval_weights[0]
-
-        model = HistGradientBoostingRegressor(  # NOSONAR
-            early_stopping=early_stopping,
-            scoring="neg_root_mean_squared_error",
-            **model_training_parameters,
-        )
-        model.fit(
-            X=X,
-            y=y.to_numpy().ravel(),
-            sample_weight=train_weights,
-            X_val=X_val,  # NOSONAR
-            y_val=y_val,  # NOSONAR
-            sample_weight_val=sample_weight_val,  # NOSONAR
-        )
-    elif regressor == _REGRESSOR_SPECS.ngboost.name:
-        from ngboost import NGBRegressor
-        from sklearn.tree import DecisionTreeRegressor
-
-        _apply_verbosity_alias(model_training_parameters)
-
-        model_training_parameters.pop("n_jobs", None)
-
-        early_stopping_rounds = _pop_early_stopping_rounds(model_training_parameters, has_eval_set)
-
-        dist = model_training_parameters.pop("dist", _NGBOOST_DISTRIBUTIONS[0])  # "normal"
-        if dist == _NGBOOST_DISTRIBUTIONS[1]:  # "lognormal"
-            label_sets = [y] + ([labels for _, labels in eval_set] if eval_set else [])
-            if any(
-                not np.all(np.isfinite(values) & (values > 0))
-                for values in (labels.to_numpy() for labels in label_sets)
-            ):
-                message = "NGBoost lognormal requires strictly positive finite training and evaluation labels"
-                if trial is not None:
-                    raise optuna.TrialPruned(message)
-                raise ValueError(message)
-
-        X_val = None
-        Y_val = None  # NOSONAR
-        val_sample_weight = None
-        if has_eval_set:
-            X_val, Y_val = eval_set[0]
-            Y_val = Y_val.to_numpy().ravel()
-            if eval_weights is not None and len(eval_weights) > 0:
-                val_sample_weight = eval_weights[0]
-
-        model = NGBRegressor(
-            Dist=get_ngboost_dist(dist),
-            Base=DecisionTreeRegressor(
-                criterion="friedman_mse",
-                max_depth=model_training_parameters.pop("max_depth", None),
-                min_samples_split=model_training_parameters.pop("min_samples_split", 2),
-                min_samples_leaf=model_training_parameters.pop("min_samples_leaf", 1),
-                random_state=model_training_parameters[spec.seed_param],
-            ),
-            **model_training_parameters,
-        )
-
-        model.fit(
-            X=X,
-            Y=y.to_numpy().ravel(),
-            sample_weight=train_weights,
-            X_val=X_val,
-            Y_val=Y_val,
-            val_sample_weight=val_sample_weight,
-            early_stopping_rounds=early_stopping_rounds,
-        )
-        if early_stopping_rounds is not None and model.best_val_loss_itr is not None:
-            selected_count = model.best_val_loss_itr + 1
-            del model.base_models[selected_count:]
-            del model.scalings[selected_count:]
-            del model.col_idxs[selected_count:]
-    elif regressor == _REGRESSOR_SPECS.catboost.name:
-        from catboost import CatBoostRegressor, Pool
-
-        model_training_parameters.setdefault("loss_function", _CATBOOST_DEFAULT_LOSS)
-
-        if model_path is not None and "train_dir" not in model_training_parameters:
-            if trial is not None:
-                trial_path = model_path / f"hp_trial_{trial.number}"
-                trial_path.mkdir(parents=True, exist_ok=True)
-                model_training_parameters["train_dir"] = str(trial_path / "catboost_info")
-            else:
-                model_training_parameters["train_dir"] = str(model_path / "catboost_info")
-
-        task_type = model_training_parameters.get("task_type", _CATBOOST_TASK_TYPES[0])  # "CPU"
-        loss_function = model_training_parameters.get("loss_function", _CATBOOST_DEFAULT_LOSS)
-        if task_type == _CATBOOST_TASK_TYPES[1]:  # "GPU"
-            model_training_parameters.pop("gpu_vram_gb", None)
-            model_training_parameters.pop("n_jobs", None)
-            model_training_parameters.setdefault("max_ctr_complexity", 4)
-            if loss_function not in _CATBOOST_GPU_RSM_LOSS_FUNCTIONS:
-                model_training_parameters.pop("rsm", None)
-            # CatBoost init_model is CPU-only and raises on GPU; drop it so
-            # continual_learning cold-starts there instead.
-            init_model = None
-        else:
-            n_jobs = model_training_parameters.pop("n_jobs", None)
-            if n_jobs is not None:
-                model_training_parameters.setdefault("thread_count", n_jobs)
-            model_training_parameters.setdefault("max_ctr_complexity", 2)
-
-        early_stopping_rounds = _pop_early_stopping_rounds(model_training_parameters, has_eval_set)
-
-        _apply_verbosity_alias(model_training_parameters)
-
-        pruning_callback = None
-        if trial is not None and has_eval_set and task_type != _CATBOOST_TASK_TYPES[1]:  # "GPU"
-            pruning_callback = optuna.integration.CatBoostPruningCallback(
-                trial, _CATBOOST_DEFAULT_LOSS
-            )
-            fit_callbacks.append(pruning_callback)
-
-        model = CatBoostRegressor(**model_training_parameters)
-
-        model.fit(
-            Pool(data=X, label=y, weight=train_weights),
-            eval_set=(
-                Pool(
-                    data=eval_set[0][0],
-                    label=eval_set[0][1],
-                    weight=eval_weights[0],
-                )
-                if has_eval_set and eval_set is not None and eval_weights is not None
-                else None
-            ),
-            early_stopping_rounds=early_stopping_rounds
-            if early_stopping_rounds is not None and has_eval_set
-            else None,
-            use_best_model=bool(early_stopping_rounds is not None and has_eval_set),
-            callbacks=fit_callbacks if fit_callbacks else None,
-            init_model=init_model,
-        )
-
-        if pruning_callback is not None:
-            pruning_callback.check_pruned()
-    else:
-        raise ValueError(enum_error_message("regressor", regressor, REGRESSORS))
-    return model
+        return _fit_xgboost(fit)
+    if regressor == _REGRESSOR_SPECS.lightgbm.name:
+        return _fit_lightgbm(fit)
+    if regressor == _REGRESSOR_SPECS.histgradientboostingregressor.name:
+        return _fit_histgradientboosting(fit)
+    if regressor == _REGRESSOR_SPECS.ngboost.name:
+        return _fit_ngboost(fit, spec.seed_param)
+    if regressor == _REGRESSOR_SPECS.catboost.name:
+        return _fit_catboost(fit)
+    raise ValueError(enum_error_message("regressor", regressor, REGRESSORS))
 
 
 def make_test_set_and_weights(

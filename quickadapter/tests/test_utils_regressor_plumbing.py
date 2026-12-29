@@ -1,9 +1,12 @@
 """Regressor refit, alias and Optuna-range plumbing contracts; requires the Freqtrade QA image."""
 
+import tempfile
 import unittest
+from pathlib import Path
 from typing import Any
 
 import numpy as np
+import optuna
 import pandas as pd
 from EnumErrors import enum_error_message
 from qa_support import QaTestCase
@@ -16,6 +19,10 @@ from Utils import (
     _build_int_range,
     _optuna_suggest_int_from_range,
     _pop_early_stopping_rounds,
+    _prepare_catboost_cpu_parameters,
+    _prepare_catboost_gpu_parameters,
+    _resolve_catboost_train_dir,
+    _validate_ngboost_lognormal,
     fit_regressor,
     get_ngboost_dist,
     get_refit_model_training_parameters,
@@ -509,6 +516,99 @@ class FitRegressorEvalSetBranchTest(QaTestCase):
             {"n_estimators": 3},
         )
         self.assertEqual(model.predict(X).shape, (30,))
+
+    def test_xgboost_fits_with_evaluation_set(self):
+        rng = np.random.default_rng(13)
+        X = pd.DataFrame({"f1": rng.random(30)})
+        y = pd.DataFrame({"y": rng.random(30)})
+        X_val = pd.DataFrame({"f1": rng.random(10)})
+        y_val = pd.DataFrame({"y": rng.random(10)})
+        model = fit_regressor(
+            "xgboost",
+            X,
+            y,
+            np.ones(30),
+            [(X_val, y_val)],
+            [np.ones(10)],
+            {"n_estimators": 5, "early_stopping_rounds": 3},
+        )
+        self.assertEqual(model.predict(X).shape, (30,))
+
+    def test_lightgbm_fits_with_evaluation_set(self):
+        rng = np.random.default_rng(17)
+        X = pd.DataFrame({"f1": rng.random(30)})
+        y = pd.DataFrame({"y": rng.random(30)})
+        X_val = pd.DataFrame({"f1": rng.random(10)})
+        y_val = pd.DataFrame({"y": rng.random(10)})
+        model = fit_regressor(
+            "lightgbm",
+            X,
+            y,
+            np.ones(30),
+            [(X_val, y_val)],
+            [np.ones(10)],
+            {"n_estimators": 5, "early_stopping_rounds": 3, "verbose": -1},
+        )
+        self.assertEqual(model.predict(X).shape, (30,))
+
+    def test_catboost_fits_with_evaluation_set(self):
+        rng = np.random.default_rng(19)
+        X = pd.DataFrame({"f1": rng.random(30)})
+        y = pd.DataFrame({"y": rng.random(30)})
+        X_val = pd.DataFrame({"f1": rng.random(10)})
+        y_val = pd.DataFrame({"y": rng.random(10)})
+        with tempfile.TemporaryDirectory() as directory:
+            model = fit_regressor(
+                "catboost",
+                X,
+                y,
+                np.ones(30),
+                [(X_val, y_val)],
+                [np.ones(10)],
+                {"iterations": 5, "early_stopping_rounds": 3, "verbose": False},
+                model_path=Path(directory),
+            )
+        self.assertEqual(model.predict(X).shape, (30,))
+
+    def test_catboost_cpu_parameters_use_thread_count(self):
+        parameters = {"n_jobs": 4}
+        _prepare_catboost_cpu_parameters(parameters)
+        self.assertEqual(parameters["thread_count"], 4)
+        self.assertEqual(parameters["max_ctr_complexity"], 2)
+        self.assertNotIn("n_jobs", parameters)
+
+    def test_catboost_gpu_parameters_drop_cpu_only_options(self):
+        parameters = {"n_jobs": 4, "gpu_vram_gb": 8, "rsm": 0.5}
+        _prepare_catboost_gpu_parameters(parameters, "RMSE")
+        self.assertEqual(parameters["max_ctr_complexity"], 4)
+        self.assertNotIn("gpu_vram_gb", parameters)
+        self.assertNotIn("n_jobs", parameters)
+        self.assertNotIn("rsm", parameters)
+
+    def test_catboost_train_dir_is_scoped_per_trial(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parameters: dict[str, Any] = {}
+            trial = recording_trial()
+            trial.number = 3  # type: ignore[attr-defined]
+            _resolve_catboost_train_dir(parameters, Path(directory), trial)
+            trial_dir = Path(directory) / "hp_trial_3"
+            self.assertTrue(trial_dir.is_dir())
+            self.assertEqual(parameters["train_dir"], str(trial_dir / "catboost_info"))
+
+            plain: dict[str, Any] = {}
+            _resolve_catboost_train_dir(plain, Path(directory), None)
+            self.assertEqual(plain["train_dir"], str(Path(directory) / "catboost_info"))
+
+    def test_ngboost_lognormal_rejects_non_positive_labels(self):
+        labels = pd.DataFrame({"y": [0.0, 1.0]})
+        with self.assertRaises(ValueError):
+            _validate_ngboost_lognormal(labels, None, None)
+
+    def test_ngboost_lognormal_prunes_with_trial(self):
+        labels = pd.DataFrame({"y": [-1.0]})
+        trial = recording_trial()
+        with self.assertRaises(optuna.TrialPruned):
+            _validate_ngboost_lognormal(labels, None, trial)
 
 
 if __name__ == "__main__":
