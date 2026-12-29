@@ -560,109 +560,112 @@ class QuickAdapterV3(IStrategy):
 
         self._log_strategy_configuration()
 
-    def _log_strategy_configuration(self) -> None:
-        label_weighting = self.label_weighting
-        label_smoothing = self.label_smoothing
-        reversal_confirmation = self.reversal_confirmation
-        trade_natr_method = self.trade_natr_method
-        final_take_profit_retracement_fraction = self.final_take_profit_retracement_fraction
-        fraction_series = self.take_profit_stage_natr_multiplier_fraction_series
-        protections = self.protections
-
-        logger.info("=" * 60)
-        logger.info("QuickAdapter Strategy Configuration")
-        logger.info("=" * 60)
-
-        for label_col in LABEL_COLUMNS:
-            logger.info(f"Label [{label_col}]:")
-
-            col_weighting = get_label_column_config(
-                label_col, label_weighting["default"], label_weighting["columns"]
+    @staticmethod
+    def _log_combined_weighting(col_weighting: dict[str, Any]) -> None:
+        """Log the combined metric coefficients and their aggregation."""
+        logger.info(
+            f"    metric_coefficients: {format_dict(col_weighting['metric_coefficients'], style=_FORMAT_STYLE_DICT)}"
+        )
+        logger.info(f"    aggregation: {col_weighting['aggregation']}")
+        if col_weighting["aggregation"] == COMBINED_AGGREGATIONS[5]:  # "softmax"
+            logger.info(
+                f"    softmax_temperature: {format_number(col_weighting['softmax_temperature'])}"
             )
-            logger.info("  Weighting:")
-            logger.info(f"    strategy: {col_weighting['strategy']}")
-            if col_weighting["strategy"] != QuickAdapterV3._WEIGHT_NONE:
-                if col_weighting["strategy"] == WEIGHT_STRATEGIES[8]:  # "combined"
-                    logger.info(
-                        f"    metric_coefficients: {format_dict(col_weighting['metric_coefficients'], style=_FORMAT_STYLE_DICT)}"
-                    )
-                    logger.info(f"    aggregation: {col_weighting['aggregation']}")
-                    if col_weighting["aggregation"] == COMBINED_AGGREGATIONS[5]:  # "softmax"
-                        logger.info(
-                            f"    softmax_temperature: {format_number(col_weighting['softmax_temperature'])}"
-                        )
-                fill_method = col_weighting["fill_method"]
-                logger.info(f"    fill_method: {fill_method}")
-                if fill_method in (
-                    QuickAdapterV3._FILL_EPSILON,
-                    QuickAdapterV3._FILL_EPSILON_GAUSSIAN,
-                ):
-                    logger.info(f"    fill_epsilon: {format_number(col_weighting['fill_epsilon'])}")
-                    logger.info(
-                        f"    fill_epsilon_baseline: {col_weighting['fill_epsilon_baseline']}"
-                    )
-                if fill_method in (
-                    QuickAdapterV3._FILL_GAUSSIAN,
-                    QuickAdapterV3._FILL_EPSILON_GAUSSIAN,
-                ):
-                    logger.info(
-                        f"    fill_sigma_candles: {format_number(col_weighting['fill_sigma_candles'])}"
-                    )
-                    logger.info(f"    fill_bandwidth: {col_weighting['fill_bandwidth']}")
-                    if col_weighting["fill_bandwidth"] == FILL_BANDWIDTHS[1]:  # "knn"
-                        logger.info(
-                            f"    fill_sigma_min_candles: {format_number(col_weighting['fill_sigma_min_candles'])}"
-                        )
-                        logger.info(
-                            f"    fill_bandwidth_neighbors: {col_weighting['fill_bandwidth_neighbors']}"
-                        )
-                        logger.info(
-                            f"    fill_bandwidth_alpha: {format_number(col_weighting['fill_bandwidth_alpha'])}"
-                        )
-                logger.info(f"    support_policy: {col_weighting['support_policy']}")
-                logger.info(
-                    f"    min_pivot_equivalent_count: {col_weighting['min_pivot_equivalent_count']}"
-                )
-                logger.info(
-                    f"    min_positive_label_weight_fraction: {format_number(col_weighting['min_positive_label_weight_fraction'])}"
-                )
-                logger.info(
-                    f"    min_effective_sample_size: {format_number(col_weighting['min_effective_sample_size'])}"
-                )
 
-            col_smoothing = get_label_column_config(
-                label_col, label_smoothing["default"], label_smoothing["columns"]
+    @staticmethod
+    def _log_fill_method_details(col_weighting: dict[str, Any]) -> None:
+        """Log the fill method and every parameter it activates."""
+        fill_method = col_weighting["fill_method"]
+        logger.info(f"    fill_method: {fill_method}")
+        if fill_method in (
+            QuickAdapterV3._FILL_EPSILON,
+            QuickAdapterV3._FILL_EPSILON_GAUSSIAN,
+        ):
+            logger.info(f"    fill_epsilon: {format_number(col_weighting['fill_epsilon'])}")
+            logger.info(f"    fill_epsilon_baseline: {col_weighting['fill_epsilon_baseline']}")
+        if fill_method in (
+            QuickAdapterV3._FILL_GAUSSIAN,
+            QuickAdapterV3._FILL_EPSILON_GAUSSIAN,
+        ):
+            logger.info(
+                f"    fill_sigma_candles: {format_number(col_weighting['fill_sigma_candles'])}"
             )
-            logger.info("  Smoothing:")
-            method = col_smoothing["method"]
-            logger.info(f"    method: {method}")
-            if method != SMOOTHING_METHODS[0]:  # "none"
-                logger.info(f"    window_candles: {col_smoothing['window_candles']}")
-                if method in SMOOTHING_METHODS[2:4]:  # Kaiser families
-                    logger.info(f"    beta: {format_number(col_smoothing['beta'])}")
-                if method == QuickAdapterV3._SMOOTHING_SAVGOL:
-                    logger.info(f"    polyorder: {col_smoothing['polyorder']}")
-                if method in SMOOTHING_METHOD_MODES:
-                    logger.info(f"    mode: {col_smoothing['mode']}")
-                if method == SMOOTHING_METHODS[8]:  # "gaussian_filter1d"
-                    logger.info(f"    sigma: {format_number(col_smoothing['sigma'])}")
-
-            if col_weighting["strategy"] != QuickAdapterV3._WEIGHT_NONE and (
-                method == QuickAdapterV3._SMOOTHING_SMM
-                or (method == QuickAdapterV3._SMOOTHING_SAVGOL and col_smoothing["polyorder"] >= 2)
-            ):
-                logger.warning(
-                    f"  Label [{label_col}]: Smoothing method {method!r} can "
-                    f"collapse sparse weight signals (smm zeroes them when "
-                    f"fewer than half the window rows are nonzero; savgol "
-                    f"with polyorder>=2 adds negative lobes that are clipped "
-                    f"to zero), which may trip the all-rows-dropped guard in "
-                    f"compose_sample_weights once a non-'none' "
-                    f"label_weighting strategy is configured. Prefer a "
-                    f"non-negative linear kernel (gaussian, kaiser, "
-                    f"kaiser_bessel_derived, triang, sma, gaussian_filter1d)."
+            logger.info(f"    fill_bandwidth: {col_weighting['fill_bandwidth']}")
+            if col_weighting["fill_bandwidth"] == FILL_BANDWIDTHS[1]:  # "knn"
+                logger.info(
+                    f"    fill_sigma_min_candles: {format_number(col_weighting['fill_sigma_min_candles'])}"
+                )
+                logger.info(
+                    f"    fill_bandwidth_neighbors: {col_weighting['fill_bandwidth_neighbors']}"
+                )
+                logger.info(
+                    f"    fill_bandwidth_alpha: {format_number(col_weighting['fill_bandwidth_alpha'])}"
                 )
 
+    @staticmethod
+    def _log_label_weighting(label_col: str, col_weighting: dict[str, Any]) -> None:
+        """Log one label column weighting policy."""
+        logger.info("  Weighting:")
+        logger.info(f"    strategy: {col_weighting['strategy']}")
+        if col_weighting["strategy"] != QuickAdapterV3._WEIGHT_NONE:
+            if col_weighting["strategy"] == WEIGHT_STRATEGIES[8]:  # "combined"
+                QuickAdapterV3._log_combined_weighting(col_weighting)
+            QuickAdapterV3._log_fill_method_details(col_weighting)
+            logger.info(f"    support_policy: {col_weighting['support_policy']}")
+            logger.info(
+                f"    min_pivot_equivalent_count: {col_weighting['min_pivot_equivalent_count']}"
+            )
+            logger.info(
+                f"    min_positive_label_weight_fraction: {format_number(col_weighting['min_positive_label_weight_fraction'])}"
+            )
+            logger.info(
+                f"    min_effective_sample_size: {format_number(col_weighting['min_effective_sample_size'])}"
+            )
+
+    @staticmethod
+    def _log_label_smoothing(col_smoothing: dict[str, Any]) -> None:
+        """Log one label column smoothing policy."""
+        logger.info("  Smoothing:")
+        method = col_smoothing["method"]
+        logger.info(f"    method: {method}")
+        if method != SMOOTHING_METHODS[0]:  # "none"
+            logger.info(f"    window_candles: {col_smoothing['window_candles']}")
+            if method in SMOOTHING_METHODS[2:4]:  # Kaiser families
+                logger.info(f"    beta: {format_number(col_smoothing['beta'])}")
+            if method == QuickAdapterV3._SMOOTHING_SAVGOL:
+                logger.info(f"    polyorder: {col_smoothing['polyorder']}")
+            if method in SMOOTHING_METHOD_MODES:
+                logger.info(f"    mode: {col_smoothing['mode']}")
+            if method == SMOOTHING_METHODS[8]:  # "gaussian_filter1d"
+                logger.info(f"    sigma: {format_number(col_smoothing['sigma'])}")
+
+    @staticmethod
+    def _warn_sparse_label_smoothing(
+        label_col: str,
+        col_weighting: dict[str, Any],
+        col_smoothing: dict[str, Any],
+    ) -> None:
+        """Warn when a smoothing kernel can collapse sparse weight signals."""
+        method = col_smoothing["method"]
+        if col_weighting["strategy"] != QuickAdapterV3._WEIGHT_NONE and (
+            method == QuickAdapterV3._SMOOTHING_SMM
+            or (method == QuickAdapterV3._SMOOTHING_SAVGOL and col_smoothing["polyorder"] >= 2)
+        ):
+            logger.warning(
+                f"  Label [{label_col}]: Smoothing method {method!r} can "
+                f"collapse sparse weight signals (smm zeroes them when "
+                f"fewer than half the window rows are nonzero; savgol "
+                f"with polyorder>=2 adds negative lobes that are clipped "
+                f"to zero), which may trip the all-rows-dropped guard in "
+                f"compose_sample_weights once a non-'none' "
+                f"label_weighting strategy is configured. Prefer a "
+                f"non-negative linear kernel (gaussian, kaiser, "
+                f"kaiser_bessel_derived, triang, sma, gaussian_filter1d)."
+            )
+
+    @staticmethod
+    def _log_reversal_configuration(reversal_confirmation: dict[str, Any]) -> None:
+        """Log the reversal confirmation parameters."""
         logger.info("Reversal Confirmation:")
         logger.info(f"  enabled: {reversal_confirmation['enabled']}")
         logger.info(
@@ -676,6 +679,13 @@ class QuickAdapterV3(IStrategy):
             f"  max_natr_multiplier_fraction: {format_number(reversal_confirmation['max_natr_multiplier_fraction'])}"
         )
 
+    @staticmethod
+    def _log_exit_pricing(
+        trade_natr_method: str,
+        final_take_profit_retracement_fraction: float,
+        fraction_series: Any,
+    ) -> None:
+        """Log exit pricing and the custom stoploss parameters."""
         logger.info("Exit Pricing:")
         logger.info(f"  trade_natr_method: {trade_natr_method}")
         logger.info(
@@ -689,9 +699,13 @@ class QuickAdapterV3(IStrategy):
             f"  natr_multiplier_fraction: {format_number(QuickAdapterV3._CUSTOM_STOPLOSS_NATR_MULTIPLIER_FRACTION)}"
         )
 
+    @staticmethod
+    def _log_exit_stages(
+        distance_fractions: dict[int, float],
+        stake_fractions: dict[int, float],
+    ) -> None:
+        """Log every nominal exit stage and its stake share."""
         stage_count = len(QuickAdapterV3.exit_stages)
-        distance_fractions = self.exit_stage_natr_multiplier_fractions
-        stake_fractions = self.exit_stage_stake_fractions
         logger.info(f"Exit Stages: {stage_count} nominally equal shares of the initial stake")
         for stage in sorted(QuickAdapterV3.exit_stages):
             logger.info(
@@ -707,6 +721,9 @@ class QuickAdapterV3(IStrategy):
                 )
             )
 
+    @staticmethod
+    def _log_protections(protections: list[dict[str, Any]]) -> None:
+        """Log the configured protections, or that none are enabled."""
         logger.info("Protections:")
         if protections:
             for protection in protections:
@@ -717,6 +734,44 @@ class QuickAdapterV3(IStrategy):
                 )
         else:
             logger.info("  No protections enabled")
+
+    def _log_strategy_configuration(self) -> None:
+        """Print the whole strategy configuration, section by section."""
+        label_weighting = self.label_weighting
+        label_smoothing = self.label_smoothing
+        reversal_confirmation = self.reversal_confirmation
+        trade_natr_method = self.trade_natr_method
+        final_take_profit_retracement_fraction = self.final_take_profit_retracement_fraction
+        fraction_series = self.take_profit_stage_natr_multiplier_fraction_series
+        protections = self.protections
+
+        logger.info("=" * 60)
+        logger.info("QuickAdapter Strategy Configuration")
+        logger.info("=" * 60)
+
+        for label_col in LABEL_COLUMNS:
+            logger.info(f"Label [{label_col}]:")
+            col_weighting = get_label_column_config(
+                label_col, label_weighting["default"], label_weighting["columns"]
+            )
+            QuickAdapterV3._log_label_weighting(label_col, col_weighting)
+            col_smoothing = get_label_column_config(
+                label_col, label_smoothing["default"], label_smoothing["columns"]
+            )
+            QuickAdapterV3._log_label_smoothing(col_smoothing)
+            QuickAdapterV3._warn_sparse_label_smoothing(label_col, col_weighting, col_smoothing)
+
+        QuickAdapterV3._log_reversal_configuration(reversal_confirmation)
+        QuickAdapterV3._log_exit_pricing(
+            trade_natr_method,
+            final_take_profit_retracement_fraction,
+            fraction_series,
+        )
+        QuickAdapterV3._log_exit_stages(
+            self.exit_stage_natr_multiplier_fractions,
+            self.exit_stage_stake_fractions,
+        )
+        QuickAdapterV3._log_protections(protections)
 
         logger.info("=" * 60)
 
