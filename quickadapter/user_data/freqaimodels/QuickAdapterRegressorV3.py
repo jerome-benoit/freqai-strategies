@@ -2564,27 +2564,8 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         root = dk.get_full_models_path(self.config)
         namespace = root / "backtesting" / fingerprint
         dates = ensure_datetime_series(prepared["date"])
-        if dates.isna().any():
-            raise ValueError(
-                f"[{pair}] Invalid backtest input dates: "
-                f"{dates.isna().sum()} missing or invalid timestamps"
-            )
-        if not dates.is_unique:
-            raise ValueError(
-                f"[{pair}] Invalid backtest input dates: "
-                f"{dates.duplicated().sum()} duplicate timestamps"
-            )
-        if not dates.is_monotonic_increasing:
-            raise ValueError(
-                f"[{pair}] Invalid backtest input dates: timestamps must be in chronological order"
-            )
-        calendar = pd.DatetimeIndex(dates)
-        windows = {
-            training.stopts: prediction
-            for training, prediction in zip(
-                dk.training_timeranges, dk.backtesting_timeranges, strict=True
-            )
-        }
+        calendar = QuickAdapterRegressorV3._backtest_date_calendar(dates, pair)
+        windows = QuickAdapterRegressorV3._backtest_prediction_windows(dk)
         check = dk.check_if_backtest_prediction_is_valid
         append = dk.get_predictions_to_append
         fill = dk.fill_predictions
@@ -2605,14 +2586,11 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         @wraps(populate)
         def populated(current: FreqaiDataKitchen, *args, **kwargs) -> pd.DataFrame:
             requested = kwargs.get("prediction_dataframe")
-            if requested is dataframe or requested is prepared:
-                return prepared
-            if isinstance(requested, pd.DataFrame) and "date" in requested:
-                positions = calendar.get_indexer(
-                    pd.DatetimeIndex(ensure_datetime_series(requested["date"]))
-                )
-                if (positions >= 0).all():
-                    return prepared.iloc[positions]
+            sliced = QuickAdapterRegressorV3._backtest_populated_slice(
+                requested, dataframe, prepared, calendar
+            )
+            if sliced is not None:
+                return sliced
             return populate(*args, **kwargs)
 
         @wraps(check)
@@ -2621,40 +2599,8 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             if not check(length):
                 return False
             cached = current.get_backtesting_prediction()
-            required = {
-                "date",
-                "do_predict",
-                "holdout_rmse",
-                _PRODUCED_PREDICTION_COLUMN,
-                *LABEL_COLUMNS,
-                *self._DIAGNOSTIC_COLUMNS,
-            }
-            if self.ft_params.get("DI_threshold", 0) > 0:
-                required.add("DI_values")
-            if not required.issubset(cached.columns):
-                return False
-            numeric = required - {"date", _PRODUCED_PREDICTION_COLUMN}
-            if any(not pd.api.types.is_numeric_dtype(cached[column]) for column in numeric):
-                return False
-            status = cached["do_predict"]
-            if (
-                status.isna().any()
-                or not (
-                    np.isfinite(status) & status.le(2) & np.equal(status, np.floor(status))
-                ).all()
-            ):
-                return False
-            if not cached[_PRODUCED_PREDICTION_COLUMN].isin((True, False)).all():
-                return False
             prediction = windows[self.training_timerange.stopts]
-            expected = dates.loc[(dates >= prediction.startdt) & (dates < prediction.stopdt)]
-            actual = ensure_datetime_series(cached["date"])
-            return bool(
-                len(actual) == len(expected)
-                and actual.notna().all()
-                and actual.is_unique
-                and np.array_equal(actual.to_numpy(), expected.to_numpy())
-            )
+            return self._backtest_cached_matches_window(cached, prediction, windows, dates)
 
         @wraps(append)
         def appended(
@@ -2665,59 +2611,20 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         ) -> pd.DataFrame:
             result = append(predictions, status, backtest)
             produced = current.__dict__.get("_quickadapter_prediction_produced")
-            if produced is None:
-                raise ValueError(
-                    f"[{pair}] Missing _quickadapter_prediction_produced for backtest "
-                    f"predictions: expected {len(result)} rows"
-                )
-            if len(produced) != len(result):
-                raise ValueError(
-                    f"[{pair}] Backtest prediction provenance length mismatch: "
-                    f"expected {len(result)} rows, got {len(produced)}"
-                )
-            result[_PRODUCED_PREDICTION_COLUMN] = produced
-            if "holdout_rmse" not in result:
-                result["holdout_rmse"] = np.nan
-            for column in self._DIAGNOSTIC_COLUMNS:
-                result[column] = backtest[column].to_numpy() if column in backtest else np.nan
-            return result
+            return self._backtest_appended_result(result, backtest, produced, pair)
 
         @wraps(fill)
         def filled(current: FreqaiDataKitchen, frame: pd.DataFrame) -> None:
             recorded = current.full_df
             fill(prepared)
             result = current.return_dataframe
-            aligned = recorded.set_index("date").reindex(
-                pd.DatetimeIndex(ensure_datetime_series(result["date"]))
+            current.return_dataframe = self._normalise_prediction_returns(
+                self._backtest_aligned_frame(recorded, result)
             )
-            for column in aligned:
-                result[column] = aligned[column].to_numpy()
-            if _PRODUCED_PREDICTION_COLUMN in aligned:
-                result[_PRODUCED_PREDICTION_COLUMN] = (
-                    aligned[_PRODUCED_PREDICTION_COLUMN].fillna(False).to_numpy()
-                )
-            current.return_dataframe = self._normalise_prediction_returns(result)
 
         @wraps(load)
         def loaded(drawer: FreqaiDataDrawer, coin: str, kitchen: FreqaiDataKitchen) -> Any:
-            model = (
-                load(coin, kitchen)
-                if kitchen.live
-                else QuickAdapterRegressorV3._load_deployment_artifact(drawer, coin, kitchen)
-            )
-            if model is not None and not kitchen.live:
-                drawer.model_dictionary[coin] = model
-                drawer.meta_data_dictionary[coin] = {
-                    METADATA: kitchen.data,
-                    FEATURE_PIPELINE: kitchen.feature_pipeline,
-                    LABEL_PIPELINE: kitchen.label_pipeline,
-                }
-                drawer.pair_dict[coin].update(
-                    model_filename=kitchen.model_filename,
-                    data_path=str(kitchen.data_path),
-                    trained_timestamp=int(kitchen.model_filename.rsplit("_", 1)[-1]),
-                )
-            return model
+            return self._backtest_loaded_model(drawer, coin, kitchen, load)
 
         replacements = (models_path, populated, valid, appended, filled)
         for name, replacement in zip(hooks, replacements, strict=True):
@@ -2726,16 +2633,178 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         try:
             return super().start_backtesting(dataframe, metadata, dk, strategy)
         finally:
-            for name, previous in original.items():
-                if previous is None:
-                    dk.__dict__.pop(name, None)
-                else:
-                    dk.__dict__[name] = previous
-            if original_load is None:
-                self.dd.__dict__.pop("load_data", None)
+            QuickAdapterRegressorV3._restore_backtesting_state(
+                dk, self.dd, original, original_load, root
+            )
+
+    @staticmethod
+    def _backtest_populated_slice(
+        requested: Any,
+        dataframe: pd.DataFrame,
+        prepared: pd.DataFrame,
+        calendar: pd.DatetimeIndex,
+    ) -> pd.DataFrame | None:
+        """Return the prepared rows for a requested prediction frame when possible."""
+        if requested is dataframe or requested is prepared:
+            return prepared
+        if isinstance(requested, pd.DataFrame) and "date" in requested:
+            positions = calendar.get_indexer(
+                pd.DatetimeIndex(ensure_datetime_series(requested["date"]))
+            )
+            if (positions >= 0).all():
+                return prepared.iloc[positions]
+        return None
+
+    @staticmethod
+    def _restore_backtesting_state(
+        dk: FreqaiDataKitchen,
+        drawer: FreqaiDataDrawer,
+        original: dict,
+        original_load: Any,
+        root: Path,
+    ) -> None:
+        """Restore the SDK hooks scoped to one backtest kitchen."""
+        for name, previous in original.items():
+            if previous is None:
+                dk.__dict__.pop(name, None)
             else:
-                self.dd.__dict__["load_data"] = original_load
-            dk.full_path = root
+                dk.__dict__[name] = previous
+        if original_load is None:
+            drawer.__dict__.pop("load_data", None)
+        else:
+            drawer.__dict__["load_data"] = original_load
+        dk.full_path = root
+
+    @staticmethod
+    def _backtest_date_calendar(dates: pd.Series, pair: str) -> pd.DatetimeIndex:
+        """Validate backtest input dates and build the calendar index."""
+        if dates.isna().any():
+            raise ValueError(
+                f"[{pair}] Invalid backtest input dates: "
+                f"{dates.isna().sum()} missing or invalid timestamps"
+            )
+        if not dates.is_unique:
+            raise ValueError(
+                f"[{pair}] Invalid backtest input dates: "
+                f"{dates.duplicated().sum()} duplicate timestamps"
+            )
+        if not dates.is_monotonic_increasing:
+            raise ValueError(
+                f"[{pair}] Invalid backtest input dates: timestamps must be in chronological order"
+            )
+        return pd.DatetimeIndex(dates)
+
+    @staticmethod
+    def _backtest_prediction_windows(dk: FreqaiDataKitchen) -> dict:
+        """Map training stop timestamps to their prediction timeranges."""
+        return {
+            training.stopts: prediction
+            for training, prediction in zip(
+                dk.training_timeranges, dk.backtesting_timeranges, strict=True
+            )
+        }
+
+    def _backtest_cached_matches_window(
+        self,
+        cached: pd.DataFrame,
+        prediction: Any,
+        windows: dict,
+        dates: pd.Series,
+    ) -> bool:
+        """Check a cached backtest prediction against the expected window."""
+        required = {
+            "date",
+            "do_predict",
+            "holdout_rmse",
+            _PRODUCED_PREDICTION_COLUMN,
+            *LABEL_COLUMNS,
+            *self._DIAGNOSTIC_COLUMNS,
+        }
+        if self.ft_params.get("DI_threshold", 0) > 0:
+            required.add("DI_values")
+        if not required.issubset(cached.columns):
+            return False
+        numeric = required - {"date", _PRODUCED_PREDICTION_COLUMN}
+        if any(not pd.api.types.is_numeric_dtype(cached[column]) for column in numeric):
+            return False
+        status = cached["do_predict"]
+        if (
+            status.isna().any()
+            or not (np.isfinite(status) & status.le(2) & np.equal(status, np.floor(status))).all()
+        ):
+            return False
+        if not cached[_PRODUCED_PREDICTION_COLUMN].isin((True, False)).all():
+            return False
+        expected = dates.loc[(dates >= prediction.startdt) & (dates < prediction.stopdt)]
+        actual = ensure_datetime_series(cached["date"])
+        return bool(
+            len(actual) == len(expected)
+            and actual.notna().all()
+            and actual.is_unique
+            and np.array_equal(actual.to_numpy(), expected.to_numpy())
+        )
+
+    def _backtest_appended_result(
+        self, result: pd.DataFrame, backtest: pd.DataFrame, produced: Any, pair: str
+    ) -> pd.DataFrame:
+        """Attach provenance and diagnostics to appended backtest predictions."""
+        if produced is None:
+            raise ValueError(
+                f"[{pair}] Missing _quickadapter_prediction_produced for backtest "
+                f"predictions: expected {len(result)} rows"
+            )
+        if len(produced) != len(result):
+            raise ValueError(
+                f"[{pair}] Backtest prediction provenance length mismatch: "
+                f"expected {len(result)} rows, got {len(produced)}"
+            )
+        result[_PRODUCED_PREDICTION_COLUMN] = produced
+        if "holdout_rmse" not in result:
+            result["holdout_rmse"] = np.nan
+        for column in self._DIAGNOSTIC_COLUMNS:
+            result[column] = backtest[column].to_numpy() if column in backtest else np.nan
+        return result
+
+    @staticmethod
+    def _backtest_aligned_frame(recorded: pd.DataFrame, result: pd.DataFrame) -> pd.DataFrame:
+        """Replay recorded columns onto the filled backtest frame."""
+        aligned = recorded.set_index("date").reindex(
+            pd.DatetimeIndex(ensure_datetime_series(result["date"]))
+        )
+        for column in aligned:
+            result[column] = aligned[column].to_numpy()
+        if _PRODUCED_PREDICTION_COLUMN in aligned:
+            result[_PRODUCED_PREDICTION_COLUMN] = (
+                aligned[_PRODUCED_PREDICTION_COLUMN].fillna(False).to_numpy()
+            )
+        return result
+
+    @staticmethod
+    def _backtest_loaded_model(
+        drawer: FreqaiDataDrawer,
+        coin: str,
+        kitchen: FreqaiDataKitchen,
+        load: Any,
+    ) -> Any:
+        """Load a deployment artifact and refresh drawer metadata for backtests."""
+        model = (
+            load(coin, kitchen)
+            if kitchen.live
+            else QuickAdapterRegressorV3._load_deployment_artifact(drawer, coin, kitchen)
+        )
+        if model is not None and not kitchen.live:
+            drawer.model_dictionary[coin] = model
+            drawer.meta_data_dictionary[coin] = {
+                METADATA: kitchen.data,
+                FEATURE_PIPELINE: kitchen.feature_pipeline,
+                LABEL_PIPELINE: kitchen.label_pipeline,
+            }
+            drawer.pair_dict[coin].update(
+                model_filename=kitchen.model_filename,
+                data_path=str(kitchen.data_path),
+                trained_timestamp=int(kitchen.model_filename.rsplit("_", 1)[-1]),
+            )
+        return model
 
     def _append_null_backtesting_predictions(
         self, dk: FreqaiDataKitchen, dataframe_backtest: pd.DataFrame
