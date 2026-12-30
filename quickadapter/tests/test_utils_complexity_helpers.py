@@ -734,5 +734,52 @@ class TestBestParamsLoadingPaths(unittest.TestCase):
             )
 
 
+class TestLabelWeightAvailabilityHelpers(unittest.TestCase):
+    def test_weight_availability_uses_next_pivot_and_terminal_n(self) -> None:
+        idx = np.array([0, 2, 3])
+        known_at_positions = np.array([1, 5, 2, 9], dtype=np.int64)
+        availability = Utils._pivot_weight_availability(idx, known_at_positions, 4)
+        self.assertEqual(availability.tolist(), [2, 9, 4])
+
+    def test_leading_stable_release_requires_identity_prefix(self) -> None:
+        mask = np.array([True, True, False])
+        availability = np.array([2, 7, 1], dtype=np.int64)
+        release = Utils._leading_stable_release(mask, np.array([0, 1, 2]), 3, 1, availability)
+        self.assertEqual(release, 7)
+        self.assertIsNone(
+            Utils._leading_stable_release(mask, np.array([1, 0, 2]), 3, 1, availability)
+        )
+        self.assertIsNone(
+            Utils._leading_stable_release(mask, np.array([0, 1, 2]), 2, 1, availability)
+        )
+
+    def test_pivot_mask_validation_rejects_bad_shape_and_dtype(self) -> None:
+        raw_idx = np.array([0, 1])
+        with self.assertRaisesRegex(ValueError, "Invalid imputation_dependency_mask shape"):
+            Utils._validate_pivot_mask(
+                np.ones(3, dtype=bool), "imputation_dependency_mask", raw_idx
+            )
+        with self.assertRaisesRegex(ValueError, "Invalid imputation_dependency_mask dtype"):
+            Utils._validate_pivot_mask(np.ones(2), "imputation_dependency_mask", raw_idx)
+        self.assertEqual(
+            Utils._validate_pivot_mask(None, "imputation_dependency_mask", raw_idx).tolist(),
+            [False, False],
+        )
+
+    def test_adaptive_band_settings_requires_matching_gaussian_config(self) -> None:
+        label_weighting = {
+            "strategy": "uniform",
+            "fill_method": "gaussian",
+            "fill_bandwidth": "knn",
+            "fill_sigma_min_candles": 1.0,
+            "fill_sigma_candles": 4.0,
+        }
+        adaptive_knn, uniform_gaussian = Utils._adaptive_band_settings(label_weighting, 3)
+        self.assertTrue(adaptive_knn)
+        self.assertTrue(uniform_gaussian)
+        adaptive_knn, _uniform = Utils._adaptive_band_settings(label_weighting, 0)
+        self.assertFalse(adaptive_knn)
+
+
 if __name__ == "__main__":
     unittest.main()
