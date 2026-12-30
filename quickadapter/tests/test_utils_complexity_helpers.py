@@ -4,9 +4,12 @@ Each test pins one guard, boundary, or regime so the extracted helpers stay
 covered without leaning on the higher-level integration paths.
 """
 
-import functools
+import json
 import math
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import optuna
@@ -252,60 +255,52 @@ class TestOptunaRangeHelpers(unittest.TestCase):
             )
 
 
-def _record_suggested_parameters(
-    trial: optuna.trial.Trial,
+def _suggest_with(
     regressor: str,
-    sink: list[dict],
     best_parameters: dict,
     space_reduction: bool,
-) -> int:
-    """Suggest one trial's parameters and store the resulting mapping."""
-    sink.append(
-        Utils.get_optuna_study_model_parameters(
-            trial,
-            regressor,
-            best_parameters,
-            {},
-            space_reduction=space_reduction,
-            space_fraction=0.5,
+) -> tuple[dict, bool]:
+    """Suggest one trial's parameters; report whether the trial was pruned."""
+    study = optuna.create_study()
+    trial = study.ask()
+    try:
+        return (
+            Utils.get_optuna_study_model_parameters(
+                trial,
+                regressor,
+                best_parameters,
+                {},
+                space_reduction=space_reduction,
+                space_fraction=0.5,
+            ),
+            False,
         )
-    )
-    return len(sink[-1])
+    except optuna.exceptions.TrialPruned:
+        # Some boosting layouts are legitimately pruned by the study.
+        return {}, True
+    finally:
+        study.tell(trial)
 
 
 class TestOptunaStudyParameters(unittest.TestCase):
     def test_every_regressor_suggests_a_parameter_set(self) -> None:
         for regressor in Utils.REGRESSORS:
             with self.subTest(regressor=regressor):
-                study = optuna.create_study()
-                captured: list[dict] = []
-                study.optimize(
-                    functools.partial(
-                        _record_suggested_parameters,
-                        regressor=regressor,
-                        sink=captured,
-                        best_parameters={},
-                        space_reduction=False,
-                    ),
-                    n_trials=1,
-                )
-                self.assertGreater(len(captured[0]), 0)
+                params: dict = {}
+                for _attempt in range(5):
+                    params, _pruned = _suggest_with(regressor, {}, False)
+                    if params:
+                        break
+                self.assertGreater(len(params), 0)
 
     def test_space_reduction_uses_the_best_parameters(self) -> None:
-        study = optuna.create_study()
-        captured: list[dict] = []
-        study.optimize(
-            functools.partial(
-                _record_suggested_parameters,
-                regressor="xgboost",
-                sink=captured,
-                best_parameters={"n_estimators": 120, "learning_rate": 0.02, "max_depth": 4},
-                space_reduction=True,
-            ),
-            n_trials=1,
+        params, _pruned = _suggest_with(
+            "xgboost",
+            {"n_estimators": 120, "learning_rate": 0.02, "max_depth": 4},
+            True,
         )
-        self.assertGreater(len(captured[0]), 5)
-        self.assertIn("n_estimators", captured[0])
+        self.assertGreater(len(params), 5)
+        self.assertIn("n_estimators", params)
 
     def test_reduction_short_circuits_and_skips_inverted_ranges(self) -> None:
         defaults = {"depth": (3.0, 10.0)}
@@ -358,6 +353,265 @@ class TestCollapseLogging(unittest.TestCase):
         )
         np.testing.assert_array_equal(result, np.ones(2))
         self.assertTrue(any("Weights collapsed" in message for message in logger.warnings))
+
+
+def _label_payload(
+    selection_metadata: object = None,
+    params: object = None,
+) -> dict:
+    """Build a label best-params payload with the current schema versions."""
+    return {
+        "schema_version": Utils._OPTUNA_LABEL_BEST_PARAMS_SCHEMA_VERSION,
+        "selection_metadata": (
+            {"schema_version": Utils._OPTUNA_LABEL_SELECTION_SCHEMA_VERSION}
+            if selection_metadata is None
+            else selection_metadata
+        ),
+        "params": (
+            {"label_period_candles": 10, "label_natr_multiplier": 1.0} if params is None else params
+        ),
+    }
+
+
+class TestLabelBestParamsRejections(unittest.TestCase):
+    def test_top_level_rejections(self) -> None:
+        logger = RecordingLogger()
+        cases = [
+            (None, "not a dict"),
+            ([], "not a dict"),
+            ({}, "missing schema_version"),
+            ({"schema_version": None}, "missing schema_version"),
+            ({"schema_version": True}, "invalid schema_version=True type (must be int)"),
+            ({"schema_version": "2"}, "invalid schema_version='2' type (must be int)"),
+            (
+                {"schema_version": 999},
+                "incompatible schema_version=999 (expected 2)",
+            ),
+        ]
+        for payload, reason in cases:
+            with self.subTest(reason=reason):
+                self.assertIsNone(Utils._validate_optuna_label_best_params(payload, "pair", logger))
+                self.assertEqual(
+                    logger.warnings[-1],
+                    f"[pair] Ignoring Optuna label best params: {reason}",
+                )
+
+    def test_selection_rejections(self) -> None:
+        logger = RecordingLogger()
+        cases = [
+            ("absent", "missing or invalid selection_metadata"),
+            ({}, "invalid selection_metadata.schema_version=None (must be int)"),
+            (
+                {"schema_version": True},
+                "invalid selection_metadata.schema_version=True (must be int)",
+            ),
+            (
+                {"schema_version": "3"},
+                "invalid selection_metadata.schema_version='3' (must be int)",
+            ),
+            (
+                {"schema_version": 99},
+                "incompatible selection_metadata.schema_version=99 (expected 3)",
+            ),
+        ]
+        for metadata, reason in cases:
+            with self.subTest(reason=reason):
+                payload = _label_payload()
+                if metadata == "absent":
+                    payload.pop("selection_metadata")
+                else:
+                    payload["selection_metadata"] = metadata
+                self.assertIsNone(Utils._validate_optuna_label_best_params(payload, "pair", logger))
+                self.assertEqual(
+                    logger.warnings[-1],
+                    f"[pair] Ignoring Optuna label best params: {reason}",
+                )
+
+    def test_params_rejections_and_success(self) -> None:
+        logger = RecordingLogger()
+        cases = [
+            (
+                "nope",
+                "[pair] Ignoring Optuna label best params without params",
+            ),
+            (
+                {"label_period_candles": True, "label_natr_multiplier": 1.0},
+                "[pair] Ignoring Optuna label best params: invalid label_period_candles=True (must be int >= 1)",
+            ),
+            (
+                {"label_period_candles": 0, "label_natr_multiplier": 1.0},
+                "[pair] Ignoring Optuna label best params: invalid label_period_candles=0 (must be int >= 1)",
+            ),
+            (
+                {"label_period_candles": 10, "label_natr_multiplier": float("nan")},
+                "[pair] Ignoring Optuna label best params: invalid label_natr_multiplier=nan (must be finite number > 0)",
+            ),
+            (
+                {
+                    "label_period_candles": 10,
+                    "label_natr_multiplier": 1.0,
+                    "label_horizon_candles": 0,
+                },
+                "[pair] Ignoring Optuna label best params: invalid label_horizon_candles=0 (must be int >= 1)",
+            ),
+            (
+                {
+                    "label_period_candles": 10,
+                    "label_natr_multiplier": 1.0,
+                    "label_horizon_candles": True,
+                },
+                "[pair] Ignoring Optuna label best params: invalid label_horizon_candles=True (must be int >= 1)",
+            ),
+        ]
+        for params, reason in cases:
+            with self.subTest(reason=reason):
+                self.assertIsNone(
+                    Utils._validate_optuna_label_best_params(
+                        _label_payload(params=params), "pair", logger
+                    )
+                )
+                self.assertEqual(logger.warnings[-1], reason)
+        payload = _label_payload()
+        payload["params"]["label_horizon_candles"] = 3
+        self.assertEqual(
+            Utils._validate_optuna_label_best_params(payload, "pair", logger),
+            payload["params"],
+        )
+        self.assertEqual(
+            Utils._validate_optuna_label_best_params(payload, "pair", None),
+            payload["params"],
+        )
+
+    def test_rejection_without_logger(self) -> None:
+        self.assertIsNone(Utils._validate_optuna_label_best_params({}, "pair", None))
+        self.assertIsNone(
+            Utils._validate_optuna_label_best_params({"schema_version": 1}, "pair", None)
+        )
+
+    def test_selection_metadata_drift(self) -> None:
+        logger = RecordingLogger()
+        self.assertIsNone(
+            Utils._validate_optuna_label_best_params(
+                _label_payload(),
+                "pair",
+                logger,
+                expected_selection_metadata={"schema_version": 99},
+            )
+        )
+        self.assertIn("selection_metadata drift", logger.warnings[-1])
+        self.assertEqual(
+            Utils._validate_optuna_label_best_params(
+                _label_payload(),
+                "pair",
+                logger,
+                expected_selection_metadata={
+                    "schema_version": Utils._OPTUNA_LABEL_SELECTION_SCHEMA_VERSION
+                },
+            )["label_period_candles"],
+            10,
+        )
+
+
+class TestBestParamsLoadingPaths(unittest.TestCase):
+    def test_missing_directory_and_valid_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            self.assertIsNone(Utils.optuna_load_best_params(base, "pair", "label"))
+            path = Utils._optuna_best_params_path(base, "pair", "label")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = _label_payload()
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            self.assertEqual(
+                Utils.optuna_load_best_params(base, "pair", "label"),
+                payload["params"],
+            )
+
+    def test_load_missing_file_returns_none(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            base.mkdir(parents=True, exist_ok=True)
+            self.assertIsNone(Utils.optuna_load_best_params(base, "pair", "label"))
+
+    def test_read_falls_back_to_legacy_file(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            path = Utils._optuna_best_params_path(base, "BTC/USDT", "label")
+            legacy = base / "optuna-label-best-params-BTC.json"
+            payload = _label_payload()
+            legacy.write_text(json.dumps(payload), encoding="utf-8")
+            returned, decoded, status = Utils._read_optuna_best_params(
+                base, "BTC/USDT", "label", path, ["BTC/USDT"], None
+            )
+            self.assertEqual(status, "ok")
+            self.assertEqual(returned, legacy)
+            self.assertEqual(decoded, payload)
+
+    def test_corrupt_payload_is_quarantined(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            path = Utils._optuna_best_params_path(base, "pair", "label")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{not json", encoding="utf-8")
+            self.assertIsNone(Utils.optuna_load_best_params(base, "pair", "label"))
+            self.assertFalse(path.exists())
+            self.assertTrue(any(path.parent.iterdir()))
+
+    def test_decode_error_reraises_when_quarantine_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            path = Utils._optuna_best_params_path(base, "pair", "label")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{not json", encoding="utf-8")
+            with (
+                mock.patch.object(
+                    Utils, "_quarantine_corrupt_optuna_best_params", return_value=None
+                ),
+                self.assertRaises(json.JSONDecodeError),
+            ):
+                Utils.optuna_load_best_params(base, "pair", "label")
+
+    def test_objective_identity_mismatch_and_match(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            path = Utils._optuna_best_params_path(base, "pair", "hp")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {"objective_identity": "abc", "params": {"learning_rate": 0.1}}
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            self.assertEqual(
+                Utils.optuna_load_best_params(
+                    base, "pair", "hp", expected_objective_identity="abc"
+                ),
+                payload["params"],
+            )
+            self.assertIsNone(
+                Utils.optuna_load_best_params(base, "pair", "hp", expected_objective_identity="xyz")
+            )
+            path.write_text(json.dumps({"params": {}}), encoding="utf-8")
+            self.assertIsNone(
+                Utils.optuna_load_best_params(base, "pair", "hp", expected_objective_identity="abc")
+            )
+
+    def test_read_and_repair_helpers_report_status(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            path = Utils._optuna_best_params_path(base, "pair", "label")
+            _, payload, status = Utils._read_optuna_best_params(
+                base, "pair", "label", path, None, None
+            )
+            self.assertEqual(status, "missing")
+            self.assertIsNone(payload)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{bad", encoding="utf-8")
+            _, payload, status = Utils._read_optuna_best_params(
+                base, "pair", "label", path, None, None
+            )
+            self.assertEqual(status, "malformed")
+            self.assertIsNone(payload)
+            self.assertIsNone(Utils._repair_optuna_best_params(path, "pair", "label", None))
+            self.assertFalse(path.exists())
+            self.assertIsNone(
+                Utils._repair_optuna_best_params(base / "absent.json", "pair", "label", None)
+            )
 
 
 if __name__ == "__main__":
