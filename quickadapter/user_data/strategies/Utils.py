@@ -1907,7 +1907,9 @@ def _apply_drop_mask(
 
 
 def _finite_rescale_factor(n: int, total: float | np.floating[Any]) -> float | None:
-    """Rescale factor making the weights sum to ``n``; None when non-finite."""
+    """Rescale factor making the weights sum to ``n``; None when unusable."""
+    if total <= 0 or not np.isfinite(total):
+        return None
     factor = n / total
     return float(factor) if np.isfinite(factor) else None
 
