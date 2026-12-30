@@ -23,6 +23,7 @@ from typing import (
     Final,
     Literal,
     NamedTuple,
+    TypeGuard,
     TypeVar,
     assert_never,
     cast,
@@ -124,6 +125,27 @@ def finite_sample(
     )
 
 
+def _insufficient_finite_sample(sample: FiniteSample, min_count: int) -> bool:
+    """True when too few finite values remain for a meaningful fit."""
+    return sample.finite_count < min_count
+
+
+def _constant_finite_sample(sample: FiniteSample, require_variance: bool) -> bool:
+    """True when the finite sample carries no variance to fit."""
+    if not require_variance:
+        return False
+    sample_range = float(np.max(sample.values) - np.min(sample.values))
+    return bool(np.isclose(sample_range, 0.0))
+
+
+def _invalid_distribution_params(
+    params: tuple[float, ...],
+    fallback_tuple: tuple[float, ...],
+) -> bool:
+    """True when the fit returned the wrong arity or non-finite values."""
+    return len(params) != len(fallback_tuple) or not all(np.isfinite(params))
+
+
 def safe_distribution_fit(
     sample: FiniteSample,
     fit_fn: Callable[..., Any],
@@ -146,7 +168,7 @@ def safe_distribution_fit(
     """
     fallback_tuple = tuple(float(v) for v in fallback)
 
-    if sample.finite_count < min_count:
+    if _insufficient_finite_sample(sample, min_count):
         if logger is not None:
             logger.warning(
                 "%s: Insufficient finite sample for distribution fit "
@@ -159,8 +181,7 @@ def safe_distribution_fit(
             )
         return fallback_tuple
 
-    sample_range = float(np.max(sample.values) - np.min(sample.values))
-    if require_variance and np.isclose(sample_range, 0.0):
+    if _constant_finite_sample(sample, require_variance):
         if logger is not None:
             logger.warning(
                 "%s: Constant finite sample for distribution fit "
@@ -184,7 +205,7 @@ def safe_distribution_fit(
             )
         return fallback_tuple
 
-    if len(params) != len(fallback_tuple) or not all(np.isfinite(params)):
+    if _invalid_distribution_params(params, fallback_tuple):
         if logger is not None:
             logger.warning(
                 "%s: Distribution fit returned invalid params %r; using fallback %r",
@@ -376,6 +397,22 @@ class _NumericValidator:
     max_exclusive: bool = False
     require_int: bool = False
 
+    def _below_minimum(self, value: Any) -> bool:
+        """True when value violates the (optional) minimum bound."""
+        if self.min_value is None:
+            return False
+        if self.min_exclusive:
+            return value <= self.min_value
+        return value < self.min_value
+
+    def _above_maximum(self, value: Any) -> bool:
+        """True when value violates the (optional) maximum bound."""
+        if self.max_value is None:
+            return False
+        if self.max_exclusive:
+            return value >= self.max_value
+        return value > self.max_value
+
     def __call__(self, value: Any) -> bool:
         if isinstance(value, bool):
             return False
@@ -383,17 +420,9 @@ class _NumericValidator:
             return False
         if not isinstance(value, (int, float)) or not _is_finite_value(value):
             return False
-        if self.min_value is not None:
-            if self.min_exclusive and value <= self.min_value:
-                return False
-            if not self.min_exclusive and value < self.min_value:
-                return False
-        if self.max_value is not None:
-            if self.max_exclusive and value >= self.max_value:
-                return False
-            if not self.max_exclusive and value > self.max_value:
-                return False
-        return True
+        if self._below_minimum(value):
+            return False
+        return not self._above_maximum(value)
 
     def message(self, param: str) -> str:  # NOSONAR param required by validator interface
         parts = []
@@ -526,22 +555,14 @@ def require_bool(value: Any, name: str, *, context: str) -> bool:
     return value
 
 
-def validate_range(
-    min_val: float,
-    max_val: float,
-    logger: Logger,
-    *,
+def _validate_range_defaults(
     name: str,
     default_min: float,
     default_max: float,
-    allow_equal: bool = False,
-    non_negative: bool = True,
-    finite_only: bool = True,
-    max_value: float | None = None,
-) -> tuple[float | int, float | int]:
-    min_name = f"min_{name}"
-    max_name = f"max_{name}"
-
+    allow_equal: bool,
+    max_value: float | None,
+) -> None:
+    """Reject default ranges that cannot describe a valid interval."""
     if not isinstance(default_min, (int, float)) or not isinstance(default_max, (int, float)):
         raise ValueError(
             f"Invalid {name}: defaults must be numeric, "
@@ -558,22 +579,71 @@ def validate_range(
             f"got min={default_min!r}, max={default_max!r}"
         )
 
+
+def _range_constraint_labels(
+    finite_only: bool,
+    non_negative: bool,
+    max_value: float | None,
+) -> str:
+    """Human-readable constraints echoed back when an endpoint is rejected."""
+    constraints = []
+    if finite_only:
+        constraints.append("finite")
+    if non_negative:
+        constraints.append("non-negative")
+    constraints.append("numeric")
+    if max_value is not None:
+        constraints.append(f"<= {max_value}")
+    return " ".join(constraints)
+
+
+def _is_valid_range_component(
+    value: object,
+    *,
+    finite_only: bool,
+    non_negative: bool,
+    max_value: float | None,
+) -> TypeGuard[int | float]:
+    """True when a range endpoint is a usable finite number."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    if finite_only and not _is_finite_value(value):
+        return False
+    if non_negative and value < 0:
+        return False
+    return not (max_value is not None and value > max_value)
+
+
+def _range_ordering_ok(low: float, high: float, allow_equal: bool) -> bool:
+    """True when the sanitized endpoints respect the requested ordering."""
+    return (low <= high) if allow_equal else (low < high)
+
+
+def validate_range(
+    min_val: float,
+    max_val: float,
+    logger: Logger,
+    *,
+    name: str,
+    default_min: float,
+    default_max: float,
+    allow_equal: bool = False,
+    non_negative: bool = True,
+    finite_only: bool = True,
+    max_value: float | None = None,
+) -> tuple[float | int, float | int]:
+    min_name = f"min_{name}"
+    max_name = f"max_{name}"
+
+    _validate_range_defaults(name, default_min, default_max, allow_equal, max_value)
+
     def _validate_component(value: float | None, name: str, default_value: float) -> float | int:
-        constraints = []
-        if finite_only:
-            constraints.append("finite")
-        if non_negative:
-            constraints.append("non-negative")
-        constraints.append("numeric")
-        if max_value is not None:
-            constraints.append(f"<= {max_value}")
-        constraint_str = " ".join(constraints)
-        if (
-            not isinstance(value, (int, float))
-            or isinstance(value, bool)
-            or (finite_only and not _is_finite_value(value))
-            or (non_negative and value < 0)
-            or (max_value is not None and value > max_value)
+        constraint_str = _range_constraint_labels(finite_only, non_negative, max_value)
+        if not _is_valid_range_component(
+            value,
+            finite_only=finite_only,
+            non_negative=non_negative,
+            max_value=max_value,
         ):
             logger.warning(
                 f"Invalid {name} {value!r}: must be {constraint_str}, using default {default_value!r}"
@@ -584,10 +654,7 @@ def validate_range(
     sanitized_min = _validate_component(min_val, min_name, default_min)
     sanitized_max = _validate_component(max_val, max_name, default_max)
 
-    ordering_ok = (
-        (sanitized_min < sanitized_max) if not allow_equal else (sanitized_min <= sanitized_max)
-    )
-    if not ordering_ok:
+    if not _range_ordering_ok(sanitized_min, sanitized_max, allow_equal):
         logger.warning(
             f"Invalid {name} ordering: must have {min_name} < {max_name}, "
             f"got {min_name}={sanitized_min!r}, {max_name}={sanitized_max!r}, "
@@ -1822,6 +1889,48 @@ def midpoint(value1: T, value2: T) -> T:
     return (value1 + value2) / 2
 
 
+def _apply_drop_mask(
+    safe: NDArray[np.floating],
+    drop_mask: NDArray[np.bool_] | None,
+    shape: tuple[int, ...],
+    context: str,
+) -> NDArray[np.floating]:
+    """Validate ``drop_mask`` and zero the rows it marks."""
+    if drop_mask is None:
+        return safe
+    drop_mask = np.asarray(drop_mask)
+    if drop_mask.shape != shape:
+        raise ValueError(f"{context}: drop_mask shape {drop_mask.shape} != arr shape {shape}")
+    if not np.issubdtype(drop_mask.dtype, np.bool_):
+        raise ValueError(f"{context}: drop_mask dtype {drop_mask.dtype} is not boolean")
+    return np.where(drop_mask, 0.0, safe)
+
+
+def _finite_rescale_factor(n: int, total: float | np.floating[Any]) -> float | None:
+    """Rescale factor making the weights sum to ``n``; None when non-finite."""
+    factor = n / total
+    return float(factor) if np.isfinite(factor) else None
+
+
+def _uniform_fallback_with_mask(
+    n: int,
+    drop_mask: NDArray[np.bool_] | None,
+) -> tuple[NDArray[np.floating], float]:
+    """Uniform weights with ``drop_mask`` applied, plus their total.
+
+    A mask covering every row is ignored so the fallback still averages to
+    one; the returned total is then zero and the caller logs that fact.
+    """
+    fallback = np.ones(n, dtype=float)
+    if drop_mask is None:
+        return fallback, float(fallback.sum())
+    masked = np.where(drop_mask, 0.0, fallback)
+    total = float(masked.sum())
+    if total <= 0.0:
+        return fallback, total
+    return masked, total
+
+
 def sanitize_and_renormalize(
     arr: NDArray[np.floating],
     drop_mask: NDArray[np.bool_] | None = None,
@@ -1844,21 +1953,13 @@ def sanitize_and_renormalize(
     if n == 0:
         return arr
     safe = np.where(np.isfinite(arr) & (arr > 0.0), arr, 0.0)
-    if drop_mask is not None:
-        drop_mask = np.asarray(drop_mask)
-        if drop_mask.shape != arr.shape:
-            raise ValueError(
-                f"{context}: drop_mask shape {drop_mask.shape} != arr shape {arr.shape}"
-            )
-        if not np.issubdtype(drop_mask.dtype, np.bool_):
-            raise ValueError(f"{context}: drop_mask dtype {drop_mask.dtype} is not boolean")
-        safe = np.where(drop_mask, 0.0, safe)
+    safe = _apply_drop_mask(safe, drop_mask, arr.shape, context)
     total = safe.sum()
     rescale_overflow = False
     if total > 0.0 and np.isfinite(total):
-        c = n / total
-        if np.isfinite(c):
-            return safe * c
+        rescale = _finite_rescale_factor(n, total)
+        if rescale is not None:
+            return safe * rescale
         rescale_overflow = True
     if logger is not None:
         if rescale_overflow:
@@ -1875,17 +1976,14 @@ def sanitize_and_renormalize(
                 total,
                 n,
             )
-    fallback = np.ones(n, dtype=float)
-    if drop_mask is not None:
-        masked = np.where(drop_mask, 0.0, fallback)
-        total = masked.sum()
-        if total > 0.0:
-            return masked * (n / total)
-        if logger is not None:
-            logger.warning(
-                "%s: drop_mask covers all rows in fallback; ignoring mask to preserve mean=1",
-                context,
-            )
+    fallback, fallback_total = _uniform_fallback_with_mask(n, drop_mask)
+    if fallback_total > 0.0:
+        return fallback * (n / fallback_total)
+    if logger is not None:
+        logger.warning(
+            "%s: drop_mask covers all rows in fallback; ignoring mask to preserve mean=1",
+            context,
+        )
     return fallback
 
 
@@ -2366,6 +2464,37 @@ _ZIGZAG_MIN_CONFIRMATION_SLOPES: Final[int] = 5
 _ZIGZAG_PERSISTENCE_LIMITS: Final[tuple[tuple[int, int], ...]] = ((7, 0), (10, 1), (12, 2))
 
 
+def _kth_neighbor_distance(
+    position: float,
+    sorted_positions: NDArray[np.floating],
+    index: int,
+    pivot_count: int,
+    k: int,
+) -> float:
+    """Distance to the k-th nearest neighbor for one sorted pivot."""
+    min_left = max(0, k - (pivot_count - index - 1))
+    max_left = min(k, index)
+    left = min_left
+    right = max_left
+    while left < right:
+        left_count = (left + right) // 2
+        right_count = k - left_count
+        left_distance = position - sorted_positions[index - left_count] if left_count else 0.0
+        right_distance = sorted_positions[index + right_count] - position if right_count else 0.0
+        if left_distance < right_distance:
+            left = left_count + 1
+        else:
+            right = left_count
+    return min(
+        max(
+            (position - sorted_positions[index - left_count] if left_count else 0.0),
+            (sorted_positions[index + k - left_count] - position if k - left_count else 0.0),
+        )
+        for left_count in (left - 1, left)
+        if min_left <= left_count <= max_left
+    )
+
+
 def _compute_pivot_kth_neighbor_distances(
     pivot_indices: NDArray[np.floating],
     neighbors: int,
@@ -2380,27 +2509,13 @@ def _compute_pivot_kth_neighbor_distances(
     sorted_positions = pivot_indices[sorted_idx]
     k = min(int(neighbors), pivot_count - 1)
     distances = np.empty(pivot_count, dtype=float)
-    for i, position in enumerate(sorted_positions):
-        min_left = max(0, k - (pivot_count - i - 1))
-        max_left = min(k, i)
-        left = min_left
-        right = max_left
-        while left < right:
-            left_count = (left + right) // 2
-            right_count = k - left_count
-            left_distance = position - sorted_positions[i - left_count] if left_count else 0.0
-            right_distance = sorted_positions[i + right_count] - position if right_count else 0.0
-            if left_distance < right_distance:
-                left = left_count + 1
-            else:
-                right = left_count
-        distances[i] = min(
-            max(
-                (position - sorted_positions[i - left_count] if left_count else 0.0),
-                (sorted_positions[i + k - left_count] - position if k - left_count else 0.0),
-            )
-            for left_count in (left - 1, left)
-            if min_left <= left_count <= max_left
+    for index, position in enumerate(sorted_positions):
+        distances[index] = _kth_neighbor_distance(
+            position,
+            sorted_positions,
+            index,
+            pivot_count,
+            k,
         )
     result = np.empty(pivot_count, dtype=float)
     result[sorted_idx] = distances
@@ -5935,6 +6050,81 @@ def resolve_optuna_model_parameters(regressor: Regressor, params: dict[str, Any]
     return resolved
 
 
+def _range_center_value(
+    param: str,
+    default_min: float,
+    default_max: float,
+    log_scaled_params: set[str],
+    best_parameters: dict[str, Any],
+) -> float | None:
+    """Center used for one parameter's reduced range; None when unusable."""
+    center_value = best_parameters.get(param)
+    if center_value is None:
+        # Use geometric mean for log-scaled params
+        if param in log_scaled_params and default_min > 0 and default_max > 0:
+            center_value = math.sqrt(default_min * default_max)
+        else:
+            center_value = midpoint(default_min, default_max)
+    if not isinstance(center_value, (int, float)) or not np.isfinite(center_value):
+        return None
+    return float(center_value)
+
+
+def _reduced_bounds(
+    param: str,
+    center_value: float,
+    default_min: float,
+    default_max: float,
+    log_scaled_params: set[str],
+    space_fraction: float,
+) -> tuple[float, float]:
+    """Bounds around the center, in log-space for log-scaled parameters."""
+    if param in log_scaled_params:
+        factor = math.pow(default_max / default_min, space_fraction / 2)
+        return center_value / factor, center_value * factor
+    margin = (default_max - default_min) * space_fraction / 2
+    return center_value - margin, center_value + margin
+
+
+def _reduce_parameter_ranges(
+    default_ranges: dict[str, tuple[float, float]],
+    log_scaled_params: set[str],
+    *,
+    space_reduction: bool,
+    model_training_best_parameters: dict[str, Any],
+    space_fraction: float,
+) -> dict[str, tuple[float, float]]:
+    """Center parameter ranges on the best parameters when reduction is on."""
+    ranges = copy.deepcopy(default_ranges)
+    if not (space_reduction and model_training_best_parameters):
+        return ranges
+    for param, (default_min, default_max) in default_ranges.items():
+        center_value = _range_center_value(
+            param,
+            default_min,
+            default_max,
+            log_scaled_params,
+            model_training_best_parameters,
+        )
+        if center_value is None:
+            continue
+        if param in log_scaled_params and center_value <= 0:
+            continue
+        new_min, new_max = _reduced_bounds(
+            param,
+            center_value,
+            default_min,
+            default_max,
+            log_scaled_params,
+            space_fraction,
+        )
+        param_min = max(default_min, new_min)
+        param_max = min(default_max, new_max)
+        if param_min <= param_max:
+            ranges[param] = (param_min, param_max)
+    return ranges
+
+
 def get_optuna_study_model_parameters(
     trial: optuna.trial.Trial,
     regressor: Regressor,
@@ -5947,39 +6137,6 @@ def get_optuna_study_model_parameters(
         raise ValueError(enum_error_message("regressor", regressor, REGRESSORS))
     if not isinstance(space_fraction, (int, float)) or not (0.0 <= space_fraction <= 1.0):
         raise ValueError(f"Invalid space_fraction: must be in range [0, 1], got {space_fraction!r}")
-
-    def _build_ranges(
-        default_ranges: dict[str, tuple[float, float]],
-        log_scaled_params: set[str],
-    ) -> dict[str, tuple[float, float]]:
-        ranges = copy.deepcopy(default_ranges)
-        if space_reduction and model_training_best_parameters:
-            for param, (default_min, default_max) in default_ranges.items():
-                center_value = model_training_best_parameters.get(param)
-                if center_value is None:
-                    # Use geometric mean for log-scaled params
-                    if param in log_scaled_params and default_min > 0 and default_max > 0:
-                        center_value = math.sqrt(default_min * default_max)
-                    else:
-                        center_value = midpoint(default_min, default_max)
-                if not isinstance(center_value, (int, float)) or not np.isfinite(center_value):
-                    continue
-                if param in log_scaled_params:
-                    if center_value <= 0:
-                        continue
-                    # Proportional reduction in log-space
-                    factor = math.pow(default_max / default_min, space_fraction / 2)
-                    new_min = center_value / factor
-                    new_max = center_value * factor
-                else:
-                    margin = (default_max - default_min) * space_fraction / 2
-                    new_min = center_value - margin
-                    new_max = center_value + margin
-                param_min = max(default_min, new_min)
-                param_max = min(default_max, new_max)
-                if param_min <= param_max:
-                    ranges[param] = (param_min, param_max)
-        return ranges
 
     if regressor == _REGRESSOR_SPECS.xgboost.name:
         # Parameter order: boosting -> tree structure -> leaf constraints ->
@@ -6015,7 +6172,13 @@ def get_optuna_study_model_parameters(
             "gamma",
         }
 
-        ranges = _build_ranges(default_ranges, log_scaled_params)
+        ranges = _reduce_parameter_ranges(
+            default_ranges,
+            log_scaled_params,
+            space_reduction=space_reduction,
+            model_training_best_parameters=model_training_best_parameters,
+            space_fraction=space_fraction,
+        )
 
         booster = trial.suggest_categorical("booster", _XGBOOST_BOOSTERS)
         grow_policy = trial.suggest_categorical("grow_policy", _XGBOOST_GROW_POLICIES)
@@ -6134,7 +6297,13 @@ def get_optuna_study_model_parameters(
             "reg_lambda",
         }
 
-        ranges = _build_ranges(default_ranges, log_scaled_params)
+        ranges = _reduce_parameter_ranges(
+            default_ranges,
+            log_scaled_params,
+            space_reduction=space_reduction,
+            model_training_best_parameters=model_training_best_parameters,
+            space_fraction=space_fraction,
+        )
 
         boosting_type = trial.suggest_categorical("boosting_type", _LIGHTGBM_BOOSTING_TYPES)
 
@@ -6236,7 +6405,13 @@ def get_optuna_study_model_parameters(
             "tol",
         }
 
-        ranges = _build_ranges(default_ranges, log_scaled_params)
+        ranges = _reduce_parameter_ranges(
+            default_ranges,
+            log_scaled_params,
+            space_reduction=space_reduction,
+            model_training_best_parameters=model_training_best_parameters,
+            space_fraction=space_fraction,
+        )
 
         l2_regularization_zero = trial.suggest_categorical("l2_regularization_zero", [False, True])
         if l2_regularization_zero:
@@ -6330,7 +6505,13 @@ def get_optuna_study_model_parameters(
             "tol",
         }
 
-        ranges = _build_ranges(default_ranges, log_scaled_params)
+        ranges = _reduce_parameter_ranges(
+            default_ranges,
+            log_scaled_params,
+            space_reduction=space_reduction,
+            model_training_best_parameters=model_training_best_parameters,
+            space_fraction=space_fraction,
+        )
 
         return {
             # Boosting/Training
@@ -6440,7 +6621,13 @@ def get_optuna_study_model_parameters(
             "random_strength",
         }
 
-        ranges = _build_ranges(default_ranges, log_scaled_params)
+        ranges = _reduce_parameter_ranges(
+            default_ranges,
+            log_scaled_params,
+            space_reduction=space_reduction,
+            model_training_best_parameters=model_training_best_parameters,
+            space_fraction=space_fraction,
+        )
 
         boosting_type = trial.suggest_categorical("boosting_type", boosting_type_options)
         bootstrap_type = trial.suggest_categorical("bootstrap_type", bootstrap_options)
