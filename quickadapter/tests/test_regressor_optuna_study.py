@@ -1228,6 +1228,10 @@ class StudyArgumentAndStorageEdges(unittest.TestCase):
                     )
                 )
             self.assertTrue(any("storage creation failed" in message for message in logs.output))
+            self.assertIsNotNone(logs.records[0].exc_info)
+            self.assertEqual(logs.records[0].exc_info[0], ValueError)
+            self.assertEqual(str(logs.records[0].exc_info[1]), "boom")
+            self.assertIn("ValueError: boom", logs.records[0].exc_text)
 
 
 if __name__ == "__main__":

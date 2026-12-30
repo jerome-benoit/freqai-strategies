@@ -6274,6 +6274,22 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         return False
 
     @staticmethod
+    def _optuna_study_setup(
+        storage: Any,
+        mismatch_preserved: bool,
+        exception_message: str | None,
+        warning_message: str | None,
+    ) -> dict[str, Any]:
+        """Bundle the study preparation outcome for the calling log statements."""
+        return {
+            "storage": storage,
+            "mismatch_preserved": mismatch_preserved,
+            "exception_message": exception_message,
+            "warning_message": warning_message,
+            "exc_info": None,
+        }
+
+    @staticmethod
     def _prepare_optuna_study(
         model: "QuickAdapterRegressorV3",
         pair: str,
@@ -6281,32 +6297,37 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         study_name: str,
         study_marker: Any,
         continuous: bool,
-    ) -> tuple[Any, bool, str | None, str | None]:
+    ) -> dict[str, Any]:
         """Create storage and resolve the marker before the study is created.
 
-        Returns ``(storage, mismatch_preserved, exception_message, warning_message)``;
-        the caller performs the logging so record metadata is unchanged and a
+        Returns a mapping with ``storage``, ``mismatch_preserved``,
+        ``exception_message``, ``warning_message`` and ``exc_info``. The caller
+        performs the logging so record metadata is unchanged, and the captured
+        ``exc_info`` keeps the original traceback in deferred error logs. A
         ``None`` storage aborts creation without an error message.
         """
         try:
             storage = model.optuna_create_storage(pair)
-        except Exception:
-            return (
-                None,
-                False,
-                f"[{pair}] Optuna {namespace} storage creation failed for study {study_name}",
-                None,
-            )
+        except Exception as exc:
+            return {
+                "storage": None,
+                "mismatch_preserved": False,
+                "exception_message": (
+                    f"[{pair}] Optuna {namespace} storage creation failed for study {study_name}"
+                ),
+                "warning_message": None,
+                "exc_info": exc,
+            }
 
         # Non-live HPO is point-in-time: reset the study each optimization and
         # never persist best params. Warm start still seeds it from the previous
         # cutoff's in-memory best, which stays causal as it predates the current cutoff.
         if continuous:
             QuickAdapterRegressorV3.optuna_delete_study(pair, namespace, study_name, storage)
-            return storage, False, None, None
+            return QuickAdapterRegressorV3._optuna_study_setup(storage, False, None, None)
 
         if study_marker is None:
-            return storage, False, None, None
+            return QuickAdapterRegressorV3._optuna_study_setup(storage, False, None, None)
 
         try:
             existing_study = QuickAdapterRegressorV3.optuna_load_study(study_name, storage)
@@ -6315,16 +6336,19 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                 if existing_study is not None
                 else None
             )
-        except Exception:
-            return (
-                None,
-                False,
-                f"[{pair}] Optuna {namespace} study {study_name} inspection failed",
-                None,
-            )
+        except Exception as exc:
+            return {
+                "storage": None,
+                "mismatch_preserved": False,
+                "exception_message": (
+                    f"[{pair}] Optuna {namespace} study {study_name} inspection failed"
+                ),
+                "warning_message": None,
+                "exc_info": exc,
+            }
 
         if existing_study is None or study_marker.is_compatible(existing_marker):
-            return storage, False, None, None
+            return QuickAdapterRegressorV3._optuna_study_setup(storage, False, None, None)
 
         reset_study = study_marker.reset_on_mismatch
         warning = (
@@ -6334,11 +6358,11 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             f"{'resetting' if reset_study else 'preserving'} study"
         )
         if not reset_study:
-            return storage, True, None, warning
+            return QuickAdapterRegressorV3._optuna_study_setup(storage, True, None, warning)
 
         if not QuickAdapterRegressorV3.optuna_delete_study(pair, namespace, study_name, storage):
-            return None, False, None, warning
-        return storage, False, None, warning
+            return QuickAdapterRegressorV3._optuna_study_setup(None, False, None, warning)
+        return QuickAdapterRegressorV3._optuna_study_setup(storage, False, None, warning)
 
     def optuna_create_study(
         self,
@@ -6360,18 +6384,20 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         # cutoff's in-memory best, which stays causal as it predates the current cutoff.
         continuous = self._optuna_config.get("continuous") or not self.live
 
-        storage, study_marker_mismatch_preserved, error, warning = (
-            QuickAdapterRegressorV3._prepare_optuna_study(
-                self, pair, namespace, study_name, study_marker, continuous
-            )
+        setup = QuickAdapterRegressorV3._prepare_optuna_study(
+            self, pair, namespace, study_name, study_marker, continuous
         )
+        error = setup["exception_message"]
         if error is not None:
-            logger.exception(error)
+            logger.exception(error, exc_info=setup["exc_info"])
             return None
+        warning = setup["warning_message"]
         if warning is not None:
             logger.warning(warning)
+        storage = setup["storage"]
         if storage is None:
             return None
+        study_marker_mismatch_preserved = setup["mismatch_preserved"]
 
         samplers, sampler = self.optuna_samplers_by_namespace(namespace)
         if sampler not in samplers:
