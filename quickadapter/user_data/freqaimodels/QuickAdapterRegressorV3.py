@@ -1291,6 +1291,36 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         return None
 
     @staticmethod
+    def _label_weights_error(
+        weights: Any, n_objectives: int, ctx: str
+    ) -> tuple[str | None, NDArray[np.floating] | None]:
+        """Return the rejection message, or the normalized weights when valid."""
+        if not isinstance(weights, (list, tuple, np.ndarray)):
+            return (
+                f"Invalid {ctx} {type(weights).__name__!r}: must be a list, tuple, or array",
+                None,
+            )
+        try:
+            np_weights = np.asarray(weights, dtype=float)
+        except (ValueError, TypeError):
+            return f"Invalid {ctx} value: must contain numeric weights", None
+        if np_weights.ndim != 1:
+            return f"Invalid {ctx}: must be a one-dimensional vector", None
+        if np_weights.size != n_objectives:
+            return f"Invalid {ctx}: must contain {n_objectives} weights", None
+        if not np.all(np.isfinite(np_weights)):
+            return f"Invalid {ctx} value: contains non-finite values", None
+        if np.any(np_weights < 0):
+            return f"Invalid {ctx} value: contains negative values", None
+        maximum = np.max(np_weights, initial=0.0)
+        if maximum <= 0:
+            return f"Invalid {ctx} value: sum is zero", None
+        # Scale before summing; never mutate the caller's array.
+        normalized = np_weights / maximum
+        normalized /= normalized.sum()
+        return None, normalized
+
+    @staticmethod
     def _validate_label_weights(
         weights: Any,
         n_objectives: int,
@@ -1301,35 +1331,14 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         if weights is None:
             return np.full(n_objectives, 1.0 / n_objectives)
 
-        if not isinstance(weights, (list, tuple, np.ndarray)):
-            msg = f"Invalid {ctx} {type(weights).__name__!r}: must be a list, tuple, or array"
-        else:
-            try:
-                np_weights = np.asarray(weights, dtype=float)
-            except (ValueError, TypeError):
-                msg = f"Invalid {ctx} value: must contain numeric weights"
-            else:
-                if np_weights.ndim != 1:
-                    msg = f"Invalid {ctx}: must be a one-dimensional vector"
-                elif np_weights.size != n_objectives:
-                    msg = f"Invalid {ctx}: must contain {n_objectives} weights"
-                elif not np.all(np.isfinite(np_weights)):
-                    msg = f"Invalid {ctx} value: contains non-finite values"
-                elif np.any(np_weights < 0):
-                    msg = f"Invalid {ctx} value: contains negative values"
-                else:
-                    maximum = np.max(np_weights, initial=0.0)
-                    if maximum > 0:
-                        # Scale before summing; never mutate the caller's array.
-                        normalized = np_weights / maximum
-                        normalized /= normalized.sum()
-                        return normalized
-                    msg = f"Invalid {ctx} value: sum is zero"
+        error, normalized = QuickAdapterRegressorV3._label_weights_error(weights, n_objectives, ctx)
+        if normalized is not None:
+            return normalized
 
         if mode == _VALIDATION_MODES[1]:  # "raise"
-            raise ValueError(msg)
+            raise ValueError(error)
         if mode == _VALIDATION_MODES[0]:  # "warn"
-            logger.warning(f"{msg}, using uniform weights")
+            logger.warning(f"{error}, using uniform weights")
         return np.full(n_objectives, 1.0 / n_objectives)
 
     @staticmethod
@@ -1403,6 +1412,130 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             p = QuickAdapterRegressorV3._validate_minkowski_p(p, ctx=ctx, mode=mode)
         return p
 
+    def _distance_label_method_config(self) -> dict[str, Any]:
+        """Parameters shared by the distance-based label selection methods."""
+        distance_metric = self.ft_params.get(
+            "label_distance_metric",
+            QuickAdapterRegressorV3.LABEL_DISTANCE_METRIC_DEFAULT,
+        )
+        distance_metric = QuickAdapterRegressorV3._validate_label_selection_metric(
+            distance_metric,
+            ctx="label_distance_metric",
+            mode=_VALIDATION_MODES[0],  # "warn"
+            default=QuickAdapterRegressorV3.LABEL_DISTANCE_METRIC_DEFAULT,
+            aggregate_allowed=True,
+        )
+        return {"distance_metric": distance_metric}
+
+    def _cluster_label_method_config(self) -> dict[str, Any]:
+        """Parameters shared by the clustering label selection methods."""
+        distance_metric = self.ft_params.get(
+            "label_cluster_metric",
+            QuickAdapterRegressorV3.LABEL_CLUSTER_METRIC_DEFAULT,
+        )
+        distance_metric = QuickAdapterRegressorV3._validate_label_selection_metric(
+            distance_metric,
+            ctx="label_cluster_metric",
+            mode=_VALIDATION_MODES[0],  # "warn"
+            default=QuickAdapterRegressorV3.LABEL_CLUSTER_METRIC_DEFAULT,
+            aggregate_allowed=False,
+        )
+        config: dict[str, Any] = {"distance_metric": distance_metric}
+
+        selection_method = self.ft_params.get(
+            "label_cluster_selection_method",
+            QuickAdapterRegressorV3.LABEL_CLUSTER_SELECTION_METHOD_DEFAULT,
+        )
+        QuickAdapterRegressorV3._validate_enum_value(
+            selection_method,
+            QuickAdapterRegressorV3._DISTANCE_METHODS_SET,
+            QuickAdapterRegressorV3._DISTANCE_METHODS,
+            ctx="label_cluster_selection_method",
+        )
+        config["selection_method"] = selection_method
+
+        trial_selection_method = self.ft_params.get(
+            "label_cluster_trial_selection_method",
+            QuickAdapterRegressorV3.LABEL_CLUSTER_TRIAL_SELECTION_METHOD_DEFAULT,
+        )
+        QuickAdapterRegressorV3._validate_enum_value(
+            trial_selection_method,
+            QuickAdapterRegressorV3._DISTANCE_METHODS_SET,
+            QuickAdapterRegressorV3._DISTANCE_METHODS,
+            ctx="label_cluster_trial_selection_method",
+        )
+        config["trial_selection_method"] = trial_selection_method
+        return config
+
+    def _density_label_method_config(self, label_method: str) -> dict[str, Any]:
+        """Parameters shared by the density-based label selection methods."""
+        density_method = cast("DensityMethod", label_method)
+        density_metric_default = QuickAdapterRegressorV3._get_label_density_metric_default(
+            density_method
+        )
+        distance_metric = self.ft_params.get(
+            "label_density_metric",
+            density_metric_default,
+        )
+        distance_metric = QuickAdapterRegressorV3._validate_label_selection_metric(
+            distance_metric,
+            ctx="label_density_metric",
+            mode=_VALIDATION_MODES[0],  # "warn"
+            default=density_metric_default,
+            aggregate_allowed=False,
+        )
+        config: dict[str, Any] = {"distance_metric": distance_metric}
+
+        if density_method != QuickAdapterRegressorV3._DENSITY_KNN:
+            return config
+
+        aggregation = cast(
+            "DensityAggregation",
+            self.ft_params.get(
+                "label_density_aggregation",
+                QuickAdapterRegressorV3.LABEL_DENSITY_AGGREGATION_DEFAULT,
+            ),
+        )
+        QuickAdapterRegressorV3._validate_enum_value(
+            aggregation,
+            QuickAdapterRegressorV3._DENSITY_AGGREGATIONS_SET,
+            QuickAdapterRegressorV3._DENSITY_AGGREGATIONS,
+            ctx="label_density_aggregation",
+        )
+        config["aggregation"] = aggregation
+
+        n_neighbors = self.ft_params.get(
+            "label_density_n_neighbors",
+            QuickAdapterRegressorV3.LABEL_DENSITY_N_NEIGHBORS_DEFAULT,
+        )
+        validator = _NumericValidator(min_value=1, require_int=True)
+        if not validator(n_neighbors):
+            raise ValueError(
+                f"Invalid label_density_n_neighbors value {n_neighbors!r}: "
+                f"{validator.message('label_density_n_neighbors')}"
+            )
+        config["n_neighbors"] = n_neighbors
+
+        aggregation_param = self.ft_params.get(
+            "label_density_aggregation_param",
+            QuickAdapterRegressorV3._get_label_density_aggregation_param_default(aggregation),
+        )
+
+        if aggregation_param is not None:
+            if aggregation == QuickAdapterRegressorV3._DENSITY_AGG_QUANTILE:
+                aggregation_param = QuickAdapterRegressorV3._validate_quantile_q(
+                    aggregation_param,
+                    ctx="label_density_aggregation_param",
+                )
+            elif aggregation == QuickAdapterRegressorV3._DENSITY_AGG_POWER_MEAN:
+                aggregation_param = QuickAdapterRegressorV3._validate_power_mean_p(
+                    aggregation_param,
+                    ctx="label_density_aggregation_param",
+                )
+
+        config["aggregation_param"] = aggregation_param
+        return config
+
     def _resolve_label_method_config(self, label_method: str) -> dict[str, Any]:
         QuickAdapterRegressorV3._validate_enum_value(
             label_method,
@@ -1419,121 +1552,11 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         }
 
         if category == QuickAdapterRegressorV3._CATEGORY_DISTANCE:
-            distance_metric = self.ft_params.get(
-                "label_distance_metric",
-                QuickAdapterRegressorV3.LABEL_DISTANCE_METRIC_DEFAULT,
-            )
-            distance_metric = QuickAdapterRegressorV3._validate_label_selection_metric(
-                distance_metric,
-                ctx="label_distance_metric",
-                mode=_VALIDATION_MODES[0],  # "warn"
-                default=QuickAdapterRegressorV3.LABEL_DISTANCE_METRIC_DEFAULT,
-                aggregate_allowed=True,
-            )
-            config["distance_metric"] = distance_metric
+            config.update(self._distance_label_method_config())
         elif category == QuickAdapterRegressorV3._CATEGORY_CLUSTER:
-            distance_metric = self.ft_params.get(
-                "label_cluster_metric",
-                QuickAdapterRegressorV3.LABEL_CLUSTER_METRIC_DEFAULT,
-            )
-            distance_metric = QuickAdapterRegressorV3._validate_label_selection_metric(
-                distance_metric,
-                ctx="label_cluster_metric",
-                mode=_VALIDATION_MODES[0],  # "warn"
-                default=QuickAdapterRegressorV3.LABEL_CLUSTER_METRIC_DEFAULT,
-                aggregate_allowed=False,
-            )
-            config["distance_metric"] = distance_metric
-
-            selection_method = self.ft_params.get(
-                "label_cluster_selection_method",
-                QuickAdapterRegressorV3.LABEL_CLUSTER_SELECTION_METHOD_DEFAULT,
-            )
-            QuickAdapterRegressorV3._validate_enum_value(
-                selection_method,
-                QuickAdapterRegressorV3._DISTANCE_METHODS_SET,
-                QuickAdapterRegressorV3._DISTANCE_METHODS,
-                ctx="label_cluster_selection_method",
-            )
-            config["selection_method"] = selection_method
-
-            trial_selection_method = self.ft_params.get(
-                "label_cluster_trial_selection_method",
-                QuickAdapterRegressorV3.LABEL_CLUSTER_TRIAL_SELECTION_METHOD_DEFAULT,
-            )
-            QuickAdapterRegressorV3._validate_enum_value(
-                trial_selection_method,
-                QuickAdapterRegressorV3._DISTANCE_METHODS_SET,
-                QuickAdapterRegressorV3._DISTANCE_METHODS,
-                ctx="label_cluster_trial_selection_method",
-            )
-            config["trial_selection_method"] = trial_selection_method
+            config.update(self._cluster_label_method_config())
         elif category == QuickAdapterRegressorV3._CATEGORY_DENSITY:
-            density_method = cast("DensityMethod", label_method)
-            density_metric_default = QuickAdapterRegressorV3._get_label_density_metric_default(
-                density_method
-            )
-            distance_metric = self.ft_params.get(
-                "label_density_metric",
-                density_metric_default,
-            )
-            distance_metric = QuickAdapterRegressorV3._validate_label_selection_metric(
-                distance_metric,
-                ctx="label_density_metric",
-                mode=_VALIDATION_MODES[0],  # "warn"
-                default=density_metric_default,
-                aggregate_allowed=False,
-            )
-            config["distance_metric"] = distance_metric
-
-            if density_method == QuickAdapterRegressorV3._DENSITY_KNN:
-                aggregation = cast(
-                    "DensityAggregation",
-                    self.ft_params.get(
-                        "label_density_aggregation",
-                        QuickAdapterRegressorV3.LABEL_DENSITY_AGGREGATION_DEFAULT,
-                    ),
-                )
-                QuickAdapterRegressorV3._validate_enum_value(
-                    aggregation,
-                    QuickAdapterRegressorV3._DENSITY_AGGREGATIONS_SET,
-                    QuickAdapterRegressorV3._DENSITY_AGGREGATIONS,
-                    ctx="label_density_aggregation",
-                )
-                config["aggregation"] = aggregation
-
-                n_neighbors = self.ft_params.get(
-                    "label_density_n_neighbors",
-                    QuickAdapterRegressorV3.LABEL_DENSITY_N_NEIGHBORS_DEFAULT,
-                )
-                validator = _NumericValidator(min_value=1, require_int=True)
-                if not validator(n_neighbors):
-                    raise ValueError(
-                        f"Invalid label_density_n_neighbors value {n_neighbors!r}: "
-                        f"{validator.message('label_density_n_neighbors')}"
-                    )
-                config["n_neighbors"] = n_neighbors
-
-                aggregation_param = self.ft_params.get(
-                    "label_density_aggregation_param",
-                    QuickAdapterRegressorV3._get_label_density_aggregation_param_default(
-                        aggregation
-                    ),
-                )
-
-                if aggregation_param is not None:
-                    if aggregation == QuickAdapterRegressorV3._DENSITY_AGG_QUANTILE:
-                        aggregation_param = QuickAdapterRegressorV3._validate_quantile_q(
-                            aggregation_param,
-                            ctx="label_density_aggregation_param",
-                        )
-                    elif aggregation == QuickAdapterRegressorV3._DENSITY_AGG_POWER_MEAN:
-                        aggregation_param = QuickAdapterRegressorV3._validate_power_mean_p(
-                            aggregation_param,
-                            ctx="label_density_aggregation_param",
-                        )
-
-                config["aggregation_param"] = aggregation_param
+            config.update(self._density_label_method_config(label_method))
 
         return config
 
@@ -2132,6 +2155,34 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                 "Failed to initialize optuna label candle pool: pool became empty after shuffle"
             )
 
+    def _release_remaining_candles(self, pair: str, pool: list[int]) -> None:
+        """Return each other pair's leftover candles to the Optuna pool."""
+        for p in self.pairs:
+            if p == pair:
+                continue
+            optuna_label_candle = self._optuna_label_candle.get(p)
+            optuna_label_candles = self._optuna_label_candles.get(p)
+            if optuna_label_candle is not None and optuna_label_candles is not None:
+                if (
+                    self._optuna_label_incremented_pairs
+                    and p not in self._optuna_label_incremented_pairs
+                ):
+                    optuna_label_candles += 1
+                remaining_candles = optuna_label_candle - optuna_label_candles
+                if remaining_candles in pool:
+                    pool.remove(remaining_candles)
+
+    def _replenish_candle_pool(self) -> None:
+        """Refill the pool from the full set minus live and pending candles."""
+        optuna_label_available_candles = (
+            set(self._optuna_label_candle_pool_full)
+            - set(self._optuna_label_candle_pool)
+            - set(self._optuna_label_candle.values())
+        )
+        if len(optuna_label_available_candles) > 0:
+            self._optuna_label_candle_pool.extend(sorted(optuna_label_available_candles))
+            self._optuna_label_shuffle_rng.shuffle(self._optuna_label_candle_pool)
+
     def set_optuna_label_candle(self, pair: str) -> None:
         if len(self._optuna_label_candle_pool) == 0:
             logger.warning(f"[{pair}] Optuna label candle pool is empty, reinitializing")
@@ -2145,20 +2196,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             )
             self.init_optuna_label_candle_pool()
         optuna_label_candle_pool = copy.deepcopy(self._optuna_label_candle_pool)
-        for p in self.pairs:
-            if p == pair:
-                continue
-            optuna_label_candle = self._optuna_label_candle.get(p)
-            optuna_label_candles = self._optuna_label_candles.get(p)
-            if optuna_label_candle is not None and optuna_label_candles is not None:
-                if (
-                    self._optuna_label_incremented_pairs
-                    and p not in self._optuna_label_incremented_pairs
-                ):
-                    optuna_label_candles += 1
-                remaining_candles = optuna_label_candle - optuna_label_candles
-                if remaining_candles in optuna_label_candle_pool:
-                    optuna_label_candle_pool.remove(remaining_candles)
+        self._release_remaining_candles(pair, optuna_label_candle_pool)
         optuna_label_candle = (
             optuna_label_candle_pool[-1]
             if optuna_label_candle_pool
@@ -2166,14 +2204,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         )
         self._optuna_label_candle[pair] = optuna_label_candle
         self._optuna_label_candle_pool.remove(optuna_label_candle)
-        optuna_label_available_candles = (
-            set(self._optuna_label_candle_pool_full)
-            - set(self._optuna_label_candle_pool)
-            - set(self._optuna_label_candle.values())
-        )
-        if len(optuna_label_available_candles) > 0:
-            self._optuna_label_candle_pool.extend(sorted(optuna_label_available_candles))
-            self._optuna_label_shuffle_rng.shuffle(self._optuna_label_candle_pool)
+        self._replenish_candle_pool()
 
     @staticmethod
     def _coerce_holdout_rmse(value: Any) -> float:
