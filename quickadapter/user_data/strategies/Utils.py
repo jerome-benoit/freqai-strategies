@@ -1437,6 +1437,44 @@ def _warn_config_deprecation_once(path: str, message: str, logger: Logger) -> No
     logger.warning(message)
 
 
+def _migrate_config_value(
+    config: dict[str, Any],
+    old_path: str,
+    new_path: str | None,
+    old_value: Any,
+    guidance: str | None,
+) -> str | None:
+    """Move or rename one deprecated value, returning the warning message."""
+    if new_path is None:
+        _delete_path(config, old_path)
+        message = f"{old_path} is obsolete and ignored"
+        if guidance is not None:
+            message = f"{message}: {guidance}"
+        return message
+
+    old_section = old_path.rsplit(".", 1)[0] if "." in old_path else ""
+    new_section = new_path.rsplit(".", 1)[0] if "." in new_path else ""
+    new_key = new_path.rsplit(".", 1)[-1]
+
+    new_value = _get_path(config, new_path)
+    if new_value is _MISSING:
+        _set_path(config, new_path, old_value)
+        _delete_path(config, old_path)
+        if old_section == new_section:
+            message = f"{old_path!r} is deprecated, use {new_key!r} instead"
+        else:
+            message = f"{old_path!r} is deprecated, use {new_path!r} instead"
+    else:
+        _delete_path(config, old_path)
+        if old_section == new_section:
+            message = f"{new_section!r} has both {new_key!r} and deprecated {old_path.rsplit('.', 1)[-1]!r}, using {new_key!r}"
+        else:
+            message = (
+                f"{new_section!r} has {new_key!r} and deprecated {old_path!r}, using {new_path!r}"
+            )
+    return message
+
+
 def migrate_config(config: dict[str, Any], logger: Logger) -> None:
     for old_path, new_path, predicate, guidance in CONFIG_DEPRECATIONS:
         old_value = _get_path(config, old_path)
@@ -1449,33 +1487,9 @@ def migrate_config(config: dict[str, Any], logger: Logger) -> None:
                 _warn_config_deprecation_once(old_path, message, logger)
             continue
 
-        if new_path is None:
-            _delete_path(config, old_path)
-            message = f"{old_path} is obsolete and ignored"
-            if guidance is not None:
-                message = f"{message}: {guidance}"
+        message = _migrate_config_value(config, old_path, new_path, old_value, guidance)
+        if message is not None:
             _warn_config_deprecation_once(old_path, message, logger)
-            continue
-
-        old_section = old_path.rsplit(".", 1)[0] if "." in old_path else ""
-        new_section = new_path.rsplit(".", 1)[0] if "." in new_path else ""
-        new_key = new_path.rsplit(".", 1)[-1]
-
-        new_value = _get_path(config, new_path)
-        if new_value is _MISSING:
-            _set_path(config, new_path, old_value)
-            _delete_path(config, old_path)
-            if old_section == new_section:
-                message = f"{old_path!r} is deprecated, use {new_key!r} instead"
-            else:
-                message = f"{old_path!r} is deprecated, use {new_path!r} instead"
-        else:
-            _delete_path(config, old_path)
-            if old_section == new_section:
-                message = f"{new_section!r} has both {new_key!r} and deprecated {old_path.rsplit('.', 1)[-1]!r}, using {new_key!r}"
-            else:
-                message = f"{new_section!r} has {new_key!r} and deprecated {old_path!r}, using {new_path!r}"
-        _warn_config_deprecation_once(old_path, message, logger)
 
 
 def _label_default_config(
@@ -6045,6 +6059,70 @@ def optuna_load_best_params(
     return best_params
 
 
+def _optuna_best_params_payload(
+    namespace: OptunaNamespace,
+    params: dict[str, Any],
+    selection_metadata: dict[str, Any] | None,
+    objective_identity: str | None,
+) -> dict[str, Any]:
+    """Best-params document, including any selection or objective metadata."""
+    if namespace == _OPTUNA_NAMESPACES.label:
+        best_params: dict[str, Any] = {
+            "schema_version": _OPTUNA_LABEL_BEST_PARAMS_SCHEMA_VERSION,
+            "params": params,
+        }
+        if selection_metadata is not None:
+            best_params["selection_metadata"] = selection_metadata
+        return best_params
+    if objective_identity is not None:
+        return {"objective_identity": objective_identity, "params": params}
+    return params
+
+
+def _preserve_optuna_best_params_metadata(
+    write_file: Any,
+    existing_metadata: os.stat_result,
+) -> tuple[bool, PermissionError | None]:
+    """Mirror the previous file's uid/gid and mode, reporting a skipped chown.
+
+    Best-effort: a non-root process on a cross-uid bind mount lacks CAP_CHOWN;
+    the previous in-place write never chowned, so a failure must not abort the
+    save.
+    """
+    chown_error: PermissionError | None = None
+    temporary_metadata = os.fstat(write_file.fileno())
+    if (
+        temporary_metadata.st_uid != existing_metadata.st_uid
+        or temporary_metadata.st_gid != existing_metadata.st_gid
+    ):
+        try:
+            os.fchown(
+                write_file.fileno(),
+                existing_metadata.st_uid
+                if temporary_metadata.st_uid != existing_metadata.st_uid
+                else -1,
+                existing_metadata.st_gid
+                if temporary_metadata.st_gid != existing_metadata.st_gid
+                else -1,
+            )
+        except PermissionError as error:
+            chown_error = error
+    os.fchmod(
+        write_file.fileno(),
+        stat.S_IMODE(existing_metadata.st_mode),
+    )
+    return chown_error is not None, chown_error
+
+
+def _discard_optuna_temporary_best_params(temporary_path: Path) -> OSError | None:
+    """Remove a temporary best-params file, returning any cleanup error."""
+    try:
+        temporary_path.unlink(missing_ok=True)
+    except OSError as error:
+        return error
+    return None
+
+
 def optuna_save_best_params(
     base_path: Path,
     pair: str,
@@ -6057,20 +6135,9 @@ def optuna_save_best_params(
     best_params_path = _optuna_best_params_path(base_path, pair, namespace)
     temporary_path: Path | None = None
     try:
-        if namespace == _OPTUNA_NAMESPACES.label:
-            best_params: dict[str, Any] = {
-                "schema_version": _OPTUNA_LABEL_BEST_PARAMS_SCHEMA_VERSION,
-                "params": params,
-            }
-            if selection_metadata is not None:
-                best_params["selection_metadata"] = selection_metadata
-        elif objective_identity is not None:
-            best_params = {
-                "objective_identity": objective_identity,
-                "params": params,
-            }
-        else:
-            best_params = params
+        best_params = _optuna_best_params_payload(
+            namespace, params, selection_metadata, objective_identity
+        )
         with _locked_optuna_best_params(best_params_path, exclusive=True):
             _reject_optuna_best_params_symlink(best_params_path)
             try:
@@ -6090,34 +6157,14 @@ def optuna_save_best_params(
                 encoding="utf-8",
             ) as write_file:
                 if existing_metadata is not None:
-                    temporary_metadata = os.fstat(write_file.fileno())
-                    if (
-                        temporary_metadata.st_uid != existing_metadata.st_uid
-                        or temporary_metadata.st_gid != existing_metadata.st_gid
-                    ):
-                        # Best-effort: a non-root process on a cross-uid bind
-                        # mount lacks CAP_CHOWN; the previous in-place write
-                        # never chowned, so a failure must not abort the save.
-                        try:
-                            os.fchown(
-                                write_file.fileno(),
-                                existing_metadata.st_uid
-                                if temporary_metadata.st_uid != existing_metadata.st_uid
-                                else -1,
-                                existing_metadata.st_gid
-                                if temporary_metadata.st_gid != existing_metadata.st_gid
-                                else -1,
-                            )
-                        except PermissionError as chown_error:
-                            if logger is not None:
-                                logger.debug(
-                                    f"[{pair}] Optuna {namespace} best params "
-                                    f"ownership preservation skipped: {chown_error!r}"
-                                )
-                    os.fchmod(
-                        write_file.fileno(),
-                        stat.S_IMODE(existing_metadata.st_mode),
+                    skipped, chown_error = _preserve_optuna_best_params_metadata(
+                        write_file, existing_metadata
                     )
+                    if skipped and logger is not None:
+                        logger.debug(
+                            f"[{pair}] Optuna {namespace} best params "
+                            f"ownership preservation skipped: {chown_error!r}"
+                        )
                 json.dump(best_params, write_file, indent=4)
                 write_file.flush()
                 os.fsync(write_file.fileno())
@@ -6125,9 +6172,8 @@ def optuna_save_best_params(
             temporary_path = None
     except BaseException as error:
         if temporary_path is not None:
-            try:
-                temporary_path.unlink(missing_ok=True)
-            except OSError:
+            cleanup_error = _discard_optuna_temporary_best_params(temporary_path)
+            if cleanup_error is not None:
                 logger.exception(
                     f"[{pair}] Optuna {namespace} best params temporary file {temporary_path.name} cleanup failed"
                 )

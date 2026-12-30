@@ -3040,30 +3040,102 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         # Instance hooks can close over the original drawer and its mutable caches.
         return FreqaiDataDrawer.load_data(artifact_drawer, pair, dk)
 
+    def _deployment_regressor_class(self) -> Any | None:
+        """Regressor class required for the persisted deployment artifact."""
+        if self.regressor == _REGRESSOR_SPECS.xgboost.name:
+            from xgboost import XGBRegressor
+
+            return XGBRegressor
+        if self.regressor == _REGRESSOR_SPECS.lightgbm.name:
+            from lightgbm import LGBMRegressor
+
+            return LGBMRegressor
+        if self.regressor == _REGRESSOR_SPECS.catboost.name:
+            if (
+                self.model_training_parameters.get("task_type", _CATBOOST_TASK_TYPES[0])
+                == _CATBOOST_TASK_TYPES[1]  # "GPU"
+            ):
+                return None
+            from catboost import CatBoostRegressor
+
+            return CatBoostRegressor
+        return None
+
+    @staticmethod
+    def _deployment_artifact_is_stale(previous: Any, pair: str, as_of_ts: int | None) -> bool:
+        """True when the persisted artifact does not cover the requested cutoff.
+
+        The drawer timestamp can advance without saving a model. Bound the
+        actual artifact instead, before reading cached or persisted state.
+        """
+        name, separator, timestamp = previous.get("model_filename", "").rpartition("_")
+        return (
+            as_of_ts is None
+            or not previous.get("trained_timestamp")
+            or not separator
+            or name != f"cb_{pair.split('/')[0].lower()}"
+            or not timestamp.isdecimal()
+            or int(timestamp) >= as_of_ts
+        )
+
+    def _load_deployment_artifacts(
+        self,
+        dk: FreqaiDataKitchen,
+        pair: str,
+        model: Any,
+        cached: dict[str, Any] | None,
+    ) -> tuple[Any, Any, Any, Any]:
+        """Load the deployed model and its fitted pipelines from cache or files."""
+        if model is not None and cached is not None:
+            metadata = cached[METADATA]
+            feature_pipeline = cached[FEATURE_PIPELINE]
+            label_pipeline = cached[LABEL_PIPELINE]
+            return model, metadata, feature_pipeline, label_pipeline
+
+        # dk points to the current training window, not the deployed model's files.
+        previous = self.dd.pair_dict.get(pair, {})
+        previous_dk = copy.copy(dk)
+        previous_dk.data_path = Path(previous["data_path"])
+        previous_dk.model_filename = previous["model_filename"]
+        if self.live:
+            model = self.dd.load_data(pair, previous_dk)
+        else:
+            previous_dk.live = False
+            model = QuickAdapterRegressorV3._load_deployment_artifact(self.dd, pair, previous_dk)
+        metadata = previous_dk.data
+        feature_pipeline = previous_dk.feature_pipeline
+        label_pipeline = previous_dk.label_pipeline
+        return model, metadata, feature_pipeline, label_pipeline
+
+    @staticmethod
+    def _verify_deployment_pipelines(
+        dk: FreqaiDataKitchen,
+        metadata: dict[str, Any],
+        feature_pipeline: Pipeline,
+        label_pipeline: Pipeline,
+    ) -> None:
+        """Ensure the persisted coordinate system matches the configured columns."""
+        for name, expected, actual in (
+            ("features", dk.training_features_list, metadata["training_features_list"]),
+            ("labels", dk.label_list, metadata["label_list"]),
+            (
+                "feature pipeline inputs",
+                dk.training_features_list,
+                feature_pipeline.features_in,
+            ),
+            ("label pipeline inputs", dk.label_list, label_pipeline.features_in),
+        ):
+            if list(expected) != list(actual):
+                raise ValueError(f"persisted {name} differ in names or order")
+
     def _resolve_deployment_state(
         self, dk: FreqaiDataKitchen, pair: str, *, as_of_ts: int | None = None
     ) -> tuple[Any, Pipeline, Pipeline] | None:
         """Restore the deployed model with independent copies of its fitted pipelines."""
         if not self.continual_learning:
             return None
-        if self.regressor == _REGRESSOR_SPECS.xgboost.name:
-            from xgboost import XGBRegressor
-
-            model_class = XGBRegressor
-        elif self.regressor == _REGRESSOR_SPECS.lightgbm.name:
-            from lightgbm import LGBMRegressor
-
-            model_class = LGBMRegressor
-        elif self.regressor == _REGRESSOR_SPECS.catboost.name:
-            if (
-                self.model_training_parameters.get("task_type", _CATBOOST_TASK_TYPES[0])  # "CPU"
-                == _CATBOOST_TASK_TYPES[1]  # "GPU"
-            ):
-                return None
-            from catboost import CatBoostRegressor
-
-            model_class = CatBoostRegressor
-        else:
+        model_class = self._deployment_regressor_class()
+        if model_class is None:
             return None
 
         model = self.dd.model_dictionary.get(pair) if self.live else None
@@ -3076,40 +3148,15 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             return None
         if model is None and not previous.get("model_filename"):
             return None
-        if not self.live:
-            # The drawer timestamp can advance without saving a model. Bound the
-            # actual artifact instead, before reading cached or persisted state.
-            name, separator, timestamp = previous.get("model_filename", "").rpartition("_")
-            if (
-                as_of_ts is None
-                or not previous.get("trained_timestamp")
-                or not separator
-                or name != f"cb_{pair.split('/')[0].lower()}"
-                or not timestamp.isdecimal()
-                or int(timestamp) >= as_of_ts
-            ):
-                return None
+        if not self.live and QuickAdapterRegressorV3._deployment_artifact_is_stale(
+            previous, pair, as_of_ts
+        ):
+            return None
         try:
             cached = self.dd.meta_data_dictionary.get(pair) if self.live else None
-            if model is not None and cached is not None:
-                metadata = cached[METADATA]
-                feature_pipeline = cached[FEATURE_PIPELINE]
-                label_pipeline = cached[LABEL_PIPELINE]
-            else:
-                # dk points to the current training window, not the deployed model's files.
-                previous_dk = copy.copy(dk)
-                previous_dk.data_path = Path(previous["data_path"])
-                previous_dk.model_filename = previous["model_filename"]
-                if self.live:
-                    model = self.dd.load_data(pair, previous_dk)
-                else:
-                    previous_dk.live = False
-                    model = QuickAdapterRegressorV3._load_deployment_artifact(
-                        self.dd, pair, previous_dk
-                    )
-                metadata = previous_dk.data
-                feature_pipeline = previous_dk.feature_pipeline
-                label_pipeline = previous_dk.label_pipeline
+            model, metadata, feature_pipeline, label_pipeline = self._load_deployment_artifacts(
+                dk, pair, model, cached
+            )
             if (
                 metadata.get(self._DEPLOYMENT_COORDINATE_MARKER_KEY)
                 != self._DEPLOYMENT_COORDINATE_GENERATION
@@ -3119,18 +3166,9 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                 )
             if not isinstance(model, model_class):
                 raise ValueError("persisted regressor type differs from the configured regressor")
-            for name, expected, actual in (
-                ("features", dk.training_features_list, metadata["training_features_list"]),
-                ("labels", dk.label_list, metadata["label_list"]),
-                (
-                    "feature pipeline inputs",
-                    dk.training_features_list,
-                    feature_pipeline.features_in,
-                ),
-                ("label pipeline inputs", dk.label_list, label_pipeline.features_in),
-            ):
-                if list(expected) != list(actual):
-                    raise ValueError(f"persisted {name} differ in names or order")
+            QuickAdapterRegressorV3._verify_deployment_pipelines(
+                dk, metadata, feature_pipeline, label_pipeline
+            )
             state = model, copy.deepcopy(feature_pipeline), copy.deepcopy(label_pipeline)
         except Exception as exc:
             raise DependencyException(
