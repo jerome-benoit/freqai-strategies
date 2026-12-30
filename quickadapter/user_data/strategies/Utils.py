@@ -6108,9 +6108,7 @@ def _reduce_parameter_ranges(
             log_scaled_params,
             model_training_best_parameters,
         )
-        if center_value is None:
-            continue
-        if param in log_scaled_params and center_value <= 0:
+        if center_value is None or (param in log_scaled_params and center_value <= 0):
             continue
         new_min, new_max = _reduced_bounds(
             param,

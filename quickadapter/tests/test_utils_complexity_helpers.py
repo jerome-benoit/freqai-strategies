@@ -4,10 +4,12 @@ Each test pins one guard, boundary, or regime so the extracted helpers stay
 covered without leaning on the higher-level integration paths.
 """
 
+import functools
 import math
 import unittest
 
 import numpy as np
+import optuna
 import Utils
 
 
@@ -248,6 +250,114 @@ class TestOptunaRangeHelpers(unittest.TestCase):
                 Utils._kth_neighbor_distance(position, positions, index, 4, 3),
                 expected,
             )
+
+
+def _record_suggested_parameters(
+    trial: optuna.trial.Trial,
+    regressor: str,
+    sink: list[dict],
+    best_parameters: dict,
+    space_reduction: bool,
+) -> int:
+    """Suggest one trial's parameters and store the resulting mapping."""
+    sink.append(
+        Utils.get_optuna_study_model_parameters(
+            trial,
+            regressor,
+            best_parameters,
+            {},
+            space_reduction=space_reduction,
+            space_fraction=0.5,
+        )
+    )
+    return len(sink[-1])
+
+
+class TestOptunaStudyParameters(unittest.TestCase):
+    def test_every_regressor_suggests_a_parameter_set(self) -> None:
+        for regressor in Utils.REGRESSORS:
+            with self.subTest(regressor=regressor):
+                study = optuna.create_study()
+                captured: list[dict] = []
+                study.optimize(
+                    functools.partial(
+                        _record_suggested_parameters,
+                        regressor=regressor,
+                        sink=captured,
+                        best_parameters={},
+                        space_reduction=False,
+                    ),
+                    n_trials=1,
+                )
+                self.assertGreater(len(captured[0]), 0)
+
+    def test_space_reduction_uses_the_best_parameters(self) -> None:
+        study = optuna.create_study()
+        captured: list[dict] = []
+        study.optimize(
+            functools.partial(
+                _record_suggested_parameters,
+                regressor="xgboost",
+                sink=captured,
+                best_parameters={"n_estimators": 120, "learning_rate": 0.02, "max_depth": 4},
+                space_reduction=True,
+            ),
+            n_trials=1,
+        )
+        self.assertGreater(len(captured[0]), 5)
+        self.assertIn("n_estimators", captured[0])
+
+    def test_reduction_short_circuits_and_skips_inverted_ranges(self) -> None:
+        defaults = {"depth": (3.0, 10.0)}
+        self.assertEqual(
+            Utils._reduce_parameter_ranges(
+                defaults,
+                set(),
+                space_reduction=True,
+                model_training_best_parameters={},
+                space_fraction=0.5,
+            ),
+            defaults,
+        )
+        self.assertEqual(
+            Utils._reduce_parameter_ranges(
+                defaults,
+                set(),
+                space_reduction=True,
+                model_training_best_parameters={"depth": 100.0},
+                space_fraction=1.0,
+            ),
+            defaults,
+        )
+
+
+class TestCollapseLogging(unittest.TestCase):
+    def test_non_finite_rescale_factor_reports_and_falls_back(self) -> None:
+        logger = RecordingLogger()
+        result = Utils.sanitize_and_renormalize(
+            np.array([5e-324]), logger=logger, context="overflow"
+        )
+        np.testing.assert_array_equal(result, np.array([1.0]))
+        self.assertTrue(any("Rescale factor non-finite" in message for message in logger.warnings))
+
+    def test_non_finite_total_skips_rescale_and_falls_back(self) -> None:
+        logger = RecordingLogger()
+        result = Utils.sanitize_and_renormalize(
+            np.array([1e308, 1e308]), logger=logger, context="overflow-total"
+        )
+        np.testing.assert_array_equal(result, np.ones(2))
+        self.assertTrue(any("Weights collapsed" in message for message in logger.warnings))
+
+    def test_collapsed_weights_report_before_ignoring_the_mask(self) -> None:
+        logger = RecordingLogger()
+        result = Utils.sanitize_and_renormalize(
+            np.array([0.0, 0.0]),
+            np.array([True, True]),
+            logger=logger,
+            context="collapse",
+        )
+        np.testing.assert_array_equal(result, np.ones(2))
+        self.assertTrue(any("Weights collapsed" in message for message in logger.warnings))
 
 
 if __name__ == "__main__":
