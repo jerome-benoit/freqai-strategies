@@ -1187,5 +1187,48 @@ class JournalCorruptionRetryTest(QaTestCase):
             self.assertIn("corrupt", quarantined[0].read_text())
 
 
+class StudyArgumentAndStorageEdges(unittest.TestCase):
+    def test_direction_arguments_are_validated(self):
+        self.assertFalse(
+            QuickAdapterRegressorV3._validate_study_directions(
+                None, [optuna.study.StudyDirection.MINIMIZE, optuna.study.StudyDirection.MAXIMIZE]
+            )
+        )
+        self.assertTrue(
+            QuickAdapterRegressorV3._validate_study_directions(
+                optuna.study.StudyDirection.MINIMIZE, None
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "Cannot specify both"):
+            QuickAdapterRegressorV3._validate_study_directions(
+                optuna.study.StudyDirection.MINIMIZE,
+                [optuna.study.StudyDirection.MINIMIZE, optuna.study.StudyDirection.MAXIMIZE],
+            )
+        with self.assertRaisesRegex(ValueError, "at least 2 objectives"):
+            QuickAdapterRegressorV3._validate_study_directions(None, None)
+        with self.assertRaisesRegex(ValueError, "at least 2 objectives"):
+            QuickAdapterRegressorV3._validate_study_directions(
+                None, [optuna.study.StudyDirection.MINIMIZE]
+            )
+
+    def test_storage_failure_logs_exception_and_returns_none(self):
+        with temporary_directory() as temp:
+            model = regressor(temp)
+            with (
+                mock.patch.object(
+                    QuickAdapterRegressorV3,
+                    "optuna_create_storage",
+                    side_effect=ValueError("boom"),
+                ),
+                self.assertLogs(LOGGER, level="ERROR") as logs,
+            ):
+                self.assertIsNone(
+                    model.optuna_create_study(
+                        PAIR, "label", direction=optuna.study.StudyDirection.MINIMIZE
+                    )
+                )
+            self.assertTrue(any("storage creation failed" in message for message in logs.output))
+
+
 if __name__ == "__main__":
     unittest.main()

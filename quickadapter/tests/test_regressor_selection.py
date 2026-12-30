@@ -2221,5 +2221,32 @@ class ZeroWeightDistanceFallbackTest(QaTestCase):
         np.testing.assert_allclose(distances, expected, rtol=1e-12, atol=1e-12)
 
 
+class SelectionHelperEdges(unittest.TestCase):
+    def test_selection_matrix_validation_messages(self):
+        with self.assertRaisesRegex(ValueError, "must be 2-dimensional"):
+            QuickAdapterRegressorV3._validate_selection_matrix(np.ones(3))
+        with self.assertRaisesRegex(ValueError, "at least one sample"):
+            QuickAdapterRegressorV3._validate_selection_matrix(np.zeros((0, 2)))
+        with self.assertRaisesRegex(ValueError, "only finite values"):
+            QuickAdapterRegressorV3._validate_selection_matrix(np.array([[1.0, np.nan]]))
+        n_samples, n_objectives = QuickAdapterRegressorV3._validate_selection_matrix(
+            np.ones((2, 3))
+        )
+        self.assertEqual((n_samples, n_objectives), (2, 3))
+
+    def test_cluster_positive_filter_drops_zero_columns(self):
+        matrix = np.array([[1.0, 2.0], [3.0, 4.0]])
+        filtered_matrix, filtered_weights = (
+            QuickAdapterRegressorV3._filter_cluster_positive_weights(matrix, np.array([1.0, 0.0]))
+        )
+        self.assertEqual(filtered_matrix.tolist(), [[1.0], [3.0]])
+        self.assertEqual(filtered_weights.tolist(), [1.0])
+        same_matrix, same_weights = QuickAdapterRegressorV3._filter_cluster_positive_weights(
+            matrix, np.array([1.0, 2.0])
+        )
+        self.assertEqual(same_matrix.tolist(), matrix.tolist())
+        self.assertEqual(same_weights.tolist(), [1.0, 2.0])
+
+
 if __name__ == "__main__":
     unittest.main()
