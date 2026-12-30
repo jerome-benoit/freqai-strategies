@@ -3726,6 +3726,110 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
 
         return dd
 
+    @staticmethod
+    def _validate_timeseries_split_options(
+        feat_dict: dict[str, Any],
+        causal_mode: bool,
+        data_split_parameters: dict[str, Any],
+    ) -> None:
+        """Reject split options that break chronological ordering."""
+        if feat_dict.get("shuffle_after_split", False):
+            raise ValueError(
+                "feature_parameters.shuffle_after_split=True is incompatible "
+                "with data_split_parameters.method='timeseries_split': "
+                "chronological split must preserve temporal ordering"
+            )
+        if causal_mode and data_split_parameters.get("shuffle", False):
+            raise ValueError(
+                "feature_parameters.causal_mode=True is incompatible with "
+                "data_split_parameters.shuffle=True"
+            )
+        if causal_mode and feat_dict.get("reverse_train_test_order", False):
+            raise ValueError(
+                "feature_parameters.causal_mode=True is incompatible with "
+                "feature_parameters.reverse_train_test_order=True"
+            )
+
+    @staticmethod
+    def _coerce_timeseries_split_inputs(
+        data_split_parameters: dict[str, Any],
+    ) -> tuple[int, Any, int, int | None]:
+        """Coerce n_splits, gap and max_train_size, returning the raw gap too."""
+        n_splits = QuickAdapterRegressorV3._coerce_int(
+            data_split_parameters.get(
+                "n_splits", QuickAdapterRegressorV3.TIMESERIES_N_SPLITS_DEFAULT
+            ),
+            "n_splits",
+            minimum=2,
+        )
+        raw_gap = data_split_parameters.get("gap")
+        gap = QuickAdapterRegressorV3._coerce_int(
+            raw_gap if raw_gap is not None else QuickAdapterRegressorV3.TIMESERIES_GAP_DEFAULT,
+            "gap",
+            minimum=0,
+        )
+        max_train_size = QuickAdapterRegressorV3._coerce_optional_int(
+            data_split_parameters.get(
+                "max_train_size",
+                QuickAdapterRegressorV3.TIMESERIES_MAX_TRAIN_SIZE_DEFAULT,
+            ),
+            "max_train_size",
+            minimum=1,
+        )
+        return n_splits, raw_gap, gap, max_train_size
+
+    @staticmethod
+    def _coerce_timeseries_test_size(test_size: Any, n_samples: int) -> Any:
+        """Resolve the optional test_size into a row count, rejecting invalid values."""
+        if test_size is None:
+            return None
+        invalid = (
+            f"Invalid data_split_parameters.test_size value {test_size!r}: "
+            f"must be float in (0, 1) as fraction, int >= 1 as count, or None"
+        )
+        if isinstance(test_size, bool):
+            raise ValueError(invalid)
+        if isinstance(test_size, int):
+            if test_size < 1:
+                raise ValueError(invalid)
+            return test_size
+        if isinstance(test_size, float):
+            if test_size <= 0:
+                raise ValueError(invalid)
+            computed = int(n_samples * test_size)
+            if computed < 1:
+                raise ValueError(
+                    f"Computed test_size ({computed}) is too small. "
+                    f"Increase test_size or provide more data."
+                )
+            if computed >= n_samples:
+                raise ValueError(invalid)
+            return computed
+        raise ValueError(invalid)
+
+    @staticmethod
+    def _reverse_timeseries_order(
+        train_features: Any,
+        test_features: Any,
+        train_labels: Any,
+        test_labels: Any,
+        train_base_weights: Any,
+        test_base_weights: Any,
+        train_label_weights: Any,
+        test_label_weights: Any,
+    ) -> tuple[Any, ...]:
+        """Swap the train and test sides of a chronological split."""
+        return (
+            test_features,
+            train_features,
+            test_labels,
+            train_labels,
+            test_base_weights,
+            train_base_weights,
+            test_label_weights,
+            train_label_weights,
+        )
+
     def _make_timeseries_split_datasets(
         self,
         filtered_dataframe: pd.DataFrame,
@@ -3744,64 +3848,15 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         """
         feat_dict = self.ft_params
         causal_mode = self._causal_mode
-        if feat_dict.get("shuffle_after_split", False):
-            raise ValueError(
-                "feature_parameters.shuffle_after_split=True is incompatible "
-                "with data_split_parameters.method='timeseries_split': "
-                "chronological split must preserve temporal ordering"
-            )
-        if causal_mode and self.data_split_parameters.get("shuffle", False):
-            raise ValueError(
-                "feature_parameters.causal_mode=True is incompatible with "
-                "data_split_parameters.shuffle=True"
-            )
-        if causal_mode and feat_dict.get("reverse_train_test_order", False):
-            raise ValueError(
-                "feature_parameters.causal_mode=True is incompatible with "
-                "feature_parameters.reverse_train_test_order=True"
-            )
-        n_splits = QuickAdapterRegressorV3._coerce_int(
-            self.data_split_parameters.get(
-                "n_splits", QuickAdapterRegressorV3.TIMESERIES_N_SPLITS_DEFAULT
-            ),
-            "n_splits",
-            minimum=2,
+        QuickAdapterRegressorV3._validate_timeseries_split_options(
+            feat_dict, causal_mode, self.data_split_parameters
         )
-        raw_gap = self.data_split_parameters.get("gap", None)
-        gap = QuickAdapterRegressorV3._coerce_int(
-            raw_gap if raw_gap is not None else QuickAdapterRegressorV3.TIMESERIES_GAP_DEFAULT,
-            "gap",
-            minimum=0,
+        n_splits, raw_gap, gap, max_train_size = (
+            QuickAdapterRegressorV3._coerce_timeseries_split_inputs(self.data_split_parameters)
         )
-        max_train_size = QuickAdapterRegressorV3._coerce_optional_int(
-            self.data_split_parameters.get(
-                "max_train_size",
-                QuickAdapterRegressorV3.TIMESERIES_MAX_TRAIN_SIZE_DEFAULT,
-            ),
-            "max_train_size",
-            minimum=1,
+        test_size = QuickAdapterRegressorV3._coerce_timeseries_test_size(
+            self.data_split_parameters.get("test_size", None), len(filtered_dataframe)
         )
-
-        test_size = self.data_split_parameters.get("test_size", None)
-        if test_size is not None:
-            if (
-                not isinstance(test_size, bool)
-                and isinstance(test_size, float)
-                and 0 < test_size < 1
-            ):
-                test_size = int(len(filtered_dataframe) * test_size)
-            elif not (
-                not isinstance(test_size, bool) and isinstance(test_size, int) and test_size >= 1
-            ):
-                raise ValueError(
-                    f"Invalid data_split_parameters.test_size value {test_size!r}: "
-                    f"must be float in (0, 1) as fraction, int >= 1 as count, or None"
-                )
-            if test_size < 1:
-                raise ValueError(
-                    f"Computed test_size ({test_size}) is too small. "
-                    f"Increase test_size or provide more data."
-                )
 
         if causal_mode:
             label_horizon_candles = self._label_horizon_candles(dk.pair)
@@ -3880,15 +3935,24 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                 _log_known_at_none_once(dk.pair, "timeseries_split causal guard")
 
         if feat_dict.get("reverse_train_test_order", False):
-            train_features, test_features = test_features, train_features
-            train_labels, test_labels = test_labels, train_labels
-            train_base_weights, test_base_weights = (
-                test_base_weights,
+            (
+                train_features,
+                test_features,
+                train_labels,
+                test_labels,
                 train_base_weights,
-            )
-            train_label_weights, test_label_weights = (
-                test_label_weights,
+                test_base_weights,
                 train_label_weights,
+                test_label_weights,
+            ) = QuickAdapterRegressorV3._reverse_timeseries_order(
+                train_features,
+                test_features,
+                train_labels,
+                test_labels,
+                train_base_weights,
+                test_base_weights,
+                train_label_weights,
+                test_label_weights,
             )
 
         train_weights = QuickAdapterRegressorV3._compose_train_weights_with_support(
@@ -5638,6 +5702,71 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
 
         return QuickAdapterRegressorV3._select_best_trial_by_distance(best_trials, trial_distances)
 
+    @staticmethod
+    def _optuna_objective_kind(
+        direction: optuna.study.StudyDirection | None,
+        directions: list[optuna.study.StudyDirection] | None,
+    ) -> tuple[bool, str]:
+        """Resolve the objective mode, rejecting contradictory arguments."""
+        if direction is not None and directions is not None:
+            raise ValueError(
+                "Cannot specify both 'direction' and 'directions'. Use one or the other"
+            )
+        is_study_single_objective = direction is not None and directions is None
+        if not is_study_single_objective and isinstance(directions, list) and len(directions) < 2:
+            raise ValueError("Multi-objective study must have at least 2 objectives specified")
+        return is_study_single_objective, "single" if is_study_single_objective else "multi"
+
+    def _optuna_single_objective_results(
+        self, pair: str, namespace: OptunaNamespace, study: optuna.study.Study
+    ) -> dict[str, Any] | None:
+        """Persist and collect single-objective best results, or None."""
+        if not QuickAdapterRegressorV3.optuna_study_has_best_trial(study):
+            return None
+        self.set_optuna_value(pair, namespace, study.best_value)
+        self.set_optuna_params(pair, namespace, study.best_params)
+        return {
+            "value": self.get_optuna_value(pair, namespace),
+            **self.get_optuna_params(pair, namespace),
+        }
+
+    def _optuna_multi_objective_results(
+        self, pair: str, namespace: OptunaNamespace, study: optuna.study.Study
+    ) -> tuple[dict[str, Any] | None, str, Exception | None]:
+        """Persist and collect multi-objective best results.
+
+        Returns the best results, the metric log suffix and any selection
+        error so the caller keeps its exception log record in place.
+        """
+        try:
+            best_trial = self._get_multi_objective_study_best_trial(namespace, study)
+        except Exception as error:
+            return None, "", error
+        if not best_trial:
+            return None, "", None
+        self.set_optuna_values(pair, namespace, best_trial.values)
+        self.set_optuna_params(pair, namespace, best_trial.params)
+        study_best_results = {
+            "values": self.get_optuna_values(pair, namespace),
+            **self.get_optuna_params(pair, namespace),
+        }
+        label_config = self._resolve_label_method_config(
+            self.ft_params.get("label_method", QuickAdapterRegressorV3.LABEL_METHOD_DEFAULT)
+        )
+        return (
+            study_best_results,
+            f" ({format_dict(label_config, style=_FORMAT_STYLE_PARAMS)})",
+            None,
+        )
+
+    def _optuna_selection_is_persistable(
+        self, pair: str, namespace: OptunaNamespace, study: optuna.study.Study
+    ) -> bool:
+        """True when the persisted study selection schema can be reused."""
+        if namespace != _OPTUNA_NAMESPACES.label:
+            return True
+        return study.user_attrs.get("selection_metadata") == self._optuna_label_selection_metadata()
+
     def optuna_optimize(
         self,
         pair: str,
@@ -5646,14 +5775,9 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         direction: optuna.study.StudyDirection | None = None,
         directions: list[optuna.study.StudyDirection] | None = None,
     ) -> optuna.study.Study | None:
-        if direction is not None and directions is not None:
-            raise ValueError(
-                "Cannot specify both 'direction' and 'directions'. Use one or the other"
-            )
-        is_study_single_objective = direction is not None and directions is None
-        if not is_study_single_objective and isinstance(directions, list) and len(directions) < 2:
-            raise ValueError("Multi-objective study must have at least 2 objectives specified")
-
+        is_study_single_objective, objective_type = QuickAdapterRegressorV3._optuna_objective_kind(
+            direction, directions
+        )
         study = self.optuna_create_study(
             pair=pair,
             namespace=namespace,
@@ -5666,7 +5790,6 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         if self._optuna_config.get("warm_start"):
             self.optuna_enqueue_previous_best_params(pair, namespace, study)
 
-        objective_type = "single" if is_study_single_objective else "multi"
         logger.info(f"[{pair}] Optuna {namespace} {objective_type} objective hyperopt started")
         start_time = time.time()
         try:
@@ -5686,41 +5809,23 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
 
         time_spent = time.time() - start_time
         if is_study_single_objective:
-            if not QuickAdapterRegressorV3.optuna_study_has_best_trial(study):
-                logger.error(
-                    f"[{pair}] Optuna {namespace} {objective_type} objective hyperopt failed ({time_spent:.2f} secs): no study best trial found"
-                )
-                return
-            self.set_optuna_value(pair, namespace, study.best_value)
-            self.set_optuna_params(pair, namespace, study.best_params)
-            study_best_results = {
-                "value": self.get_optuna_value(pair, namespace),
-                **self.get_optuna_params(pair, namespace),
-            }
+            study_best_results = self._optuna_single_objective_results(pair, namespace, study)
             metric_log_msg = ""
         else:
-            try:
-                best_trial = self._get_multi_objective_study_best_trial(namespace, study)
-            except Exception:
+            study_best_results, metric_log_msg, selection_error = (
+                self._optuna_multi_objective_results(pair, namespace, study)
+            )
+            if selection_error is not None:
                 logger.exception(
-                    f"[{pair}] Optuna {namespace} {objective_type} objective hyperopt failed ({time_spent:.2f} secs)"
-                )
-                best_trial = None
-            if not best_trial:
-                logger.error(
-                    f"[{pair}] Optuna {namespace} {objective_type} objective hyperopt failed ({time_spent:.2f} secs): no study best trial found"
+                    f"[{pair}] Optuna {namespace} {objective_type} objective hyperopt failed ({time_spent:.2f} secs)",
+                    exc_info=selection_error,
                 )
                 return
-            self.set_optuna_values(pair, namespace, best_trial.values)
-            self.set_optuna_params(pair, namespace, best_trial.params)
-            study_best_results = {
-                "values": self.get_optuna_values(pair, namespace),
-                **self.get_optuna_params(pair, namespace),
-            }
-            label_config = self._resolve_label_method_config(
-                self.ft_params.get("label_method", QuickAdapterRegressorV3.LABEL_METHOD_DEFAULT)
+        if study_best_results is None:
+            logger.error(
+                f"[{pair}] Optuna {namespace} {objective_type} objective hyperopt failed ({time_spent:.2f} secs): no study best trial found"
             )
-            metric_log_msg = f" ({format_dict(label_config, style=_FORMAT_STYLE_PARAMS)})"
+            return
         logger.info(
             f"[{pair}] Optuna {namespace} {objective_type} objective hyperopt completed"
             f"{metric_log_msg} ({time_spent:.2f} secs)"
@@ -5734,11 +5839,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                 f"[{pair}] Optuna {namespace} {objective_type} objective hyperopt best params found has invalid optimization target value(s)"
             )
         if self.live:
-            if (
-                namespace == _OPTUNA_NAMESPACES.label
-                and study.user_attrs.get("selection_metadata")
-                != self._optuna_label_selection_metadata()
-            ):
+            if not self._optuna_selection_is_persistable(pair, namespace, study):
                 logger.warning(
                     f"[{pair}] Optuna {namespace} best params not persisted: "
                     "the preserved study selection schema is incompatible"
