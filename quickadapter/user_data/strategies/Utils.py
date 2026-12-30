@@ -3671,6 +3671,161 @@ def _compute_knn_pivot_sigma_availability(
     return availability
 
 
+def _validate_pivot_mask(
+    mask: Sequence[bool] | NDArray[np.bool_] | None,
+    name: str,
+    raw_idx: NDArray[np.int64],
+) -> NDArray[np.bool_]:
+    if mask is None:
+        return np.zeros(raw_idx.size, dtype=bool)
+    arr = np.asarray(mask)
+    if arr.shape != raw_idx.shape:
+        raise ValueError(f"Invalid {name} shape {arr.shape}: must be {raw_idx.shape}")
+    if arr.dtype != np.bool_:
+        raise ValueError(f"Invalid {name} dtype {arr.dtype}: must be bool")
+    return arr
+
+
+def _sanitize_pivot_masks(
+    imputation_dependency_mask: Sequence[bool] | NDArray[np.bool_] | None,
+    imputation_leading_stable_mask: Sequence[bool] | NDArray[np.bool_] | None,
+    raw_idx: NDArray[np.int64],
+) -> tuple[NDArray[np.bool_], NDArray[np.bool_]]:
+    """Validate both imputation pivot masks against the requested indices."""
+    return (
+        _validate_pivot_mask(imputation_dependency_mask, "imputation_dependency_mask", raw_idx),
+        _validate_pivot_mask(
+            imputation_leading_stable_mask, "imputation_leading_stable_mask", raw_idx
+        ),
+    )
+
+
+def _rolling_pivot_base(
+    known_at_positions: NDArray[np.int64], fill_radius: int, n: int
+) -> NDArray[np.int64]:
+    """Widen each row's availability to its Gaussian fill window."""
+    return (
+        pd.Series(known_at_positions)
+        .rolling(window=2 * min(fill_radius, n - 1) + 1, center=True, min_periods=1)
+        .max()
+        .to_numpy(dtype=np.int64)
+    )
+
+
+def _pivot_weight_availability(
+    idx: NDArray[np.int64], known_at_positions: NDArray[np.int64], n: int
+) -> NDArray[np.int64]:
+    """Map every pivot to the next pivot's confirmation, terminal pivot to ``n``."""
+    weight_availability = np.empty(idx.size, dtype=np.int64)
+    weight_availability[:-1] = known_at_positions[idx[1:]]
+    weight_availability[-1] = n
+    return weight_availability
+
+
+def _adaptive_band_settings(label_weighting: dict[str, Any], fill_radius: int) -> tuple[bool, bool]:
+    """Report whether adaptive-kNN bands and pure uniform-Gaussian pivots apply."""
+    adaptive_knn = (
+        fill_radius > 0
+        and label_weighting["fill_bandwidth"] == FILL_BANDWIDTHS[1]  # "knn"
+        and float(label_weighting["fill_sigma_min_candles"])
+        < float(label_weighting["fill_sigma_candles"])
+    )
+    uniform_gaussian = (
+        label_weighting["strategy"] == WEIGHT_STRATEGIES[1]  # "uniform"
+        and label_weighting["fill_method"] == FILL_METHODS[2]  # "gaussian"
+    )
+    return adaptive_knn, uniform_gaussian
+
+
+def _leading_stable_release(
+    leading_stable_mask: NDArray[np.bool_],
+    order: NDArray[np.intp],
+    idx_size: int,
+    stable_release_index: int,
+    weight_availability: NDArray[np.int64],
+) -> int | None:
+    """Return the release index when leading-stable pivots form an identity prefix."""
+    if not (
+        leading_stable_mask.any()
+        and idx_size == weight_availability.size
+        and np.array_equal(order, np.arange(idx_size))
+        and 0 <= stable_release_index < weight_availability.size
+    ):
+        return None
+    # Prefix max (not weight_availability[stable_release_index]) stays
+    # leak-free if availability is non-monotone, at worst deferring
+    # later; guarded to identity order (contiguous prefix run).
+    return int(np.max(weight_availability[: stable_release_index + 1]))
+
+
+def _pivot_availability_with_dependencies(
+    idx: NDArray[np.int64],
+    known_at_positions: NDArray[np.int64],
+    band_weight_availability: NDArray[np.int64],
+    weight_availability: NDArray[np.int64],
+    dependency_mask: NDArray[np.bool_],
+    leading_stable_mask: NDArray[np.bool_],
+    sigma_availability: NDArray[np.int64] | None,
+    order: NDArray[np.intp],
+    raw_idx_size: int,
+    stable_release_index: int,
+    n: int,
+) -> NDArray[np.int64]:
+    """Fold sigma and imputation dependencies into each pivot's availability."""
+    avail_pivot = band_weight_availability.copy()
+    if sigma_availability is not None:
+        np.maximum(avail_pivot, sigma_availability, out=avail_pivot)
+    avail_pivot[dependency_mask] = n
+    release = _leading_stable_release(
+        leading_stable_mask, order, raw_idx_size, stable_release_index, weight_availability
+    )
+    if release is not None:
+        avail_pivot[leading_stable_mask] = release
+    return avail_pivot
+
+
+def _apply_gaussian_bands(
+    base: NDArray[np.int64],
+    idx: NDArray[np.int64],
+    avail_pivot: NDArray[np.int64],
+    band_weight_availability: NDArray[np.int64],
+    dependency_mask: NDArray[np.bool_],
+    leading_stable_mask: NDArray[np.bool_],
+    fill_radius: int,
+    n: int,
+) -> None:
+    """Spread each pivot's Gaussian band over its causal radius in-place."""
+    if fill_radius <= 0:
+        return
+    for (
+        pivot_pos,
+        pivot_avail,
+        weight_avail,
+        pivot_dependency,
+        pivot_leading,
+    ) in zip(
+        idx.tolist(),
+        avail_pivot.tolist(),
+        band_weight_availability.tolist(),
+        dependency_mask.tolist(),
+        leading_stable_mask.tolist(),
+        strict=False,
+    ):
+        # A leading-run pivot imputes to 0.0 (zero bump): its own row is
+        # released above; it spreads no band.
+        if pivot_leading:
+            continue
+        # Skip pivots whose band weight never resolves in-frame
+        # (weight_avail == n): their Gaussian bump is zero. Exception: an
+        # imputation-dependent pivot keeps the non-zero legacy default for
+        # an all-non-finite metric, so its band must defer to n.
+        if weight_avail >= n and not pivot_dependency:
+            continue
+        lo = max(0, pivot_pos - fill_radius)
+        hi = min(n, pivot_pos + fill_radius + 1)
+        np.maximum(base[lo:hi], pivot_avail, out=base[lo:hi])
+
+
 def compute_label_weight_known_at_lookahead(
     known_at_lookahead: pd.Series,
     indices: Sequence[int] | NDArray[np.integer],
@@ -3723,23 +3878,8 @@ def compute_label_weight_known_at_lookahead(
     known_at_positions = positions + known_at_lookahead_values
     raw_idx = np.asarray(indices, dtype=int)
 
-    def _validate_pivot_mask(
-        mask: Sequence[bool] | NDArray[np.bool_] | None, name: str
-    ) -> NDArray[np.bool_]:
-        if mask is None:
-            return np.zeros(raw_idx.size, dtype=bool)
-        arr = np.asarray(mask)
-        if arr.shape != raw_idx.shape:
-            raise ValueError(f"Invalid {name} shape {arr.shape}: must be {raw_idx.shape}")
-        if arr.dtype != np.bool_:
-            raise ValueError(f"Invalid {name} dtype {arr.dtype}: must be bool")
-        return arr
-
-    raw_dependency_mask = _validate_pivot_mask(
-        imputation_dependency_mask, "imputation_dependency_mask"
-    )
-    raw_leading_stable_mask = _validate_pivot_mask(
-        imputation_leading_stable_mask, "imputation_leading_stable_mask"
+    raw_dependency_mask, raw_leading_stable_mask = _sanitize_pivot_masks(
+        imputation_dependency_mask, imputation_leading_stable_mask, raw_idx
     )
     valid_mask = (raw_idx >= 0) & (raw_idx < n)
     idx = raw_idx[valid_mask]
@@ -3748,35 +3888,19 @@ def compute_label_weight_known_at_lookahead(
     dependency_mask = raw_dependency_mask[valid_mask][order]
     leading_stable_mask = raw_leading_stable_mask[valid_mask][order]
     base = known_at_positions.copy()
-    if idx.size and fill_radius > 0:
-        base = (
-            pd.Series(known_at_positions)
-            .rolling(window=2 * min(fill_radius, n - 1) + 1, center=True, min_periods=1)
-            .max()
-            .to_numpy(dtype=np.int64)
-        )
     if idx.size:
-        weight_availability = np.empty(idx.size, dtype=np.int64)
-        weight_availability[:-1] = known_at_positions[idx[1:]]
-        weight_availability[-1] = n
+        if fill_radius > 0:
+            base = _rolling_pivot_base(known_at_positions, fill_radius, n)
+        weight_availability = _pivot_weight_availability(idx, known_at_positions, n)
         label_weighting = {
             **DEFAULTS_LABEL_WEIGHTING,
             **(weighting_config or {}),
         }
-        adaptive_knn = (
-            fill_radius > 0
-            and label_weighting["fill_bandwidth"] == FILL_BANDWIDTHS[1]  # "knn"
-            and float(label_weighting["fill_sigma_min_candles"])
-            < float(label_weighting["fill_sigma_candles"])
-        )
-        uniform_gaussian = (
-            label_weighting["strategy"] == WEIGHT_STRATEGIES[1]  # "uniform"
-            and label_weighting["fill_method"] == FILL_METHODS[2]  # "gaussian"
-        )
+        adaptive_knn, uniform_gaussian = _adaptive_band_settings(label_weighting, fill_radius)
         band_weight_availability = (
             known_at_positions[idx].copy() if uniform_gaussian else weight_availability
         )
-        avail_pivot = band_weight_availability.copy()
+        sigma_availability = None
         if adaptive_knn:
             sigma_availability = _compute_knn_pivot_sigma_availability(
                 idx,
@@ -3787,48 +3911,30 @@ def compute_label_weight_known_at_lookahead(
                 label_weighting["fill_sigma_candles"],
                 n,
             )
-            np.maximum(avail_pivot, sigma_availability, out=avail_pivot)
-        avail_pivot[dependency_mask] = n
-        if (
-            leading_stable_mask.any()
-            and idx.size == raw_idx.size
-            and np.array_equal(order, np.arange(idx.size))
-            and 0 <= imputation_stable_release_index < weight_availability.size
-        ):
-            # Prefix max (not weight_availability[stable_release_index]) stays
-            # leak-free if availability is non-monotone, at worst deferring
-            # later; guarded to identity order (contiguous prefix run).
-            release = int(np.max(weight_availability[: imputation_stable_release_index + 1]))
-            avail_pivot[leading_stable_mask] = release
+        avail_pivot = _pivot_availability_with_dependencies(
+            idx,
+            known_at_positions,
+            band_weight_availability,
+            weight_availability,
+            dependency_mask,
+            leading_stable_mask,
+            sigma_availability,
+            order,
+            raw_idx.size,
+            imputation_stable_release_index,
+            n,
+        )
         base[idx] = np.maximum(base[idx], avail_pivot)
-        if fill_radius > 0:
-            for (
-                pivot_pos,
-                pivot_avail,
-                weight_avail,
-                pivot_dependency,
-                pivot_leading,
-            ) in zip(
-                idx.tolist(),
-                avail_pivot.tolist(),
-                band_weight_availability.tolist(),
-                dependency_mask.tolist(),
-                leading_stable_mask.tolist(),
-                strict=False,
-            ):
-                # A leading-run pivot imputes to 0.0 (zero bump): its own row is
-                # released above; it spreads no band.
-                if pivot_leading:
-                    continue
-                # Skip pivots whose band weight never resolves in-frame
-                # (weight_avail == n): their Gaussian bump is zero. Exception: an
-                # imputation-dependent pivot keeps the non-zero legacy default for
-                # an all-non-finite metric, so its band must defer to n.
-                if weight_avail >= n and not pivot_dependency:
-                    continue
-                lo = max(0, pivot_pos - fill_radius)
-                hi = min(n, pivot_pos + fill_radius + 1)
-                np.maximum(base[lo:hi], pivot_avail, out=base[lo:hi])
+        _apply_gaussian_bands(
+            base,
+            idx,
+            avail_pivot,
+            band_weight_availability,
+            dependency_mask,
+            leading_stable_mask,
+            fill_radius,
+            n,
+        )
         if uniform_gaussian:
             base[idx] = np.maximum(
                 known_at_positions[idx],
@@ -6270,6 +6376,621 @@ def _reduce_parameter_ranges(
     return ranges
 
 
+def _xgboost_trial_parameters(
+    trial: optuna.trial.Trial,
+    regressor: Regressor,
+    model_training_best_parameters: dict[str, Any],
+    model_training_parameters: dict[str, Any],
+    space_reduction: bool,
+    space_fraction: float,
+) -> dict[str, Any]:
+
+    # Parameter order: boosting -> tree structure -> leaf constraints ->
+    #                  sampling -> regularization -> binning
+    default_ranges: dict[str, tuple[float, float]] = {
+        # Boosting/Training
+        "n_estimators": (50, 3000),
+        "learning_rate": (0.005, 0.3),
+        # Tree structure
+        "max_depth": (3, 10),
+        "max_leaves": (16, 512),
+        # Leaf constraints
+        "min_child_weight": (1.0, 200.0),
+        # Sampling
+        "subsample": (0.5, 1.0),
+        "colsample_bytree": (0.5, 1.0),
+        "colsample_bylevel": (0.5, 1.0),
+        "colsample_bynode": (0.5, 1.0),
+        # Regularization
+        "reg_alpha": (1e-8, 10.0),
+        "reg_lambda": (1e-8, 10.0),
+        "gamma": (1e-8, 1.0),
+        # Binning
+        "max_bin": (63, 255),
+    }
+    log_scaled_params = {
+        "n_estimators",
+        "learning_rate",
+        "min_child_weight",
+        "max_leaves",
+        "reg_alpha",
+        "reg_lambda",
+        "gamma",
+    }
+
+    ranges = _reduce_parameter_ranges(
+        default_ranges,
+        log_scaled_params,
+        space_reduction=space_reduction,
+        model_training_best_parameters=model_training_best_parameters,
+        space_fraction=space_fraction,
+    )
+
+    booster = trial.suggest_categorical("booster", _XGBOOST_BOOSTERS)
+    grow_policy = trial.suggest_categorical("grow_policy", _XGBOOST_GROW_POLICIES)
+
+    params: dict[str, Any] = {
+        # Boosting/Training
+        "booster": booster,
+        "n_estimators": _optuna_suggest_int_from_range(
+            trial, "n_estimators", ranges["n_estimators"], min_val=1, log=True
+        ),
+        "learning_rate": trial.suggest_float(
+            "learning_rate",
+            ranges["learning_rate"][0],
+            ranges["learning_rate"][1],
+            log=True,
+        ),
+        # Tree structure
+        "grow_policy": grow_policy,
+        **(
+            {
+                # resolve_optuna_model_parameters adds max_depth=0 for lossguide.
+                "max_leaves": _optuna_suggest_int_from_range(
+                    trial, "max_leaves", ranges["max_leaves"], min_val=2, log=True
+                ),
+            }
+            if grow_policy == _XGBOOST_GROW_POLICIES[1]  # "lossguide"
+            else {
+                "max_depth": _optuna_suggest_int_from_range(
+                    trial, "max_depth", ranges["max_depth"], min_val=1
+                ),
+            }
+        ),
+        # Leaf constraints
+        "min_child_weight": trial.suggest_float(
+            "min_child_weight",
+            ranges["min_child_weight"][0],
+            ranges["min_child_weight"][1],
+            log=True,
+        ),
+        # Sampling
+        "subsample": trial.suggest_float(
+            "subsample", ranges["subsample"][0], ranges["subsample"][1]
+        ),
+        "colsample_bytree": trial.suggest_float(
+            "colsample_bytree",
+            ranges["colsample_bytree"][0],
+            ranges["colsample_bytree"][1],
+        ),
+        "colsample_bylevel": trial.suggest_float(
+            "colsample_bylevel",
+            ranges["colsample_bylevel"][0],
+            ranges["colsample_bylevel"][1],
+        ),
+        "colsample_bynode": trial.suggest_float(
+            "colsample_bynode",
+            ranges["colsample_bynode"][0],
+            ranges["colsample_bynode"][1],
+        ),
+        # Regularization
+        "reg_alpha": trial.suggest_float(
+            "reg_alpha", ranges["reg_alpha"][0], ranges["reg_alpha"][1], log=True
+        ),
+        "reg_lambda": trial.suggest_float(
+            "reg_lambda", ranges["reg_lambda"][0], ranges["reg_lambda"][1], log=True
+        ),
+        "gamma": trial.suggest_float("gamma", ranges["gamma"][0], ranges["gamma"][1], log=True),
+        # Binning
+        "max_bin": _optuna_suggest_int_from_range(trial, "max_bin", ranges["max_bin"], min_val=2),
+    }
+
+    if booster == _XGBOOST_BOOSTERS[1]:  # "dart"
+        params["sample_type"] = trial.suggest_categorical("sample_type", ["uniform", "weighted"])
+        params["normalize_type"] = trial.suggest_categorical("normalize_type", ["tree", "forest"])
+        params["rate_drop"] = trial.suggest_float("rate_drop", 0.0, 0.5)
+        params["skip_drop"] = trial.suggest_float("skip_drop", 0.0, 0.7)
+        params["one_drop"] = trial.suggest_categorical("one_drop", [False, True])
+
+    return resolve_optuna_model_parameters(regressor, params)
+
+
+def _lightgbm_trial_parameters(
+    trial: optuna.trial.Trial,
+    regressor: Regressor,
+    model_training_best_parameters: dict[str, Any],
+    model_training_parameters: dict[str, Any],
+    space_reduction: bool,
+    space_fraction: float,
+) -> dict[str, Any]:
+
+    # Parameter order: boosting -> tree structure -> leaf constraints ->
+    #                  sampling -> regularization -> binning
+    default_ranges: dict[str, tuple[float, float]] = {
+        # Boosting/Training
+        "n_estimators": (50, 3000),
+        "learning_rate": (0.005, 0.3),
+        # Tree structure
+        "num_leaves": (8, 512),
+        # Leaf constraints
+        "min_child_weight": (1e-5, 10.0),
+        "min_child_samples": (1, 200),
+        "min_split_gain": (1e-8, 1.0),
+        # Sampling
+        "subsample": (0.4, 1.0),
+        "subsample_freq": (1, 7),
+        "colsample_bytree": (0.4, 1.0),
+        # Regularization
+        "reg_alpha": (1e-8, 10.0),
+        "reg_lambda": (1e-8, 10.0),
+        # Binning
+        "max_bin": (63, 255),
+    }
+    log_scaled_params = {
+        "n_estimators",
+        "learning_rate",
+        "num_leaves",
+        "min_child_weight",
+        "min_split_gain",
+        "reg_alpha",
+        "reg_lambda",
+    }
+
+    ranges = _reduce_parameter_ranges(
+        default_ranges,
+        log_scaled_params,
+        space_reduction=space_reduction,
+        model_training_best_parameters=model_training_best_parameters,
+        space_fraction=space_fraction,
+    )
+
+    boosting_type = trial.suggest_categorical("boosting_type", _LIGHTGBM_BOOSTING_TYPES)
+
+    params: dict[str, Any] = {
+        # Boosting/Training
+        "boosting_type": boosting_type,
+        "n_estimators": _optuna_suggest_int_from_range(
+            trial, "n_estimators", ranges["n_estimators"], min_val=1, log=True
+        ),
+        "learning_rate": trial.suggest_float(
+            "learning_rate",
+            ranges["learning_rate"][0],
+            ranges["learning_rate"][1],
+            log=True,
+        ),
+        # Tree structure
+        "num_leaves": _optuna_suggest_int_from_range(
+            trial, "num_leaves", ranges["num_leaves"], min_val=2, log=True
+        ),
+        # Leaf constraints
+        "min_child_weight": trial.suggest_float(
+            "min_child_weight",
+            ranges["min_child_weight"][0],
+            ranges["min_child_weight"][1],
+            log=True,
+        ),
+        "min_child_samples": _optuna_suggest_int_from_range(
+            trial, "min_child_samples", ranges["min_child_samples"], min_val=1
+        ),
+        "min_split_gain": trial.suggest_float(
+            "min_split_gain",
+            ranges["min_split_gain"][0],
+            ranges["min_split_gain"][1],
+            log=True,
+        ),
+        # Sampling
+        "subsample": trial.suggest_float(
+            "subsample", ranges["subsample"][0], ranges["subsample"][1]
+        ),
+        "subsample_freq": _optuna_suggest_int_from_range(
+            trial, "subsample_freq", ranges["subsample_freq"], min_val=1
+        ),
+        "colsample_bytree": trial.suggest_float(
+            "colsample_bytree",
+            ranges["colsample_bytree"][0],
+            ranges["colsample_bytree"][1],
+        ),
+        # Regularization
+        "reg_alpha": trial.suggest_float(
+            "reg_alpha", ranges["reg_alpha"][0], ranges["reg_alpha"][1], log=True
+        ),
+        "reg_lambda": trial.suggest_float(
+            "reg_lambda", ranges["reg_lambda"][0], ranges["reg_lambda"][1], log=True
+        ),
+        # Binning
+        "max_bin": _optuna_suggest_int_from_range(trial, "max_bin", ranges["max_bin"], min_val=2),
+    }
+
+    if boosting_type == _LIGHTGBM_BOOSTING_TYPES[1]:  # "dart"
+        params["xgboost_dart_mode"] = trial.suggest_categorical("xgboost_dart_mode", [False, True])
+        params["drop_rate"] = trial.suggest_float("drop_rate", 0.0, 0.5)
+        params["skip_drop"] = trial.suggest_float("skip_drop", 0.0, 0.7)
+        params["max_drop"] = trial.suggest_int("max_drop", 10, 100)
+        params["uniform_drop"] = trial.suggest_categorical("uniform_drop", [False, True])
+
+    return params
+
+
+def _histgradientboosting_trial_parameters(
+    trial: optuna.trial.Trial,
+    regressor: Regressor,
+    model_training_best_parameters: dict[str, Any],
+    model_training_parameters: dict[str, Any],
+    space_reduction: bool,
+    space_fraction: float,
+) -> dict[str, Any]:
+
+    # Parameter order: boosting -> tree structure -> leaf constraints ->
+    #                  sampling -> regularization -> binning -> early stopping
+    default_ranges: dict[str, tuple[float, float]] = {
+        # Boosting/Training
+        "max_iter": (100, 2000),
+        "learning_rate": (0.01, 0.3),
+        # Tree structure
+        "max_leaf_nodes": (15, 255),
+        # Leaf constraints
+        "min_samples_leaf": (5, 150),
+        # Sampling
+        "max_features": (0.5, 1.0),
+        # Regularization
+        "l2_regularization": (1e-8, 10.0),
+        # Binning
+        "max_bins": (63, 255),
+        # Early stopping
+        "n_iter_no_change": (5, 20),
+        "tol": (1e-7, 1e-3),
+    }
+    log_scaled_params = {
+        "max_iter",
+        "learning_rate",
+        "max_leaf_nodes",
+        "min_samples_leaf",
+        "l2_regularization",
+        "tol",
+    }
+
+    ranges = _reduce_parameter_ranges(
+        default_ranges,
+        log_scaled_params,
+        space_reduction=space_reduction,
+        model_training_best_parameters=model_training_best_parameters,
+        space_fraction=space_fraction,
+    )
+
+    l2_regularization_zero = trial.suggest_categorical("l2_regularization_zero", [False, True])
+    if l2_regularization_zero:
+        l2_regularization = 0.0
+    else:
+        l2_regularization = trial.suggest_float(
+            "l2_regularization",
+            ranges["l2_regularization"][0],
+            ranges["l2_regularization"][1],
+            log=True,
+        )
+
+    max_depth = trial.suggest_categorical("max_depth", [None, 2, 3, 4, 5, 6, 7, 8, 10, 12, 15])
+
+    max_leaf_nodes_range = ranges["max_leaf_nodes"]
+    if isinstance(max_depth, int) and max_depth > 0:
+        max_leaf_nodes_range = (
+            max_leaf_nodes_range[0],
+            min(max_leaf_nodes_range[1], float(2**max_depth)),
+        )
+
+    params = {
+        # Boosting/Training
+        "max_iter": _optuna_suggest_int_from_range(
+            trial, "max_iter", ranges["max_iter"], min_val=1, log=True
+        ),
+        "learning_rate": trial.suggest_float(
+            "learning_rate",
+            ranges["learning_rate"][0],
+            ranges["learning_rate"][1],
+            log=True,
+        ),
+        # Tree structure
+        "max_depth": max_depth,
+        "max_leaf_nodes": _optuna_suggest_int_from_range(
+            trial, "max_leaf_nodes", max_leaf_nodes_range, min_val=2, log=True
+        ),
+        # Leaf constraints
+        "min_samples_leaf": _optuna_suggest_int_from_range(
+            trial,
+            "min_samples_leaf",
+            ranges["min_samples_leaf"],
+            min_val=1,
+            log=True,
+        ),
+        # Sampling
+        "max_features": trial.suggest_float(
+            "max_features",
+            ranges["max_features"][0],
+            ranges["max_features"][1],
+        ),
+        # Regularization
+        "l2_regularization": l2_regularization,
+        "l2_regularization_zero": l2_regularization_zero,
+        # Binning
+        "max_bins": _optuna_suggest_int_from_range(
+            trial, "max_bins", ranges["max_bins"], min_val=2
+        ),
+        # Early stopping
+        "n_iter_no_change": _optuna_suggest_int_from_range(
+            trial, "n_iter_no_change", ranges["n_iter_no_change"], min_val=1
+        ),
+        "tol": trial.suggest_float(
+            "tol",
+            ranges["tol"][0],
+            ranges["tol"][1],
+            log=True,
+        ),
+    }
+    return resolve_optuna_model_parameters(regressor, params)
+
+
+def _ngboost_trial_parameters(
+    trial: optuna.trial.Trial,
+    regressor: Regressor,
+    model_training_best_parameters: dict[str, Any],
+    model_training_parameters: dict[str, Any],
+    space_reduction: bool,
+    space_fraction: float,
+) -> dict[str, Any]:
+
+    # Parameter order: boosting -> tree structure -> sampling -> early stopping -> distribution
+    default_ranges: dict[str, tuple[float, float]] = {
+        # Boosting/Training
+        "n_estimators": (200, 2000),
+        "learning_rate": (0.001, 0.3),
+        # Tree structure
+        "max_depth": (2, 6),
+        "min_samples_split": (2, 20),
+        "min_samples_leaf": (1, 8),
+        # Sampling
+        "minibatch_frac": (0.6, 1.0),
+        "col_sample": (0.4, 1.0),
+        # Early stopping
+        "tol": (1e-5, 1e-3),
+    }
+    log_scaled_params = {
+        "n_estimators",
+        "learning_rate",
+        "tol",
+    }
+
+    ranges = _reduce_parameter_ranges(
+        default_ranges,
+        log_scaled_params,
+        space_reduction=space_reduction,
+        model_training_best_parameters=model_training_best_parameters,
+        space_fraction=space_fraction,
+    )
+
+    return {
+        # Boosting/Training
+        "n_estimators": _optuna_suggest_int_from_range(
+            trial, "n_estimators", ranges["n_estimators"], min_val=1, log=True
+        ),
+        "learning_rate": trial.suggest_float(
+            "learning_rate",
+            ranges["learning_rate"][0],
+            ranges["learning_rate"][1],
+            log=True,
+        ),
+        # Tree structure
+        "max_depth": _optuna_suggest_int_from_range(
+            trial, "max_depth", ranges["max_depth"], min_val=1
+        ),
+        "min_samples_split": _optuna_suggest_int_from_range(
+            trial, "min_samples_split", ranges["min_samples_split"], min_val=2
+        ),
+        "min_samples_leaf": _optuna_suggest_int_from_range(
+            trial, "min_samples_leaf", ranges["min_samples_leaf"], min_val=1
+        ),
+        # Sampling
+        "minibatch_frac": trial.suggest_float(
+            "minibatch_frac",
+            ranges["minibatch_frac"][0],
+            ranges["minibatch_frac"][1],
+        ),
+        "col_sample": trial.suggest_float(
+            "col_sample",
+            ranges["col_sample"][0],
+            ranges["col_sample"][1],
+        ),
+        # Early stopping
+        "tol": trial.suggest_float(
+            "tol",
+            ranges["tol"][0],
+            ranges["tol"][1],
+            log=True,
+        ),
+        # Distribution
+        "dist": trial.suggest_categorical("dist", _NGBOOST_DISTRIBUTIONS[:2]),
+    }
+
+
+def _catboost_trial_parameters(
+    trial: optuna.trial.Trial,
+    regressor: Regressor,
+    model_training_best_parameters: dict[str, Any],
+    model_training_parameters: dict[str, Any],
+    space_reduction: bool,
+    space_fraction: float,
+) -> dict[str, Any]:
+
+    # Parameter order: boosting -> tree structure -> regularization -> sampling
+    task_type = model_training_parameters.get("task_type", _CATBOOST_TASK_TYPES[0])  # "CPU"
+    loss_function = model_training_parameters.get("loss_function", _CATBOOST_DEFAULT_LOSS)
+
+    if task_type == _CATBOOST_TASK_TYPES[1]:  # "GPU"
+        gpu_vram_gb = model_training_parameters.get("gpu_vram_gb", _CATBOOST_GPU_VRAM_DEFAULT)
+        matched_vram_gb = max(
+            (v for v in _CATBOOST_GPU_VRAM_PARAM_RANGES if v <= gpu_vram_gb),
+            default=min(_CATBOOST_GPU_VRAM_PARAM_RANGES.keys()),
+        )
+        param_ranges = _CATBOOST_GPU_VRAM_PARAM_RANGES[matched_vram_gb]
+
+        if loss_function in _CATBOOST_GPU_PAIRWISE_LOSS_FUNCTIONS:
+            max_depth = min(8, param_ranges["depth"][1])
+        else:
+            max_depth = param_ranges["depth"][1]
+
+        default_ranges: dict[str, tuple[float, float]] = {
+            # Boosting/Training
+            "iterations": (100, 2000),
+            "learning_rate": (0.001, 0.3),
+            # Tree structure
+            "depth": (param_ranges["depth"][0], max_depth),
+            "min_data_in_leaf": (1, 20),
+            "border_count": param_ranges["border_count"],
+            "max_ctr_complexity": param_ranges["max_ctr_complexity"],
+            # Regularization
+            "l2_leaf_reg": (1, 10),
+            "model_size_reg": (0.0, 1.0),
+            # Sampling/Randomization
+            "bagging_temperature": (0, 10),
+            "random_strength": (1, 20),
+            "rsm": (0.5, 1.0),
+            "subsample": (0.6, 1.0),
+        }
+        bootstrap_options = _CATBOOST_BOOTSTRAP_TYPES[:2]
+        boosting_type_options = _CATBOOST_BOOSTING_TYPES[:1]
+    else:  # CPU
+        default_ranges: dict[str, tuple[float, float]] = {
+            # Boosting/Training
+            "iterations": (100, 2000),
+            "learning_rate": (0.001, 0.3),
+            # Tree structure
+            "depth": (4, 10),
+            "min_data_in_leaf": (1, 20),
+            # Regularization
+            "l2_leaf_reg": (1, 10),
+            "model_size_reg": (0.0, 1.0),
+            # Sampling/Randomization
+            "bagging_temperature": (0, 10),
+            "random_strength": (1, 20),
+            "rsm": (0.5, 1.0),
+            "subsample": (0.6, 1.0),
+        }
+        bootstrap_options = _CATBOOST_BOOTSTRAP_TYPES
+        boosting_type_options = _CATBOOST_BOOSTING_TYPES
+
+    log_scaled_params = {
+        "iterations",
+        "learning_rate",
+        "l2_leaf_reg",
+        "random_strength",
+    }
+
+    ranges = _reduce_parameter_ranges(
+        default_ranges,
+        log_scaled_params,
+        space_reduction=space_reduction,
+        model_training_best_parameters=model_training_best_parameters,
+        space_fraction=space_fraction,
+    )
+
+    boosting_type = trial.suggest_categorical("boosting_type", boosting_type_options)
+    bootstrap_type = trial.suggest_categorical("bootstrap_type", bootstrap_options)
+    grow_policy = trial.suggest_categorical("grow_policy", _CATBOOST_GROW_POLICIES)
+    if (
+        boosting_type == _CATBOOST_BOOSTING_TYPES[1]  # "Ordered"
+        and grow_policy != _CATBOOST_GROW_POLICIES[0]  # "SymmetricTree"
+    ):
+        raise optuna.TrialPruned("Ordered boosting is not supported for nonsymmetric trees")
+
+    params: dict[str, Any] = {
+        # Boosting/Training
+        "boosting_type": boosting_type,
+        "iterations": _optuna_suggest_int_from_range(
+            trial, "iterations", ranges["iterations"], min_val=1, log=True
+        ),
+        "learning_rate": trial.suggest_float(
+            "learning_rate",
+            ranges["learning_rate"][0],
+            ranges["learning_rate"][1],
+            log=True,
+        ),
+        # Tree structure
+        "depth": _optuna_suggest_int_from_range(trial, "depth", ranges["depth"], min_val=1),
+        "min_data_in_leaf": _optuna_suggest_int_from_range(
+            trial, "min_data_in_leaf", ranges["min_data_in_leaf"], min_val=1
+        ),
+        "grow_policy": grow_policy,
+        # Regularization
+        "l2_leaf_reg": trial.suggest_float(
+            "l2_leaf_reg",
+            ranges["l2_leaf_reg"][0],
+            ranges["l2_leaf_reg"][1],
+            log=True,
+        ),
+        "model_size_reg": trial.suggest_float(
+            "model_size_reg",
+            ranges["model_size_reg"][0],
+            ranges["model_size_reg"][1],
+        ),
+        # Sampling/Randomization
+        "bootstrap_type": bootstrap_type,
+        "leaf_estimation_method": trial.suggest_categorical(
+            "leaf_estimation_method", ["Newton", "Gradient"]
+        ),
+        "random_strength": trial.suggest_float(
+            "random_strength",
+            ranges["random_strength"][0],
+            ranges["random_strength"][1],
+            log=True,
+        ),
+    }
+
+    if (
+        task_type == _CATBOOST_TASK_TYPES[0]  # "CPU"
+        or loss_function in _CATBOOST_GPU_RSM_LOSS_FUNCTIONS
+    ):
+        params["rsm"] = trial.suggest_float(
+            "rsm",
+            ranges["rsm"][0],
+            ranges["rsm"][1],
+        )
+
+    if bootstrap_type == _CATBOOST_BOOTSTRAP_TYPES[0]:  # "Bayesian"
+        params["bagging_temperature"] = trial.suggest_float(
+            "bagging_temperature",
+            ranges["bagging_temperature"][0],
+            ranges["bagging_temperature"][1],
+        )
+
+    if bootstrap_type in _CATBOOST_BOOTSTRAP_TYPES[1:]:
+        params["subsample"] = trial.suggest_float(
+            "subsample",
+            ranges["subsample"][0],
+            ranges["subsample"][1],
+        )
+
+    if task_type == _CATBOOST_TASK_TYPES[1]:  # "GPU"
+        params["border_count"] = _optuna_suggest_int_from_range(
+            trial, "border_count", ranges["border_count"], min_val=1
+        )
+        params["max_ctr_complexity"] = _optuna_suggest_int_from_range(
+            trial,
+            "max_ctr_complexity",
+            ranges["max_ctr_complexity"],
+            min_val=1,
+        )
+
+    return params
+
+
 def get_optuna_study_model_parameters(
     trial: optuna.trial.Trial,
     regressor: Regressor,
@@ -6284,589 +7005,54 @@ def get_optuna_study_model_parameters(
         raise ValueError(f"Invalid space_fraction: must be in range [0, 1], got {space_fraction!r}")
 
     if regressor == _REGRESSOR_SPECS.xgboost.name:
-        # Parameter order: boosting -> tree structure -> leaf constraints ->
-        #                  sampling -> regularization -> binning
-        default_ranges: dict[str, tuple[float, float]] = {
-            # Boosting/Training
-            "n_estimators": (50, 3000),
-            "learning_rate": (0.005, 0.3),
-            # Tree structure
-            "max_depth": (3, 10),
-            "max_leaves": (16, 512),
-            # Leaf constraints
-            "min_child_weight": (1.0, 200.0),
-            # Sampling
-            "subsample": (0.5, 1.0),
-            "colsample_bytree": (0.5, 1.0),
-            "colsample_bylevel": (0.5, 1.0),
-            "colsample_bynode": (0.5, 1.0),
-            # Regularization
-            "reg_alpha": (1e-8, 10.0),
-            "reg_lambda": (1e-8, 10.0),
-            "gamma": (1e-8, 1.0),
-            # Binning
-            "max_bin": (63, 255),
-        }
-        log_scaled_params = {
-            "n_estimators",
-            "learning_rate",
-            "min_child_weight",
-            "max_leaves",
-            "reg_alpha",
-            "reg_lambda",
-            "gamma",
-        }
-
-        ranges = _reduce_parameter_ranges(
-            default_ranges,
-            log_scaled_params,
-            space_reduction=space_reduction,
-            model_training_best_parameters=model_training_best_parameters,
-            space_fraction=space_fraction,
+        return _xgboost_trial_parameters(
+            trial,
+            regressor,
+            model_training_best_parameters,
+            model_training_parameters,
+            space_reduction,
+            space_fraction,
         )
-
-        booster = trial.suggest_categorical("booster", _XGBOOST_BOOSTERS)
-        grow_policy = trial.suggest_categorical("grow_policy", _XGBOOST_GROW_POLICIES)
-
-        params: dict[str, Any] = {
-            # Boosting/Training
-            "booster": booster,
-            "n_estimators": _optuna_suggest_int_from_range(
-                trial, "n_estimators", ranges["n_estimators"], min_val=1, log=True
-            ),
-            "learning_rate": trial.suggest_float(
-                "learning_rate",
-                ranges["learning_rate"][0],
-                ranges["learning_rate"][1],
-                log=True,
-            ),
-            # Tree structure
-            "grow_policy": grow_policy,
-            **(
-                {
-                    # resolve_optuna_model_parameters adds max_depth=0 for lossguide.
-                    "max_leaves": _optuna_suggest_int_from_range(
-                        trial, "max_leaves", ranges["max_leaves"], min_val=2, log=True
-                    ),
-                }
-                if grow_policy == _XGBOOST_GROW_POLICIES[1]  # "lossguide"
-                else {
-                    "max_depth": _optuna_suggest_int_from_range(
-                        trial, "max_depth", ranges["max_depth"], min_val=1
-                    ),
-                }
-            ),
-            # Leaf constraints
-            "min_child_weight": trial.suggest_float(
-                "min_child_weight",
-                ranges["min_child_weight"][0],
-                ranges["min_child_weight"][1],
-                log=True,
-            ),
-            # Sampling
-            "subsample": trial.suggest_float(
-                "subsample", ranges["subsample"][0], ranges["subsample"][1]
-            ),
-            "colsample_bytree": trial.suggest_float(
-                "colsample_bytree",
-                ranges["colsample_bytree"][0],
-                ranges["colsample_bytree"][1],
-            ),
-            "colsample_bylevel": trial.suggest_float(
-                "colsample_bylevel",
-                ranges["colsample_bylevel"][0],
-                ranges["colsample_bylevel"][1],
-            ),
-            "colsample_bynode": trial.suggest_float(
-                "colsample_bynode",
-                ranges["colsample_bynode"][0],
-                ranges["colsample_bynode"][1],
-            ),
-            # Regularization
-            "reg_alpha": trial.suggest_float(
-                "reg_alpha", ranges["reg_alpha"][0], ranges["reg_alpha"][1], log=True
-            ),
-            "reg_lambda": trial.suggest_float(
-                "reg_lambda", ranges["reg_lambda"][0], ranges["reg_lambda"][1], log=True
-            ),
-            "gamma": trial.suggest_float("gamma", ranges["gamma"][0], ranges["gamma"][1], log=True),
-            # Binning
-            "max_bin": _optuna_suggest_int_from_range(
-                trial, "max_bin", ranges["max_bin"], min_val=2
-            ),
-        }
-
-        if booster == _XGBOOST_BOOSTERS[1]:  # "dart"
-            params["sample_type"] = trial.suggest_categorical(
-                "sample_type", ["uniform", "weighted"]
-            )
-            params["normalize_type"] = trial.suggest_categorical(
-                "normalize_type", ["tree", "forest"]
-            )
-            params["rate_drop"] = trial.suggest_float("rate_drop", 0.0, 0.5)
-            params["skip_drop"] = trial.suggest_float("skip_drop", 0.0, 0.7)
-            params["one_drop"] = trial.suggest_categorical("one_drop", [False, True])
-
-        return resolve_optuna_model_parameters(regressor, params)
-
     elif regressor == _REGRESSOR_SPECS.lightgbm.name:
-        # Parameter order: boosting -> tree structure -> leaf constraints ->
-        #                  sampling -> regularization -> binning
-        default_ranges: dict[str, tuple[float, float]] = {
-            # Boosting/Training
-            "n_estimators": (50, 3000),
-            "learning_rate": (0.005, 0.3),
-            # Tree structure
-            "num_leaves": (8, 512),
-            # Leaf constraints
-            "min_child_weight": (1e-5, 10.0),
-            "min_child_samples": (1, 200),
-            "min_split_gain": (1e-8, 1.0),
-            # Sampling
-            "subsample": (0.4, 1.0),
-            "subsample_freq": (1, 7),
-            "colsample_bytree": (0.4, 1.0),
-            # Regularization
-            "reg_alpha": (1e-8, 10.0),
-            "reg_lambda": (1e-8, 10.0),
-            # Binning
-            "max_bin": (63, 255),
-        }
-        log_scaled_params = {
-            "n_estimators",
-            "learning_rate",
-            "num_leaves",
-            "min_child_weight",
-            "min_split_gain",
-            "reg_alpha",
-            "reg_lambda",
-        }
-
-        ranges = _reduce_parameter_ranges(
-            default_ranges,
-            log_scaled_params,
-            space_reduction=space_reduction,
-            model_training_best_parameters=model_training_best_parameters,
-            space_fraction=space_fraction,
+        return _lightgbm_trial_parameters(
+            trial,
+            regressor,
+            model_training_best_parameters,
+            model_training_parameters,
+            space_reduction,
+            space_fraction,
         )
-
-        boosting_type = trial.suggest_categorical("boosting_type", _LIGHTGBM_BOOSTING_TYPES)
-
-        params: dict[str, Any] = {
-            # Boosting/Training
-            "boosting_type": boosting_type,
-            "n_estimators": _optuna_suggest_int_from_range(
-                trial, "n_estimators", ranges["n_estimators"], min_val=1, log=True
-            ),
-            "learning_rate": trial.suggest_float(
-                "learning_rate",
-                ranges["learning_rate"][0],
-                ranges["learning_rate"][1],
-                log=True,
-            ),
-            # Tree structure
-            "num_leaves": _optuna_suggest_int_from_range(
-                trial, "num_leaves", ranges["num_leaves"], min_val=2, log=True
-            ),
-            # Leaf constraints
-            "min_child_weight": trial.suggest_float(
-                "min_child_weight",
-                ranges["min_child_weight"][0],
-                ranges["min_child_weight"][1],
-                log=True,
-            ),
-            "min_child_samples": _optuna_suggest_int_from_range(
-                trial, "min_child_samples", ranges["min_child_samples"], min_val=1
-            ),
-            "min_split_gain": trial.suggest_float(
-                "min_split_gain",
-                ranges["min_split_gain"][0],
-                ranges["min_split_gain"][1],
-                log=True,
-            ),
-            # Sampling
-            "subsample": trial.suggest_float(
-                "subsample", ranges["subsample"][0], ranges["subsample"][1]
-            ),
-            "subsample_freq": _optuna_suggest_int_from_range(
-                trial, "subsample_freq", ranges["subsample_freq"], min_val=1
-            ),
-            "colsample_bytree": trial.suggest_float(
-                "colsample_bytree",
-                ranges["colsample_bytree"][0],
-                ranges["colsample_bytree"][1],
-            ),
-            # Regularization
-            "reg_alpha": trial.suggest_float(
-                "reg_alpha", ranges["reg_alpha"][0], ranges["reg_alpha"][1], log=True
-            ),
-            "reg_lambda": trial.suggest_float(
-                "reg_lambda", ranges["reg_lambda"][0], ranges["reg_lambda"][1], log=True
-            ),
-            # Binning
-            "max_bin": _optuna_suggest_int_from_range(
-                trial, "max_bin", ranges["max_bin"], min_val=2
-            ),
-        }
-
-        if boosting_type == _LIGHTGBM_BOOSTING_TYPES[1]:  # "dart"
-            params["xgboost_dart_mode"] = trial.suggest_categorical(
-                "xgboost_dart_mode", [False, True]
-            )
-            params["drop_rate"] = trial.suggest_float("drop_rate", 0.0, 0.5)
-            params["skip_drop"] = trial.suggest_float("skip_drop", 0.0, 0.7)
-            params["max_drop"] = trial.suggest_int("max_drop", 10, 100)
-            params["uniform_drop"] = trial.suggest_categorical("uniform_drop", [False, True])
-
-        return params
-
     elif regressor == _REGRESSOR_SPECS.histgradientboostingregressor.name:
-        # Parameter order: boosting -> tree structure -> leaf constraints ->
-        #                  sampling -> regularization -> binning -> early stopping
-        default_ranges: dict[str, tuple[float, float]] = {
-            # Boosting/Training
-            "max_iter": (100, 2000),
-            "learning_rate": (0.01, 0.3),
-            # Tree structure
-            "max_leaf_nodes": (15, 255),
-            # Leaf constraints
-            "min_samples_leaf": (5, 150),
-            # Sampling
-            "max_features": (0.5, 1.0),
-            # Regularization
-            "l2_regularization": (1e-8, 10.0),
-            # Binning
-            "max_bins": (63, 255),
-            # Early stopping
-            "n_iter_no_change": (5, 20),
-            "tol": (1e-7, 1e-3),
-        }
-        log_scaled_params = {
-            "max_iter",
-            "learning_rate",
-            "max_leaf_nodes",
-            "min_samples_leaf",
-            "l2_regularization",
-            "tol",
-        }
-
-        ranges = _reduce_parameter_ranges(
-            default_ranges,
-            log_scaled_params,
-            space_reduction=space_reduction,
-            model_training_best_parameters=model_training_best_parameters,
-            space_fraction=space_fraction,
+        return _histgradientboosting_trial_parameters(
+            trial,
+            regressor,
+            model_training_best_parameters,
+            model_training_parameters,
+            space_reduction,
+            space_fraction,
         )
-
-        l2_regularization_zero = trial.suggest_categorical("l2_regularization_zero", [False, True])
-        if l2_regularization_zero:
-            l2_regularization = 0.0
-        else:
-            l2_regularization = trial.suggest_float(
-                "l2_regularization",
-                ranges["l2_regularization"][0],
-                ranges["l2_regularization"][1],
-                log=True,
-            )
-
-        max_depth = trial.suggest_categorical("max_depth", [None, 2, 3, 4, 5, 6, 7, 8, 10, 12, 15])
-
-        max_leaf_nodes_range = ranges["max_leaf_nodes"]
-        if isinstance(max_depth, int) and max_depth > 0:
-            max_leaf_nodes_range = (
-                max_leaf_nodes_range[0],
-                min(max_leaf_nodes_range[1], float(2**max_depth)),
-            )
-
-        params = {
-            # Boosting/Training
-            "max_iter": _optuna_suggest_int_from_range(
-                trial, "max_iter", ranges["max_iter"], min_val=1, log=True
-            ),
-            "learning_rate": trial.suggest_float(
-                "learning_rate",
-                ranges["learning_rate"][0],
-                ranges["learning_rate"][1],
-                log=True,
-            ),
-            # Tree structure
-            "max_depth": max_depth,
-            "max_leaf_nodes": _optuna_suggest_int_from_range(
-                trial, "max_leaf_nodes", max_leaf_nodes_range, min_val=2, log=True
-            ),
-            # Leaf constraints
-            "min_samples_leaf": _optuna_suggest_int_from_range(
-                trial,
-                "min_samples_leaf",
-                ranges["min_samples_leaf"],
-                min_val=1,
-                log=True,
-            ),
-            # Sampling
-            "max_features": trial.suggest_float(
-                "max_features",
-                ranges["max_features"][0],
-                ranges["max_features"][1],
-            ),
-            # Regularization
-            "l2_regularization": l2_regularization,
-            "l2_regularization_zero": l2_regularization_zero,
-            # Binning
-            "max_bins": _optuna_suggest_int_from_range(
-                trial, "max_bins", ranges["max_bins"], min_val=2
-            ),
-            # Early stopping
-            "n_iter_no_change": _optuna_suggest_int_from_range(
-                trial, "n_iter_no_change", ranges["n_iter_no_change"], min_val=1
-            ),
-            "tol": trial.suggest_float(
-                "tol",
-                ranges["tol"][0],
-                ranges["tol"][1],
-                log=True,
-            ),
-        }
-        return resolve_optuna_model_parameters(regressor, params)
-
     elif regressor == _REGRESSOR_SPECS.ngboost.name:
-        # Parameter order: boosting -> tree structure -> sampling -> early stopping -> distribution
-        default_ranges: dict[str, tuple[float, float]] = {
-            # Boosting/Training
-            "n_estimators": (200, 2000),
-            "learning_rate": (0.001, 0.3),
-            # Tree structure
-            "max_depth": (2, 6),
-            "min_samples_split": (2, 20),
-            "min_samples_leaf": (1, 8),
-            # Sampling
-            "minibatch_frac": (0.6, 1.0),
-            "col_sample": (0.4, 1.0),
-            # Early stopping
-            "tol": (1e-5, 1e-3),
-        }
-        log_scaled_params = {
-            "n_estimators",
-            "learning_rate",
-            "tol",
-        }
-
-        ranges = _reduce_parameter_ranges(
-            default_ranges,
-            log_scaled_params,
-            space_reduction=space_reduction,
-            model_training_best_parameters=model_training_best_parameters,
-            space_fraction=space_fraction,
+        return _ngboost_trial_parameters(
+            trial,
+            regressor,
+            model_training_best_parameters,
+            model_training_parameters,
+            space_reduction,
+            space_fraction,
         )
-
-        return {
-            # Boosting/Training
-            "n_estimators": _optuna_suggest_int_from_range(
-                trial, "n_estimators", ranges["n_estimators"], min_val=1, log=True
-            ),
-            "learning_rate": trial.suggest_float(
-                "learning_rate",
-                ranges["learning_rate"][0],
-                ranges["learning_rate"][1],
-                log=True,
-            ),
-            # Tree structure
-            "max_depth": _optuna_suggest_int_from_range(
-                trial, "max_depth", ranges["max_depth"], min_val=1
-            ),
-            "min_samples_split": _optuna_suggest_int_from_range(
-                trial, "min_samples_split", ranges["min_samples_split"], min_val=2
-            ),
-            "min_samples_leaf": _optuna_suggest_int_from_range(
-                trial, "min_samples_leaf", ranges["min_samples_leaf"], min_val=1
-            ),
-            # Sampling
-            "minibatch_frac": trial.suggest_float(
-                "minibatch_frac",
-                ranges["minibatch_frac"][0],
-                ranges["minibatch_frac"][1],
-            ),
-            "col_sample": trial.suggest_float(
-                "col_sample",
-                ranges["col_sample"][0],
-                ranges["col_sample"][1],
-            ),
-            # Early stopping
-            "tol": trial.suggest_float(
-                "tol",
-                ranges["tol"][0],
-                ranges["tol"][1],
-                log=True,
-            ),
-            # Distribution
-            "dist": trial.suggest_categorical("dist", _NGBOOST_DISTRIBUTIONS[:2]),
-        }
-
     elif regressor == _REGRESSOR_SPECS.catboost.name:
-        # Parameter order: boosting -> tree structure -> regularization -> sampling
-        task_type = model_training_parameters.get("task_type", _CATBOOST_TASK_TYPES[0])  # "CPU"
-        loss_function = model_training_parameters.get("loss_function", _CATBOOST_DEFAULT_LOSS)
-
-        if task_type == _CATBOOST_TASK_TYPES[1]:  # "GPU"
-            gpu_vram_gb = model_training_parameters.get("gpu_vram_gb", _CATBOOST_GPU_VRAM_DEFAULT)
-            matched_vram_gb = max(
-                (v for v in _CATBOOST_GPU_VRAM_PARAM_RANGES if v <= gpu_vram_gb),
-                default=min(_CATBOOST_GPU_VRAM_PARAM_RANGES.keys()),
-            )
-            param_ranges = _CATBOOST_GPU_VRAM_PARAM_RANGES[matched_vram_gb]
-
-            if loss_function in _CATBOOST_GPU_PAIRWISE_LOSS_FUNCTIONS:
-                max_depth = min(8, param_ranges["depth"][1])
-            else:
-                max_depth = param_ranges["depth"][1]
-
-            default_ranges: dict[str, tuple[float, float]] = {
-                # Boosting/Training
-                "iterations": (100, 2000),
-                "learning_rate": (0.001, 0.3),
-                # Tree structure
-                "depth": (param_ranges["depth"][0], max_depth),
-                "min_data_in_leaf": (1, 20),
-                "border_count": param_ranges["border_count"],
-                "max_ctr_complexity": param_ranges["max_ctr_complexity"],
-                # Regularization
-                "l2_leaf_reg": (1, 10),
-                "model_size_reg": (0.0, 1.0),
-                # Sampling/Randomization
-                "bagging_temperature": (0, 10),
-                "random_strength": (1, 20),
-                "rsm": (0.5, 1.0),
-                "subsample": (0.6, 1.0),
-            }
-            bootstrap_options = _CATBOOST_BOOTSTRAP_TYPES[:2]
-            boosting_type_options = _CATBOOST_BOOSTING_TYPES[:1]
-        else:  # CPU
-            default_ranges: dict[str, tuple[float, float]] = {
-                # Boosting/Training
-                "iterations": (100, 2000),
-                "learning_rate": (0.001, 0.3),
-                # Tree structure
-                "depth": (4, 10),
-                "min_data_in_leaf": (1, 20),
-                # Regularization
-                "l2_leaf_reg": (1, 10),
-                "model_size_reg": (0.0, 1.0),
-                # Sampling/Randomization
-                "bagging_temperature": (0, 10),
-                "random_strength": (1, 20),
-                "rsm": (0.5, 1.0),
-                "subsample": (0.6, 1.0),
-            }
-            bootstrap_options = _CATBOOST_BOOTSTRAP_TYPES
-            boosting_type_options = _CATBOOST_BOOSTING_TYPES
-
-        log_scaled_params = {
-            "iterations",
-            "learning_rate",
-            "l2_leaf_reg",
-            "random_strength",
-        }
-
-        ranges = _reduce_parameter_ranges(
-            default_ranges,
-            log_scaled_params,
-            space_reduction=space_reduction,
-            model_training_best_parameters=model_training_best_parameters,
-            space_fraction=space_fraction,
+        return _catboost_trial_parameters(
+            trial,
+            regressor,
+            model_training_best_parameters,
+            model_training_parameters,
+            space_reduction,
+            space_fraction,
         )
-
-        boosting_type = trial.suggest_categorical("boosting_type", boosting_type_options)
-        bootstrap_type = trial.suggest_categorical("bootstrap_type", bootstrap_options)
-        grow_policy = trial.suggest_categorical("grow_policy", _CATBOOST_GROW_POLICIES)
-        if (
-            boosting_type == _CATBOOST_BOOSTING_TYPES[1]  # "Ordered"
-            and grow_policy != _CATBOOST_GROW_POLICIES[0]  # "SymmetricTree"
-        ):
-            raise optuna.TrialPruned("Ordered boosting is not supported for nonsymmetric trees")
-
-        params: dict[str, Any] = {
-            # Boosting/Training
-            "boosting_type": boosting_type,
-            "iterations": _optuna_suggest_int_from_range(
-                trial, "iterations", ranges["iterations"], min_val=1, log=True
-            ),
-            "learning_rate": trial.suggest_float(
-                "learning_rate",
-                ranges["learning_rate"][0],
-                ranges["learning_rate"][1],
-                log=True,
-            ),
-            # Tree structure
-            "depth": _optuna_suggest_int_from_range(trial, "depth", ranges["depth"], min_val=1),
-            "min_data_in_leaf": _optuna_suggest_int_from_range(
-                trial, "min_data_in_leaf", ranges["min_data_in_leaf"], min_val=1
-            ),
-            "grow_policy": grow_policy,
-            # Regularization
-            "l2_leaf_reg": trial.suggest_float(
-                "l2_leaf_reg",
-                ranges["l2_leaf_reg"][0],
-                ranges["l2_leaf_reg"][1],
-                log=True,
-            ),
-            "model_size_reg": trial.suggest_float(
-                "model_size_reg",
-                ranges["model_size_reg"][0],
-                ranges["model_size_reg"][1],
-            ),
-            # Sampling/Randomization
-            "bootstrap_type": bootstrap_type,
-            "leaf_estimation_method": trial.suggest_categorical(
-                "leaf_estimation_method", ["Newton", "Gradient"]
-            ),
-            "random_strength": trial.suggest_float(
-                "random_strength",
-                ranges["random_strength"][0],
-                ranges["random_strength"][1],
-                log=True,
-            ),
-        }
-
-        if (
-            task_type == _CATBOOST_TASK_TYPES[0]  # "CPU"
-            or loss_function in _CATBOOST_GPU_RSM_LOSS_FUNCTIONS
-        ):
-            params["rsm"] = trial.suggest_float(
-                "rsm",
-                ranges["rsm"][0],
-                ranges["rsm"][1],
-            )
-
-        if bootstrap_type == _CATBOOST_BOOTSTRAP_TYPES[0]:  # "Bayesian"
-            params["bagging_temperature"] = trial.suggest_float(
-                "bagging_temperature",
-                ranges["bagging_temperature"][0],
-                ranges["bagging_temperature"][1],
-            )
-
-        if bootstrap_type in _CATBOOST_BOOTSTRAP_TYPES[1:]:
-            params["subsample"] = trial.suggest_float(
-                "subsample",
-                ranges["subsample"][0],
-                ranges["subsample"][1],
-            )
-
-        if task_type == _CATBOOST_TASK_TYPES[1]:  # "GPU"
-            params["border_count"] = _optuna_suggest_int_from_range(
-                trial, "border_count", ranges["border_count"], min_val=1
-            )
-            params["max_ctr_complexity"] = _optuna_suggest_int_from_range(
-                trial,
-                "max_ctr_complexity",
-                ranges["max_ctr_complexity"],
-                min_val=1,
-            )
-
-        return params
     else:
         raise ValueError(enum_error_message("regressor", regressor, REGRESSORS))
 
 
-@lru_cache(maxsize=_CACHE_MAXSIZE_LARGE)
 def largest_divisor_to_step(integer: int, step: int) -> int | None:
     if not isinstance(integer, int) or integer <= 0:
         raise ValueError(f"Invalid integer value {integer!r}: must be a positive integer")

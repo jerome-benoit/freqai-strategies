@@ -734,5 +734,197 @@ class TestBestParamsLoadingPaths(unittest.TestCase):
             )
 
 
+class FakeTrial:
+    def __init__(self, values=None):
+        self.values = values or {}
+
+    def suggest_categorical(self, name, choices):
+        return self.values.get(name, choices[0])
+
+    def suggest_float(self, name, low, high, log=False):
+        return float(self.values.get(name, low))
+
+    def suggest_int(self, name, low, high, log=False):
+        return int(self.values.get(name, low))
+
+
+class TestLabelWeightAvailabilityHelpers(unittest.TestCase):
+    def test_weight_availability_uses_next_pivot_and_terminal_n(self) -> None:
+        idx = np.array([0, 2, 3])
+        known_at_positions = np.array([1, 5, 2, 9], dtype=np.int64)
+        availability = Utils._pivot_weight_availability(idx, known_at_positions, 4)
+        self.assertEqual(availability.tolist(), [2, 9, 4])
+
+    def test_leading_stable_release_requires_identity_prefix(self) -> None:
+        mask = np.array([True, True, False])
+        availability = np.array([2, 7, 1], dtype=np.int64)
+        release = Utils._leading_stable_release(mask, np.array([0, 1, 2]), 3, 1, availability)
+        self.assertEqual(release, 7)
+        self.assertIsNone(
+            Utils._leading_stable_release(mask, np.array([1, 0, 2]), 3, 1, availability)
+        )
+        self.assertIsNone(
+            Utils._leading_stable_release(mask, np.array([0, 1, 2]), 2, 1, availability)
+        )
+
+    def test_pivot_mask_validation_rejects_bad_shape_and_dtype(self) -> None:
+        raw_idx = np.array([0, 1])
+        with self.assertRaisesRegex(ValueError, "Invalid imputation_dependency_mask shape"):
+            Utils._validate_pivot_mask(
+                np.ones(3, dtype=bool), "imputation_dependency_mask", raw_idx
+            )
+        with self.assertRaisesRegex(ValueError, "Invalid imputation_dependency_mask dtype"):
+            Utils._validate_pivot_mask(np.ones(2), "imputation_dependency_mask", raw_idx)
+        self.assertEqual(
+            Utils._validate_pivot_mask(None, "imputation_dependency_mask", raw_idx).tolist(),
+            [False, False],
+        )
+
+    def test_adaptive_band_settings_requires_matching_gaussian_config(self) -> None:
+        label_weighting = {
+            "strategy": "uniform",
+            "fill_method": "gaussian",
+            "fill_bandwidth": "knn",
+            "fill_sigma_min_candles": 1.0,
+            "fill_sigma_candles": 4.0,
+        }
+        adaptive_knn, uniform_gaussian = Utils._adaptive_band_settings(label_weighting, 3)
+        self.assertTrue(adaptive_knn)
+        self.assertTrue(uniform_gaussian)
+        adaptive_knn, _uniform = Utils._adaptive_band_settings(label_weighting, 0)
+        self.assertFalse(adaptive_knn)
+
+
+class TestWeightAndParameterBranches(unittest.TestCase):
+    def test_rolling_pivot_base_widens_availability(self) -> None:
+        known = np.array([1, 5, 2, 4, 3], dtype=np.int64)
+        self.assertEqual(Utils._rolling_pivot_base(known, 0, 5).tolist(), known.tolist())
+        self.assertEqual(Utils._rolling_pivot_base(known, 2, 5).tolist(), [5, 5, 5, 5, 4])
+
+    def test_sanitize_pivot_masks_defaults_to_empty(self) -> None:
+        raw_idx = np.array([0, 2])
+        dependency, leading = Utils._sanitize_pivot_masks(None, None, raw_idx)
+        self.assertEqual(dependency.tolist(), [False, False])
+        self.assertEqual(leading.tolist(), [False, False])
+        dependency, _leading = Utils._sanitize_pivot_masks([True, False], None, raw_idx)
+        self.assertEqual(dependency.tolist(), [True, False])
+        with self.assertRaisesRegex(ValueError, "Invalid imputation_leading_stable_mask"):
+            Utils._sanitize_pivot_masks(None, np.ones(3, dtype=bool), raw_idx)
+
+    def test_pivot_availability_folds_sigma_dependencies_and_release(self) -> None:
+        idx = np.array([0, 1, 2], dtype=np.int64)
+        known = np.array([2, 7, 4], dtype=np.int64)
+        band = np.array([2, 7, 1], dtype=np.int64)
+        weight_avail = np.array([2, 7, 1], dtype=np.int64)
+        dependency = np.array([False, True, False])
+        no_leading = np.array([False, False, False])
+        folded = Utils._pivot_availability_with_dependencies(
+            idx, known, band, weight_avail, dependency, no_leading, None, np.arange(3), 3, -1, 3
+        )
+        self.assertEqual(folded.tolist(), [2, 3, 1])
+        folded = Utils._pivot_availability_with_dependencies(
+            idx,
+            known,
+            band,
+            weight_avail,
+            dependency,
+            no_leading,
+            np.array([0, 1, 5]),
+            np.arange(3),
+            3,
+            -1,
+            3,
+        )
+        self.assertEqual(folded.tolist(), [2, 3, 5])
+        leading = np.array([True, True, False])
+        folded = Utils._pivot_availability_with_dependencies(
+            idx,
+            known,
+            band,
+            weight_avail,
+            np.zeros(3, dtype=bool),
+            leading,
+            None,
+            np.arange(3),
+            3,
+            1,
+            3,
+        )
+        self.assertEqual(folded.tolist(), [7, 7, 1])
+
+    def test_gaussian_bands_spread_only_causal_pivots(self) -> None:
+        idx = np.array([1, 3], dtype=np.int64)
+        avail = np.array([4, 6])
+        band = np.array([4, 6])
+        none_mask = np.array([False, False])
+        base = np.zeros(6, dtype=np.int64)
+        Utils._apply_gaussian_bands(base, idx, avail, band, none_mask, none_mask, 1, 6)
+        self.assertEqual(base.tolist(), [4, 4, 4, 0, 0, 0])
+        base.fill(0)
+        Utils._apply_gaussian_bands(
+            base, idx, avail, band, np.array([False, True]), none_mask, 1, 6
+        )
+        self.assertEqual(base.tolist(), [4, 4, 6, 6, 6, 0])
+        base.fill(0)
+        Utils._apply_gaussian_bands(
+            base, idx, avail, band, none_mask, np.array([False, True]), 1, 6
+        )
+        self.assertEqual(base.tolist(), [4, 4, 4, 0, 0, 0])
+        base.fill(0)
+        Utils._apply_gaussian_bands(base, idx, avail, band, none_mask, none_mask, 0, 6)
+        self.assertEqual(base.tolist(), [0, 0, 0, 0, 0, 0])
+
+    def test_catboost_gpu_parameters_extend_ranges(self) -> None:
+        params = Utils._catboost_trial_parameters(
+            FakeTrial(),
+            "catboost",
+            {},
+            {"task_type": "GPU", "loss_function": "RMSE", "gpu_vram_gb": 4},
+            False,
+            1.0,
+        )
+        self.assertIn("border_count", params)
+        self.assertIn("max_ctr_complexity", params)
+        self.assertIn("bagging_temperature", params)
+        self.assertNotIn("rsm", params)
+        params = Utils._catboost_trial_parameters(
+            FakeTrial({"bootstrap_type": "Bernoulli"}),
+            "catboost",
+            {},
+            {"task_type": "GPU", "loss_function": "PairLogitPairwise", "gpu_vram_gb": 100},
+            True,
+            0.5,
+        )
+        self.assertIn("subsample", params)
+        self.assertIn("rsm", params)
+
+    def test_catboost_cpu_sampling_and_pruning(self) -> None:
+        params = Utils._catboost_trial_parameters(
+            FakeTrial({"bootstrap_type": "Bernoulli"}),
+            "catboost",
+            {},
+            {"task_type": "CPU", "loss_function": "RMSE"},
+            False,
+            1.0,
+        )
+        self.assertIn("subsample", params)
+        self.assertIn("rsm", params)
+        self.assertNotIn("border_count", params)
+        ordered = FakeTrial({"boosting_type": "Ordered", "grow_policy": "Lossguide"})
+        with self.assertRaises(optuna.TrialPruned):
+            Utils._catboost_trial_parameters(ordered, "catboost", {}, {}, False, 1.0)
+
+    def test_histogram_gradient_boosting_suggests_l2_when_nonzero(self) -> None:
+        params = Utils._histgradientboosting_trial_parameters(
+            FakeTrial({"l2_regularization_zero": False}),
+            "HistGradientBoostingRegressor",
+            {},
+            {},
+            False,
+            1.0,
+        )
+        self.assertIn("l2_regularization", params)
+
+
 if __name__ == "__main__":
     unittest.main()
