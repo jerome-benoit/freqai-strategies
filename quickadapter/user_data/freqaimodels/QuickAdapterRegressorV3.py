@@ -3794,7 +3794,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                 raise ValueError(invalid)
             return test_size
         if isinstance(test_size, float):
-            if test_size <= 0 or test_size >= 1:
+            if test_size <= 0:
                 raise ValueError(invalid)
             computed = int(n_samples * test_size)
             if computed < 1:
@@ -3802,6 +3802,8 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                     f"Computed test_size ({computed}) is too small. "
                     f"Increase test_size or provide more data."
                 )
+            if computed >= n_samples:
+                raise ValueError(invalid)
             return computed
         raise ValueError(invalid)
 
