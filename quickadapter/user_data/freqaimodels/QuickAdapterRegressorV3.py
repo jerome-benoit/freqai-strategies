@@ -2780,83 +2780,33 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         dsp = dict(self.data_split_parameters)
         dsp.setdefault("shuffle", False)
         dsp.setdefault("test_size", QuickAdapterRegressorV3._TEST_SIZE)
-        causal_mode = self._causal_mode
-        if causal_mode and dsp.get("shuffle", False):
-            raise ValueError(
-                "feature_parameters.causal_mode=True is incompatible with "
-                "data_split_parameters.shuffle=True"
-            )
-        if causal_mode and feat_dict.get("shuffle_after_split", False):
-            raise ValueError(
-                "feature_parameters.causal_mode=True is incompatible with "
-                "feature_parameters.shuffle_after_split=True"
-            )
-        if causal_mode and feat_dict.get("reverse_train_test_order", False):
-            raise ValueError(
-                "feature_parameters.causal_mode=True is incompatible with "
-                "feature_parameters.reverse_train_test_order=True"
-            )
+        QuickAdapterRegressorV3._validate_train_test_split_options(
+            self._causal_mode, dsp, feat_dict
+        )
         sklearn_kwargs = {
             k: v
             for k, v in dsp.items()
             if k in QuickAdapterRegressorV3._SKLEARN_TRAIN_TEST_SPLIT_KEYS
         }
         test_size = dsp["test_size"]
-        if isinstance(test_size, bool) or not isinstance(test_size, (int, float)):
-            raise ValueError(
-                f"Invalid data_split_parameters.test_size value {test_size!r}: must be int or float"
-            )
-        if test_size == 0 and feat_dict.get("reverse_train_test_order", False):
-            raise ValueError(
-                "data_split_parameters.test_size=0 is incompatible with "
-                "feature_parameters.reverse_train_test_order=True: the empty "
-                "test slice cannot be promoted to the training slot"
-            )
 
         if test_size != 0:
-            if weights.label is None:
-                (
-                    train_features,
-                    test_features,
-                    train_labels,
-                    test_labels,
-                    train_base_weights,
-                    test_base_weights,
-                ) = train_test_split(features, labels, weights.base, **sklearn_kwargs)
-                train_label_weights = None
-                test_label_weights = None
-            else:
-                (
-                    train_features,
-                    test_features,
-                    train_labels,
-                    test_labels,
-                    train_base_weights,
-                    test_base_weights,
-                    train_label_weights,
-                    test_label_weights,
-                ) = train_test_split(
-                    features, labels, weights.base, weights.label, **sklearn_kwargs
+            (
+                train_features,
+                test_features,
+                train_labels,
+                test_labels,
+                train_base_weights,
+                test_base_weights,
+                train_label_weights,
+                test_label_weights,
+            ) = QuickAdapterRegressorV3._sklearn_train_test_split(
+                features, labels, weights, sklearn_kwargs
+            )
+            if self._causal_mode:
+                keep_mask = self._train_test_causal_keep_mask(
+                    features, test_features, train_features, unfiltered_df, dk
                 )
-            if causal_mode:
-                row_positions = QuickAdapterRegressorV3._row_positions(features, unfiltered_df)
-                first_test_position = int(row_positions.loc[test_features.index].min())
-                label_horizon_candles = self._label_horizon_candles(dk.pair)
-                train_positions = row_positions.loc[train_features.index]
-                keep_mask = (
-                    train_positions.to_numpy(dtype=np.int64)
-                    < first_test_position - label_horizon_candles
-                )
-                known_at_lookahead = QuickAdapterRegressorV3._known_at_lookahead(
-                    features, unfiltered_df
-                )
-                if known_at_lookahead is not None:
-                    train_known_at_lookahead = known_at_lookahead.loc[train_features.index]
-                    keep_mask &= train_known_at_lookahead.to_numpy(dtype=np.int64) < (
-                        first_test_position - train_positions.to_numpy(dtype=np.int64)
-                    )
-                else:
-                    _log_known_at_none_once(dk.pair, "train_test_split causal guard")
                 (
                     train_features,
                     train_labels,
@@ -2875,7 +2825,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             train_labels = labels
             train_base_weights = weights.base
             train_label_weights = weights.label
-            if causal_mode:
+            if self._causal_mode:
                 keep_mask = self._known_before_position_mask(
                     features, unfiltered_df, dk.pair, len(unfiltered_df)
                 )
@@ -2900,36 +2850,43 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         if feat_dict.get("shuffle_after_split", False):
             parent_seed = sklearn_kwargs.get("random_state")
             shuffle_rng = random.Random(parent_seed) if parent_seed is not None else random.Random()
-            train_features, train_labels, train_base_weights, train_label_weights = (
-                QuickAdapterRegressorV3._shuffle_split_rows(
-                    train_features,
-                    train_labels,
-                    train_base_weights,
-                    train_label_weights,
-                    shuffle_rng.randint(0, 2**31 - 1),
-                )
+            train_group, test_group = QuickAdapterRegressorV3._shuffle_train_test_groups(
+                (train_features, train_labels, train_base_weights, train_label_weights),
+                (test_features, test_labels, test_base_weights, test_label_weights),
+                shuffle_rng,
             )
-            if test_size != 0:
-                test_features, test_labels, test_base_weights, test_label_weights = (
-                    QuickAdapterRegressorV3._shuffle_split_rows(
-                        test_features,
-                        test_labels,
-                        test_base_weights,
-                        test_label_weights,
-                        shuffle_rng.randint(0, 2**31 - 1),
-                    )
-                )
+            (
+                train_features,
+                train_labels,
+                train_base_weights,
+                train_label_weights,
+            ) = train_group
+            (
+                test_features,
+                test_labels,
+                test_base_weights,
+                test_label_weights,
+            ) = test_group
 
         if feat_dict.get("reverse_train_test_order", False):
-            train_features, test_features = test_features, train_features
-            train_labels, test_labels = test_labels, train_labels
-            train_base_weights, test_base_weights = (
-                test_base_weights,
+            (
+                train_features,
+                test_features,
+                train_labels,
+                test_labels,
                 train_base_weights,
-            )
-            train_label_weights, test_label_weights = (
-                test_label_weights,
+                test_base_weights,
                 train_label_weights,
+                test_label_weights,
+            ) = QuickAdapterRegressorV3._reverse_train_test_order(
+                train_features,
+                test_features,
+                train_labels,
+                test_labels,
+                train_base_weights,
+                test_base_weights,
+                train_label_weights,
+                test_label_weights,
             )
 
         train_weights = QuickAdapterRegressorV3._compose_train_weights_with_support(
@@ -2955,6 +2912,112 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             train_weights,
             test_weights,
         )
+
+    @staticmethod
+    def _validate_train_test_split_options(
+        causal_mode: bool,
+        dsp: dict[str, Any],
+        feat_dict: dict[str, Any],
+    ) -> None:
+        """Reject split options that sklearn cannot reconcile by itself."""
+        if causal_mode and dsp.get("shuffle", False):
+            raise ValueError(
+                "feature_parameters.causal_mode=True is incompatible with "
+                "data_split_parameters.shuffle=True"
+            )
+        if causal_mode and feat_dict.get("shuffle_after_split", False):
+            raise ValueError(
+                "feature_parameters.causal_mode=True is incompatible with "
+                "feature_parameters.shuffle_after_split=True"
+            )
+        if causal_mode and feat_dict.get("reverse_train_test_order", False):
+            raise ValueError(
+                "feature_parameters.causal_mode=True is incompatible with "
+                "feature_parameters.reverse_train_test_order=True"
+            )
+        test_size = dsp["test_size"]
+        if isinstance(test_size, bool) or not isinstance(test_size, (int, float)):
+            raise ValueError(
+                f"Invalid data_split_parameters.test_size value {test_size!r}: must be int or float"
+            )
+        if test_size == 0 and feat_dict.get("reverse_train_test_order", False):
+            raise ValueError(
+                "data_split_parameters.test_size=0 is incompatible with "
+                "feature_parameters.reverse_train_test_order=True: the empty "
+                "test slice cannot be promoted to the training slot"
+            )
+
+    @staticmethod
+    def _sklearn_train_test_split(
+        features: pd.DataFrame,
+        labels: pd.DataFrame,
+        weights: SampleWeightInputs,
+        sklearn_kwargs: dict[str, Any],
+    ) -> tuple[Any, ...]:
+        """Run sklearn's split with or without per-row label weights."""
+        if weights.label is None:
+            (
+                train_features,
+                test_features,
+                train_labels,
+                test_labels,
+                train_base_weights,
+                test_base_weights,
+            ) = train_test_split(features, labels, weights.base, **sklearn_kwargs)
+            return (
+                train_features,
+                test_features,
+                train_labels,
+                test_labels,
+                train_base_weights,
+                test_base_weights,
+                None,
+                None,
+            )
+        return tuple(
+            train_test_split(features, labels, weights.base, weights.label, **sklearn_kwargs)
+        )
+
+    def _train_test_causal_keep_mask(
+        self,
+        features: pd.DataFrame,
+        test_features: pd.DataFrame,
+        train_features: pd.DataFrame,
+        unfiltered_df: pd.DataFrame,
+        dk: FreqaiDataKitchen,
+    ) -> Any:
+        """Build the mask that drops rows visible inside the lookahead window."""
+        row_positions = QuickAdapterRegressorV3._row_positions(features, unfiltered_df)
+        first_test_position = int(row_positions.loc[test_features.index].min())
+        label_horizon_candles = self._label_horizon_candles(dk.pair)
+        train_positions = row_positions.loc[train_features.index]
+        keep_mask = (
+            train_positions.to_numpy(dtype=np.int64) < first_test_position - label_horizon_candles
+        )
+        known_at_lookahead = QuickAdapterRegressorV3._known_at_lookahead(features, unfiltered_df)
+        if known_at_lookahead is not None:
+            train_known_at_lookahead = known_at_lookahead.loc[train_features.index]
+            keep_mask &= train_known_at_lookahead.to_numpy(dtype=np.int64) < (
+                first_test_position - train_positions.to_numpy(dtype=np.int64)
+            )
+        else:
+            _log_known_at_none_once(dk.pair, "train_test_split causal guard")
+        return keep_mask
+
+    @staticmethod
+    def _shuffle_train_test_groups(
+        train_groups: tuple[Any, ...],
+        test_groups: tuple[Any, ...],
+        shuffle_rng: random.Random,
+    ) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+        """Shuffle train and test row order with one shared random generator."""
+
+        def shuffle_group(groups: tuple[Any, ...]) -> tuple[Any, ...]:
+            return QuickAdapterRegressorV3._shuffle_split_rows(
+                groups[0], groups[1], groups[2], groups[3], shuffle_rng.randint(0, 2**31 - 1)
+            )
+
+        return shuffle_group(train_groups), shuffle_group(test_groups)
 
     def _build_sample_weight_inputs(
         self,
@@ -3808,7 +3871,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         raise ValueError(invalid)
 
     @staticmethod
-    def _reverse_timeseries_order(
+    def _reverse_train_test_order(
         train_features: Any,
         test_features: Any,
         train_labels: Any,
@@ -3944,7 +4007,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                 test_base_weights,
                 train_label_weights,
                 test_label_weights,
-            ) = QuickAdapterRegressorV3._reverse_timeseries_order(
+            ) = QuickAdapterRegressorV3._reverse_train_test_order(
                 train_features,
                 test_features,
                 train_labels,
@@ -5306,10 +5369,32 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             )
 
     @staticmethod
+    @staticmethod
     def _normalize_objective_values(
         objective_values_matrix: NDArray[np.floating],
         directions: list[optuna.study.StudyDirection],
     ) -> NDArray[np.floating]:
+        QuickAdapterRegressorV3._validate_objective_matrix(objective_values_matrix, directions)
+        n_objectives = objective_values_matrix.shape[1]
+        normalized_matrix = np.zeros_like(objective_values_matrix, dtype=float)
+        for i in range(n_objectives):
+            normalized_matrix[:, i] = QuickAdapterRegressorV3._normalize_objective_column(
+                objective_values_matrix[:, i], directions[i]
+            )
+
+        if not np.all(np.isfinite(normalized_matrix)):
+            raise ValueError(
+                "Invalid normalized_matrix: must contain only finite values after normalization"
+            )
+
+        return normalized_matrix
+
+    @staticmethod
+    def _validate_objective_matrix(
+        objective_values_matrix: NDArray[np.floating],
+        directions: list[optuna.study.StudyDirection],
+    ) -> None:
+        """Validate the study-history matrix shape and its directions."""
         if objective_values_matrix.ndim != 2:
             raise ValueError(
                 f"Invalid objective_values_matrix (shape={objective_values_matrix.shape}, "
@@ -5327,63 +5412,77 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                 f"Invalid directions: length ({len(directions)}) must match number of objectives ({n_objectives})"
             )
 
-        normalized_matrix = np.zeros_like(objective_values_matrix, dtype=float)
+    @staticmethod
+    @staticmethod
+    def _objective_inf_bounds(
+        current_column: NDArray[np.floating],
+        current_direction: optuna.study.StudyDirection,
+    ) -> NDArray[np.floating]:
+        """Map infinite values to 0/1 according to the optimization direction."""
+        is_neg_inf_mask = np.isneginf(current_column)
+        is_pos_inf_mask = np.isposinf(current_column)
+        normalized = np.zeros_like(current_column, dtype=float)
+        if current_direction == optuna.study.StudyDirection.MAXIMIZE:
+            normalized[is_neg_inf_mask] = 0.0
+            normalized[is_pos_inf_mask] = 1.0
+        else:
+            normalized[is_neg_inf_mask] = 1.0
+            normalized[is_pos_inf_mask] = 0.0
+        return normalized
 
-        for i in range(n_objectives):
-            current_column = objective_values_matrix[:, i]
-            current_direction = directions[i]
+    @staticmethod
+    def _normalize_finite_objective_values(
+        finite_col: NDArray[np.floating],
+        current_direction: optuna.study.StudyDirection,
+        has_pos_inf: bool,
+        has_neg_inf: bool,
+    ) -> NDArray[np.floating]:
+        """Scale finite values, collapsing near-constant columns to 0.5."""
+        finite_min_val = np.min(finite_col)
+        finite_max_val = np.max(finite_col)
+        finite_range_val = finite_max_val - finite_min_val
 
-            is_neg_inf_mask = np.isneginf(current_column)
-            is_pos_inf_mask = np.isposinf(current_column)
+        if finite_range_val < 10 * np.finfo(float).eps:
+            if has_pos_inf and has_neg_inf:
+                return np.full_like(finite_col, 0.5)
+            if has_pos_inf:
+                return np.full_like(
+                    finite_col,
+                    0.0 if current_direction == optuna.study.StudyDirection.MAXIMIZE else 1.0,
+                )
+            if has_neg_inf:
+                return np.full_like(
+                    finite_col,
+                    1.0 if current_direction == optuna.study.StudyDirection.MAXIMIZE else 0.0,
+                )
+            return np.full_like(finite_col, 0.5)
 
-            if current_direction == optuna.study.StudyDirection.MAXIMIZE:
-                normalized_matrix[is_neg_inf_mask, i] = 0.0
-                normalized_matrix[is_pos_inf_mask, i] = 1.0
-            else:
-                normalized_matrix[is_neg_inf_mask, i] = 1.0
-                normalized_matrix[is_pos_inf_mask, i] = 0.0
+        if current_direction == optuna.study.StudyDirection.MAXIMIZE:
+            return (finite_col - finite_min_val) / finite_range_val
+        return (finite_max_val - finite_col) / finite_range_val
 
-            is_finite_mask = np.isfinite(current_column)
+    @staticmethod
+    def _normalize_objective_column(
+        current_column: NDArray[np.floating],
+        current_direction: optuna.study.StudyDirection,
+    ) -> NDArray[np.floating]:
+        """Scale one objective column to [0, 1], honoring its direction."""
+        is_neg_inf_mask = np.isneginf(current_column)
+        is_pos_inf_mask = np.isposinf(current_column)
+        normalized = QuickAdapterRegressorV3._objective_inf_bounds(
+            current_column, current_direction
+        )
 
-            if np.any(is_finite_mask):
-                finite_col = current_column[is_finite_mask]
-                finite_min_val = np.min(finite_col)
-                finite_max_val = np.max(finite_col)
-                finite_range_val = finite_max_val - finite_min_val
-
-                if finite_range_val < 10 * np.finfo(float).eps:
-                    if np.any(is_pos_inf_mask) and np.any(is_neg_inf_mask):
-                        normalized_matrix[is_finite_mask, i] = 0.5
-                    elif np.any(is_pos_inf_mask):
-                        normalized_matrix[is_finite_mask, i] = (
-                            0.0
-                            if current_direction == optuna.study.StudyDirection.MAXIMIZE
-                            else 1.0
-                        )
-                    elif np.any(is_neg_inf_mask):
-                        normalized_matrix[is_finite_mask, i] = (
-                            1.0
-                            if current_direction == optuna.study.StudyDirection.MAXIMIZE
-                            else 0.0
-                        )
-                    else:
-                        normalized_matrix[is_finite_mask, i] = 0.5
-                else:
-                    if current_direction == optuna.study.StudyDirection.MAXIMIZE:
-                        normalized_matrix[is_finite_mask, i] = (
-                            finite_col - finite_min_val
-                        ) / finite_range_val
-                    else:
-                        normalized_matrix[is_finite_mask, i] = (
-                            finite_max_val - finite_col
-                        ) / finite_range_val
-
-        if not np.all(np.isfinite(normalized_matrix)):
-            raise ValueError(
-                "Invalid normalized_matrix: must contain only finite values after normalization"
+        is_finite_mask = np.isfinite(current_column)
+        if np.any(is_finite_mask):
+            normalized[is_finite_mask] = QuickAdapterRegressorV3._normalize_finite_objective_values(
+                current_column[is_finite_mask],
+                current_direction,
+                bool(np.any(is_pos_inf_mask)),
+                bool(np.any(is_neg_inf_mask)),
             )
 
-        return normalized_matrix
+        return normalized
 
     @staticmethod
     def _non_constant_objective_indices(
