@@ -5564,13 +5564,11 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         n_clusters = round((np.log2(n_uniques) + np.sqrt(n_uniques)) / 2.0)
         return min(max(lower_bound, n_clusters), upper_bound)
 
-    def _calculate_distances(
-        self,
+    @staticmethod
+    def _validate_selection_matrix(
         normalized_matrix: NDArray[np.floating],
-        selection_method: SelectionMethod,
-        objective_indices: NDArray[np.intp] | None = None,
-        original_n_objectives: int | None = None,
-    ) -> NDArray[np.floating]:
+    ) -> tuple[int, int]:
+        """Validate the normalized matrix used for label selection."""
         if normalized_matrix.ndim != 2:
             raise ValueError(
                 f"Invalid normalized_matrix (shape={normalized_matrix.shape}, "
@@ -5586,13 +5584,27 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             raise ValueError(
                 "Invalid normalized_matrix: must contain only finite values (no NaN or inf)"
             )
+        return n_samples, n_objectives
 
-        label_config = self._resolve_label_method_config(selection_method)
-        method = label_config["method"]
-        category = label_config["category"]
+    @staticmethod
+    def _filter_cluster_positive_weights(
+        normalized_matrix: NDArray[np.floating],
+        weights: NDArray[np.floating],
+    ) -> tuple[NDArray[np.floating], NDArray[np.floating]]:
+        """Drop zero-weight objectives before cluster-based selection."""
+        positive_weight = weights > 0.0
+        if not np.all(positive_weight):
+            return normalized_matrix[:, positive_weight], weights[positive_weight]
+        return normalized_matrix, weights
 
-        label_p_order = self.ft_params.get("label_p_order")
-        label_weights = self.ft_params.get("label_weights")
+    def _resolve_projected_label_weights(
+        self,
+        label_weights: Any,
+        original_n_objectives: int | None,
+        objective_indices: NDArray[np.intp] | None,
+        n_objectives: int,
+    ) -> NDArray[np.floating]:
+        """Slice per-objective label weights down to the active objectives."""
         if (
             label_weights is not None
             and original_n_objectives is not None
@@ -5630,17 +5642,124 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                     label_weights = None
                 else:
                     label_weights = sliced_weights
-        weights = QuickAdapterRegressorV3._validate_label_weights(
+        return QuickAdapterRegressorV3._validate_label_weights(
             label_weights,
             n_objectives,
             ctx="label_weights",
             mode=_VALIDATION_MODES[1],  # "raise"
         )
+
+    @staticmethod
+    def _distance_based_selection(
+        normalized_matrix: NDArray[np.floating],
+        selection_method: SelectionMethod,
+        method: str,
+        distance_metric: str,
+        weights: NDArray[np.floating],
+        p: float | None,
+        distance_kwargs: dict[str, Any],
+    ) -> NDArray[np.floating]:
+        """Score a distance-category label method."""
+        if method == QuickAdapterRegressorV3._METHOD_COMPROMISE_PROGRAMMING:
+            return QuickAdapterRegressorV3._compromise_programming_scores(
+                normalized_matrix,
+                distance_metric,
+                weights=weights,
+                p=p,
+                distance_kwargs=distance_kwargs,
+            )
+        if method == QuickAdapterRegressorV3._METHOD_TOPSIS:
+            return QuickAdapterRegressorV3._topsis_scores(
+                normalized_matrix,
+                distance_metric,
+                weights=weights,
+                p=p,
+                distance_kwargs=distance_kwargs,
+            )
+        raise ValueError(
+            enum_error_message(
+                "label_method",
+                selection_method,
+                QuickAdapterRegressorV3._SELECTION_METHODS,
+            )
+        )
+
+    @staticmethod
+    def _density_based_selection(
+        normalized_matrix: NDArray[np.floating],
+        selection_method: SelectionMethod,
+        method: str,
+        label_config: dict[str, Any],
+        weights: NDArray[np.floating],
+        p: float | None,
+        distance_kwargs: dict[str, Any],
+    ) -> NDArray[np.floating]:
+        """Score a density-category label method."""
+        density_method = cast("DensityMethod", method)
+        density_metric = label_config["distance_metric"]
+
+        if density_method == QuickAdapterRegressorV3._DENSITY_KNN:
+            knn_n_neighbors = int(label_config["n_neighbors"])
+            knn_aggregation = cast("DensityAggregation", label_config["aggregation"])
+            if knn_aggregation not in QuickAdapterRegressorV3._DENSITY_AGGREGATIONS_SET:
+                raise ValueError(
+                    f"Invalid aggregation value in label_config {knn_aggregation!r}: "
+                    f"supported values are {', '.join(QuickAdapterRegressorV3._DENSITY_AGGREGATIONS)}"
+                )
+            knn_aggregation_param = label_config["aggregation_param"]
+            return QuickAdapterRegressorV3._knn_based_selection(
+                normalized_matrix,
+                knn_aggregation,
+                distance_metric=density_metric,
+                n_neighbors=knn_n_neighbors,
+                weights=weights,
+                p=p,
+                aggregation_param=knn_aggregation_param,
+                distance_kwargs=distance_kwargs,
+            )
+
+        if density_method == QuickAdapterRegressorV3._DENSITY_MEDOID:
+            return QuickAdapterRegressorV3._pairwise_distance_sums(
+                normalized_matrix,
+                density_metric,
+                weights=weights,
+                p=p,
+                distance_kwargs=distance_kwargs,
+            )
+
+        raise ValueError(
+            enum_error_message(
+                "label_method",
+                selection_method,
+                QuickAdapterRegressorV3._SELECTION_METHODS,
+            )
+        )
+
+    def _calculate_distances(
+        self,
+        normalized_matrix: NDArray[np.floating],
+        selection_method: SelectionMethod,
+        objective_indices: NDArray[np.intp] | None = None,
+        original_n_objectives: int | None = None,
+    ) -> NDArray[np.floating]:
+        n_samples, n_objectives = QuickAdapterRegressorV3._validate_selection_matrix(
+            normalized_matrix
+        )
+
+        label_config = self._resolve_label_method_config(selection_method)
+        method = label_config["method"]
+        category = label_config["category"]
+
+        weights = self._resolve_projected_label_weights(
+            self.ft_params.get("label_weights"),
+            original_n_objectives,
+            objective_indices,
+            n_objectives,
+        )
         if category == QuickAdapterRegressorV3._CATEGORY_CLUSTER:
-            positive_weight = weights > 0.0
-            if not np.all(positive_weight):
-                normalized_matrix = normalized_matrix[:, positive_weight]
-                weights = weights[positive_weight]
+            normalized_matrix, weights = QuickAdapterRegressorV3._filter_cluster_positive_weights(
+                normalized_matrix, weights
+            )
 
         if n_samples == 1 and method in {
             QuickAdapterRegressorV3._SELECTION_MEDOID,
@@ -5654,7 +5773,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         distance_metric = label_config["distance_metric"]
         p = QuickAdapterRegressorV3._resolve_p_order(
             distance_metric,
-            label_p_order,
+            self.ft_params.get("label_p_order"),
             ctx=f"label_p_order for {method}",
             mode=_VALIDATION_MODES[2],  # "none"
         )
@@ -5672,22 +5791,15 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         )
 
         if category == QuickAdapterRegressorV3._CATEGORY_DISTANCE:
-            if method == QuickAdapterRegressorV3._METHOD_COMPROMISE_PROGRAMMING:
-                return QuickAdapterRegressorV3._compromise_programming_scores(
-                    normalized_matrix,
-                    distance_metric,
-                    weights=weights,
-                    p=p,
-                    distance_kwargs=distance_kwargs,
-                )
-            if method == QuickAdapterRegressorV3._METHOD_TOPSIS:
-                return QuickAdapterRegressorV3._topsis_scores(
-                    normalized_matrix,
-                    distance_metric,
-                    weights=weights,
-                    p=p,
-                    distance_kwargs=distance_kwargs,
-                )
+            return QuickAdapterRegressorV3._distance_based_selection(
+                normalized_matrix,
+                selection_method,
+                method,
+                distance_metric,
+                weights,
+                p,
+                distance_kwargs,
+            )
 
         if category == QuickAdapterRegressorV3._CATEGORY_CLUSTER:
             cluster_metric = label_config["distance_metric"]
@@ -5706,37 +5818,15 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             )
 
         if category == QuickAdapterRegressorV3._CATEGORY_DENSITY:
-            density_method = cast("DensityMethod", method)
-            density_metric = label_config["distance_metric"]
-
-            if density_method == QuickAdapterRegressorV3._DENSITY_KNN:
-                knn_n_neighbors = int(label_config["n_neighbors"])
-                knn_aggregation = cast("DensityAggregation", label_config["aggregation"])
-                if knn_aggregation not in QuickAdapterRegressorV3._DENSITY_AGGREGATIONS_SET:
-                    raise ValueError(
-                        f"Invalid aggregation value in label_config {knn_aggregation!r}: "
-                        f"supported values are {', '.join(QuickAdapterRegressorV3._DENSITY_AGGREGATIONS)}"
-                    )
-                knn_aggregation_param = label_config["aggregation_param"]
-                return QuickAdapterRegressorV3._knn_based_selection(
-                    normalized_matrix,
-                    knn_aggregation,
-                    distance_metric=density_metric,
-                    n_neighbors=knn_n_neighbors,
-                    weights=weights,
-                    p=p,
-                    aggregation_param=knn_aggregation_param,
-                    distance_kwargs=distance_kwargs,
-                )
-
-            if density_method == QuickAdapterRegressorV3._DENSITY_MEDOID:
-                return QuickAdapterRegressorV3._pairwise_distance_sums(
-                    normalized_matrix,
-                    density_metric,
-                    weights=weights,
-                    p=p,
-                    distance_kwargs=distance_kwargs,
-                )
+            return QuickAdapterRegressorV3._density_based_selection(
+                normalized_matrix,
+                selection_method,
+                method,
+                label_config,
+                weights,
+                p,
+                distance_kwargs,
+            )
 
         raise ValueError(
             enum_error_message(
@@ -6167,6 +6257,113 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             )
         return None
 
+    @staticmethod
+    def _validate_study_directions(
+        direction: optuna.study.StudyDirection | None,
+        directions: list[optuna.study.StudyDirection] | None,
+    ) -> bool:
+        """Return whether a single-objective study was requested."""
+        if direction is not None and directions is not None:
+            raise ValueError(
+                "Cannot specify both 'direction' and 'directions'. Use one or the other"
+            )
+        if direction is not None:
+            return True
+        if directions is None or len(directions) < 2:
+            raise ValueError("Multi-objective study must have at least 2 objectives specified")
+        return False
+
+    @staticmethod
+    def _optuna_study_setup(
+        storage: Any,
+        mismatch_preserved: bool,
+        exception_message: str | None,
+        warning_message: str | None,
+    ) -> dict[str, Any]:
+        """Bundle the study preparation outcome for the calling log statements."""
+        return {
+            "storage": storage,
+            "mismatch_preserved": mismatch_preserved,
+            "exception_message": exception_message,
+            "warning_message": warning_message,
+            "exc_info": None,
+        }
+
+    @staticmethod
+    def _prepare_optuna_study(
+        model: "QuickAdapterRegressorV3",
+        pair: str,
+        namespace: OptunaNamespace,
+        study_name: str,
+        study_marker: Any,
+        continuous: bool,
+    ) -> dict[str, Any]:
+        """Create storage and resolve the marker before the study is created.
+
+        Returns a mapping with ``storage``, ``mismatch_preserved``,
+        ``exception_message``, ``warning_message`` and ``exc_info``. The caller
+        performs the logging so record metadata is unchanged, and the captured
+        ``exc_info`` keeps the original traceback in deferred error logs. A
+        ``None`` storage aborts creation without an error message.
+        """
+        try:
+            storage = model.optuna_create_storage(pair)
+        except Exception as exc:
+            return {
+                "storage": None,
+                "mismatch_preserved": False,
+                "exception_message": (
+                    f"[{pair}] Optuna {namespace} storage creation failed for study {study_name}"
+                ),
+                "warning_message": None,
+                "exc_info": exc,
+            }
+
+        # Non-live HPO is point-in-time: reset the study each optimization and
+        # never persist best params. Warm start still seeds it from the previous
+        # cutoff's in-memory best, which stays causal as it predates the current cutoff.
+        if continuous:
+            QuickAdapterRegressorV3.optuna_delete_study(pair, namespace, study_name, storage)
+            return QuickAdapterRegressorV3._optuna_study_setup(storage, False, None, None)
+
+        if study_marker is None:
+            return QuickAdapterRegressorV3._optuna_study_setup(storage, False, None, None)
+
+        try:
+            existing_study = QuickAdapterRegressorV3.optuna_load_study(study_name, storage)
+            existing_marker = (
+                existing_study.user_attrs.get(study_marker.user_attr_key)
+                if existing_study is not None
+                else None
+            )
+        except Exception as exc:
+            return {
+                "storage": None,
+                "mismatch_preserved": False,
+                "exception_message": (
+                    f"[{pair}] Optuna {namespace} study {study_name} inspection failed"
+                ),
+                "warning_message": None,
+                "exc_info": exc,
+            }
+
+        if existing_study is None or study_marker.is_compatible(existing_marker):
+            return QuickAdapterRegressorV3._optuna_study_setup(storage, False, None, None)
+
+        reset_study = study_marker.reset_on_mismatch
+        warning = (
+            f"[{pair}] Optuna {namespace} study {study_name}: "
+            f"Stored {study_marker.user_attr_key} {existing_marker!r} "
+            f"incompatible with current; "
+            f"{'resetting' if reset_study else 'preserving'} study"
+        )
+        if not reset_study:
+            return QuickAdapterRegressorV3._optuna_study_setup(storage, True, None, warning)
+
+        if not QuickAdapterRegressorV3.optuna_delete_study(pair, namespace, study_name, storage):
+            return QuickAdapterRegressorV3._optuna_study_setup(None, False, None, warning)
+        return QuickAdapterRegressorV3._optuna_study_setup(storage, False, None, warning)
+
     def optuna_create_study(
         self,
         pair: str,
@@ -6174,63 +6371,33 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         direction: optuna.study.StudyDirection | None = None,
         directions: list[optuna.study.StudyDirection] | None = None,
     ) -> optuna.study.Study | None:
-        if direction is not None and directions is not None:
-            raise ValueError(
-                "Cannot specify both 'direction' and 'directions'. Use one or the other"
-            )
-
-        is_study_single_objective = direction is not None and directions is None
-        if not is_study_single_objective and (directions is None or len(directions) < 2):
-            raise ValueError("Multi-objective study must have at least 2 objectives specified")
+        is_study_single_objective = QuickAdapterRegressorV3._validate_study_directions(
+            direction, directions
+        )
 
         identifier = self.freqai_info.get("identifier")
         study_name = f"{identifier}-{pair}-{namespace}"
         study_marker = self._optuna_study_marker(namespace)
 
-        try:
-            storage = self.optuna_create_storage(pair)
-        except Exception:
-            logger.exception(
-                f"[{pair}] Optuna {namespace} storage creation failed for study {study_name}"
-            )
-            return None
-
         # Non-live HPO is point-in-time: reset the study each optimization and
         # never persist best params. Warm start still seeds it from the previous
-        # cutoff's in-memory best, which stays causal as it predates the current
-        # cutoff.
+        # cutoff's in-memory best, which stays causal as it predates the current cutoff.
         continuous = self._optuna_config.get("continuous") or not self.live
-        study_marker_mismatch_preserved = False
-        if continuous:
-            QuickAdapterRegressorV3.optuna_delete_study(pair, namespace, study_name, storage)
-        elif study_marker is not None:
-            try:
-                existing_study = QuickAdapterRegressorV3.optuna_load_study(study_name, storage)
-                existing_marker = (
-                    existing_study.user_attrs.get(study_marker.user_attr_key)
-                    if existing_study is not None
-                    else None
-                )
-            except Exception:
-                logger.exception(
-                    f"[{pair}] Optuna {namespace} study {study_name} inspection failed"
-                )
-                return None
-            if existing_study is not None and not study_marker.is_compatible(existing_marker):
-                reset_study = study_marker.reset_on_mismatch
-                logger.warning(
-                    f"[{pair}] Optuna {namespace} study {study_name}: "
-                    f"Stored {study_marker.user_attr_key} {existing_marker!r} "
-                    f"incompatible with current; "
-                    f"{'resetting' if reset_study else 'preserving'} study"
-                )
-                if reset_study:
-                    if not QuickAdapterRegressorV3.optuna_delete_study(
-                        pair, namespace, study_name, storage
-                    ):
-                        return None
-                else:
-                    study_marker_mismatch_preserved = True
+
+        setup = QuickAdapterRegressorV3._prepare_optuna_study(
+            self, pair, namespace, study_name, study_marker, continuous
+        )
+        error = setup["exception_message"]
+        if error is not None:
+            logger.exception(error, exc_info=setup["exc_info"])
+            return None
+        warning = setup["warning_message"]
+        if warning is not None:
+            logger.warning(warning)
+        storage = setup["storage"]
+        if storage is None:
+            return None
+        study_marker_mismatch_preserved = setup["mismatch_preserved"]
 
         samplers, sampler = self.optuna_samplers_by_namespace(namespace)
         if sampler not in samplers:
