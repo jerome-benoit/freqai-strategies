@@ -1478,6 +1478,55 @@ def migrate_config(config: dict[str, Any], logger: Logger) -> None:
         _warn_config_deprecation_once(old_path, message, logger)
 
 
+def _label_default_config(
+    config: dict[str, Any], config_name: str, logger: Logger
+) -> dict[str, Any]:
+    """Per-label ``default`` mapping, or an empty one when the value is invalid."""
+    default_config = config.get("default", {})
+    if not isinstance(default_config, dict):
+        logger.warning(
+            f"Invalid {config_name} default value {default_config!r}: must be a mapping, using defaults"
+        )
+        return {}
+    return default_config
+
+
+def _validated_label_columns(
+    columns_config: Any,
+    config_name: str,
+    validate_fn: ValidateParamsFn,
+    defaults_dict: dict[str, Any],
+    logger: Logger,
+) -> dict[str, dict[str, Any]]:
+    """Validate the per-column mappings of a per-label configuration."""
+    if not isinstance(columns_config, dict):
+        logger.warning(
+            f"Invalid {config_name} columns value {columns_config!r}: must be a mapping, ignoring"
+        )
+        columns_config = {}
+    validated_columns: dict[str, dict[str, Any]] = {}
+    for col_pattern, col_config in columns_config.items():
+        if not isinstance(col_config, dict):
+            logger.warning(
+                f"Invalid {config_name} columns[{col_pattern!r}] value {col_config!r}: must be a mapping, ignoring"
+            )
+            continue
+        validated_col: dict[str, Any] = {}
+        for key, value in col_config.items():
+            if key in defaults_dict:
+                validated = validate_fn(
+                    {key: value}, logger, f"{config_name}.columns[{col_pattern!r}]"
+                )
+                validated_col[key] = validated[key]
+            else:
+                logger.warning(
+                    f"Unknown {config_name}.columns[{col_pattern!r}] key {key!r}, ignoring"
+                )
+        if validated_col:
+            validated_columns[col_pattern] = validated_col
+    return validated_columns
+
+
 def _get_label_config(
     config: dict[str, Any],
     logger: Logger,
@@ -1491,47 +1540,15 @@ def _get_label_config(
             logger.warning(
                 f"{config_name} uses per-label format, ignoring sibling flat keys {ignored_keys!r}"
             )
-
-        default_config = config.get("default", {})
-        if not isinstance(default_config, dict):
-            logger.warning(
-                f"Invalid {config_name} default value {default_config!r}: must be a mapping, using defaults"
-            )
-            default_config = {}
-
+        default_config = _label_default_config(config, config_name, logger)
         validated_default = validate_fn(default_config, logger, f"{config_name}.default")
-
-        columns_config = config.get("columns", {})
-        if not isinstance(columns_config, dict):
-            logger.warning(
-                f"Invalid {config_name} columns value {columns_config!r}: must be a mapping, ignoring"
-            )
-            columns_config = {}
-
-        validated_columns: dict[str, dict[str, Any]] = {}
-        for col_pattern, col_config in columns_config.items():
-            if not isinstance(col_config, dict):
-                logger.warning(
-                    f"Invalid {config_name} columns[{col_pattern!r}] value {col_config!r}: must be a mapping, ignoring"
-                )
-                continue
-            validated_col: dict[str, Any] = {}
-            for key, value in col_config.items():
-                if key in defaults_dict:
-                    temp = {key: value}
-                    validated = validate_fn(temp, logger, f"{config_name}.columns[{col_pattern!r}]")
-                    validated_col[key] = validated[key]
-                else:
-                    logger.warning(
-                        f"Unknown {config_name}.columns[{col_pattern!r}] key {key!r}, ignoring"
-                    )
-            if validated_col:
-                validated_columns[col_pattern] = validated_col
-
+        validated_columns = _validated_label_columns(
+            config.get("columns", {}), config_name, validate_fn, defaults_dict, logger
+        )
         return {"default": validated_default, "columns": validated_columns}
-    else:
-        validated_default = validate_fn(config, logger, config_name)
-        return {"default": validated_default, "columns": {}}
+
+    validated_default = validate_fn(config, logger, config_name)
+    return {"default": validated_default, "columns": {}}
 
 
 def _validate_smoothing_method_mode(
@@ -2914,6 +2931,72 @@ class LabelWeightImputationMasks:
     stable_release_index: int
 
 
+def _empty_imputation_masks(n_indices: int) -> LabelWeightImputationMasks:
+    """Masks for strategies that never defer any pivot."""
+    zeros = np.zeros(n_indices, dtype=bool)
+    return LabelWeightImputationMasks(zeros, zeros.copy(), -1)
+
+
+def _single_metric_imputation_masks(
+    strategy: str, metrics: dict[str, list[float]], n_indices: int
+) -> LabelWeightImputationMasks:
+    """Dependency and leading-stable masks for a single named metric."""
+    values = np.asarray(metrics[strategy], dtype=float)
+    if values.size == 0:
+        return _empty_imputation_masks(n_indices)
+    if values.shape != (n_indices,):
+        raise ValueError(
+            f"Invalid metric {strategy!r} shape {values.shape}: must be ({n_indices},)"
+        )
+    dependency = _nonfinite_imputation_dependency_mask(values)
+    leading_stable = np.zeros(n_indices, dtype=bool)
+    finite = ~dependency
+    release_index = -1
+    if finite.any():
+        first_finite = int(np.argmax(finite))
+        if first_finite > 0:
+            leading_stable[:first_finite] = True
+            release_index = first_finite
+    return LabelWeightImputationMasks(dependency, leading_stable, release_index)
+
+
+def _combined_component_dependencies(
+    pipeline: Any, n_indices: int
+) -> tuple[NDArray[np.bool_], list[int], bool]:
+    """Union of component dependency masks and their leading finite indices."""
+    dependency_mask = np.zeros(n_indices, dtype=bool)
+    first_finite_indices: list[int] = []
+    every_component_has_finite = True
+    for _metric_name, values_array, _coefficient in pipeline.selected:
+        component_finite = np.isfinite(values_array)
+        dependency_mask |= ~component_finite
+        if component_finite.any():
+            first_finite_indices.append(int(np.argmax(component_finite)))
+        else:
+            # An all-non-finite component never confirms a finite weight
+            # in-frame, so it has no first_finite release candle; block the
+            # leading release and defer these pivots to n conservatively.
+            every_component_has_finite = False
+    return dependency_mask, first_finite_indices, every_component_has_finite
+
+
+def _combined_leading_stable(
+    combined_weights: NDArray[np.floating],
+    first_finite_indices: list[int],
+    every_component_has_finite: bool,
+    n_indices: int,
+) -> tuple[NDArray[np.bool_], int]:
+    """Leading stable release for the combined aggregate, if it is provable."""
+    leading_stable = np.zeros(n_indices, dtype=bool)
+    release_index = -1
+    if every_component_has_finite and first_finite_indices and min(first_finite_indices) >= 1:
+        stable_length = min(first_finite_indices)
+        if not combined_weights[:stable_length].any():
+            leading_stable[:stable_length] = True
+            release_index = max(first_finite_indices)
+    return leading_stable, release_index
+
+
 def compute_label_weight_imputation_dependency_mask(
     n_indices: int,
     metrics: dict[str, list[float]],
@@ -2951,10 +3034,6 @@ def compute_label_weight_imputation_dependency_mask(
     label_weighting = {**DEFAULTS_LABEL_WEIGHTING, **weighting_config}
     strategy = label_weighting["strategy"]
 
-    def _empty_masks() -> LabelWeightImputationMasks:
-        zeros = np.zeros(n_indices, dtype=bool)
-        return LabelWeightImputationMasks(zeros, zeros.copy(), -1)
-
     if strategy == WEIGHT_STRATEGIES[0]:  # "none"
         raise ValueError(
             "compute_label_weight_imputation_dependency_mask must not be called "
@@ -2962,25 +3041,9 @@ def compute_label_weight_imputation_dependency_mask(
             "weighting is disabled"
         )
     if strategy == WEIGHT_STRATEGIES[1]:  # "uniform"
-        return _empty_masks()
+        return _empty_imputation_masks(n_indices)
     if strategy in metrics:
-        values = np.asarray(metrics[strategy], dtype=float)
-        if values.size == 0:
-            return _empty_masks()
-        if values.shape != (n_indices,):
-            raise ValueError(
-                f"Invalid metric {strategy!r} shape {values.shape}: must be ({n_indices},)"
-            )
-        dependency = _nonfinite_imputation_dependency_mask(values)
-        leading_stable = np.zeros(n_indices, dtype=bool)
-        finite = ~dependency
-        release_index = -1
-        if finite.any():
-            first_finite = int(np.argmax(finite))
-            if first_finite > 0:
-                leading_stable[:first_finite] = True
-                release_index = first_finite
-        return LabelWeightImputationMasks(dependency, leading_stable, release_index)
+        return _single_metric_imputation_masks(strategy, metrics, n_indices)
     if strategy != WEIGHT_STRATEGIES[8]:  # "combined"
         raise ValueError(_invalid_weight_strategy_message(strategy, metrics))
 
@@ -2992,35 +3055,21 @@ def compute_label_weight_imputation_dependency_mask(
         impute=_impute_weights,
         expected_length=n_indices,
     )
-
-    dependency_mask = np.zeros(n_indices, dtype=bool)
-    first_finite_indices: list[int] = []
-    every_component_has_finite = True
-    for _metric_name, values_array, _coefficient in pipeline.selected:
-        component_finite = np.isfinite(values_array)
-        dependency_mask |= ~component_finite
-        if component_finite.any():
-            first_finite_indices.append(int(np.argmax(component_finite)))
-        else:
-            # An all-non-finite component never confirms a finite weight
-            # in-frame, so it has no first_finite release candle; block the
-            # leading release and defer these pivots to n conservatively.
-            every_component_has_finite = False
-
+    dependency_mask, first_finite_indices, every_component_has_finite = (
+        _combined_component_dependencies(pipeline, n_indices)
+    )
     if len(pipeline.selected) == 0:
         empty = np.zeros(n_indices, dtype=bool)
         return LabelWeightImputationMasks(dependency_mask, empty, -1)
 
     combined_weights = pipeline.combined_weights
     dependency_mask |= _nonfinite_imputation_dependency_mask(combined_weights)
-
-    leading_stable = np.zeros(n_indices, dtype=bool)
-    release_index = -1
-    if every_component_has_finite and first_finite_indices and min(first_finite_indices) >= 1:
-        stable_length = min(first_finite_indices)
-        if not combined_weights[:stable_length].any():
-            leading_stable[:stable_length] = True
-            release_index = max(first_finite_indices)
+    leading_stable, release_index = _combined_leading_stable(
+        combined_weights,
+        first_finite_indices,
+        every_component_has_finite,
+        n_indices,
+    )
     return LabelWeightImputationMasks(dependency_mask, leading_stable, release_index)
 
 

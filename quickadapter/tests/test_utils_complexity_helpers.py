@@ -512,6 +512,126 @@ class TestLabelBestParamsRejections(unittest.TestCase):
         )
 
 
+_LABEL_DEFAULTS = {"strategy": 0.5, "weight_cap": 5.0, "epsilon": 1e-6}
+
+
+def _validate_label_params(params: object, logger: object, context: str) -> dict:
+    """Minimal validator used by the label-config helper tests."""
+    if not isinstance(params, dict):
+        raise ValueError(f"{context}: not a mapping")
+    out: dict = {}
+    for key, value in params.items():
+        if key not in _LABEL_DEFAULTS:
+            raise ValueError(f"{context}: unknown key {key!r}")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+            raise ValueError(f"{context}: {key} must be a non-negative number")
+        out[key] = value
+    return out
+
+
+class TestLabelConfigHelpers(unittest.TestCase):
+    def test_invalid_default_falls_back_to_empty(self) -> None:
+        logger = RecordingLogger()
+        self.assertEqual(
+            Utils._label_default_config({"default": "bad"}, "label_weighting", logger), {}
+        )
+        self.assertEqual(
+            logger.warnings[-1],
+            "Invalid label_weighting default value 'bad': must be a mapping, using defaults",
+        )
+        self.assertEqual(
+            Utils._label_default_config({"default": {"strategy": 0.5}}, "x", logger),
+            {"strategy": 0.5},
+        )
+
+    def test_invalid_columns_are_ignored_with_a_warning(self) -> None:
+        logger = RecordingLogger()
+        self.assertEqual(
+            Utils._validated_label_columns(
+                "bad", "label_weighting", _validate_label_params, _LABEL_DEFAULTS, logger
+            ),
+            {},
+        )
+        self.assertEqual(
+            logger.warnings[-1],
+            "Invalid label_weighting columns value 'bad': must be a mapping, ignoring",
+        )
+        self.assertEqual(
+            Utils._validated_label_columns(
+                {"m": "bad"}, "label_weighting", _validate_label_params, _LABEL_DEFAULTS, logger
+            ),
+            {},
+        )
+        self.assertIn("columns['m'] value", logger.warnings[-1])
+
+    def test_known_and_unknown_column_keys(self) -> None:
+        logger = RecordingLogger()
+        columns = Utils._validated_label_columns(
+            {"m": {"strategy": 0.5, "weight_cap": 2.0, "unknown": 1.0}},
+            "label_weighting",
+            _validate_label_params,
+            _LABEL_DEFAULTS,
+            logger,
+        )
+        self.assertEqual(columns, {"m": {"strategy": 0.5, "weight_cap": 2.0}})
+        self.assertEqual(
+            logger.warnings[-1],
+            "Unknown label_weighting.columns['m'] key 'unknown', ignoring",
+        )
+        self.assertEqual(
+            Utils._validated_label_columns(
+                {"m": {}}, "label_weighting", _validate_label_params, _LABEL_DEFAULTS, logger
+            ),
+            {},
+        )
+
+    def test_per_label_and_flat_configs(self) -> None:
+        logger = RecordingLogger()
+        per_label = Utils._get_label_config(
+            {"default": {"strategy": 0.5}, "columns": {"m": {"weight_cap": 2.0}}, "extra": 1},
+            logger,
+            "label_weighting",
+            _validate_label_params,
+            _LABEL_DEFAULTS,
+        )
+        self.assertEqual(
+            per_label,
+            {
+                "default": {"strategy": 0.5},
+                "columns": {"m": {"weight_cap": 2.0}},
+            },
+        )
+        self.assertIn("uses per-label format", logger.warnings[-1])
+        self.assertEqual(
+            Utils._get_label_config(
+                {"strategy": 0.5},
+                logger,
+                "label_weighting",
+                _validate_label_params,
+                _LABEL_DEFAULTS,
+            ),
+            {"default": {"strategy": 0.5}, "columns": {}},
+        )
+        self.assertEqual(
+            Utils._get_label_config(
+                {"default": {"strategy": 0.5}, "columns": {"m": "bad"}},
+                logger,
+                "label_weighting",
+                _validate_label_params,
+                _LABEL_DEFAULTS,
+            )["columns"],
+            {},
+        )
+        with self.assertRaises(ValueError):
+            Utils._get_label_config(
+                {"default": {"unknown": 1.0}},
+                logger,
+                "label_weighting",
+                _validate_label_params,
+                _LABEL_DEFAULTS,
+            )
+
+
 class TestBestParamsLoadingPaths(unittest.TestCase):
     def test_missing_directory_and_valid_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
