@@ -6,6 +6,7 @@ from typing import ClassVar
 from unittest import mock
 
 import numpy as np
+import optuna
 import pandas as pd
 
 import quickadapter.user_data.freqaimodels.QuickAdapterRegressorV3 as MODULE
@@ -65,6 +66,7 @@ def split_model(
     test_size=None,
     period_candles=2,
     label_horizon=2,
+    random_state=None,
 ):
     model = object.__new__(QuickAdapterRegressorV3)
     model._causal_mode = causal
@@ -81,6 +83,8 @@ def split_model(
         "max_train_size": max_train_size,
         "test_size": test_size,
     }
+    if random_state is not None:
+        model.data_split_parameters["random_state"] = random_state
     model.get_optuna_params = lambda *args, **kwargs: {"label_period_candles": period_candles}
     model._label_horizon_candles = lambda pair: label_horizon
     return model
@@ -104,6 +108,19 @@ class TestTimeseriesSplitEdges(unittest.TestCase):
                 weights(rows, with_label),
                 FakeKitchen(),
                 frame if unfiltered is None else unfiltered,
+            )
+        return result, logger.records
+
+    def run_train_test_split(self, model, rows=6, with_label=True):
+        frame, labels = split_data(rows)
+        logger = RecordingLogger("split")
+        with mock.patch.object(MODULE, "logger", logger, create=True):
+            result = model._make_train_test_split_datasets(
+                frame,
+                labels,
+                weights(rows, with_label),
+                FakeKitchen(),
+                frame,
             )
         return result, logger.records
 
@@ -190,6 +207,80 @@ class TestTimeseriesSplitEdges(unittest.TestCase):
             )
         self.assertIn("slot0", result)
         log_none.assert_called()
+
+    def test_train_test_split_empty_test_set_keeps_raw_weights(self):
+        result, _logs = self.run_train_test_split(split_model(test_size=0, gap=0), rows=6)
+        self.assertGreater(len(result["slot0"]), 0)
+        self.assertEqual(len(result["slot1"]), 0)
+        self.assertEqual(len(result["slot3"]), 0)
+        self.assertEqual(len(result["slot5"]), 0)
+
+    def test_train_test_split_reverse_order_swaps_groups(self):
+        reversed_result, _reverse_logs = self.run_train_test_split(
+            split_model(test_size=1, gap=0, reverse=True), rows=6
+        )
+        plain_result, _plain_logs = self.run_train_test_split(
+            split_model(test_size=1, gap=0), rows=6
+        )
+        self.assertEqual(
+            reversed_result["slot0"].values.tolist(), plain_result["slot1"].values.tolist()
+        )
+        self.assertEqual(
+            reversed_result["slot1"].values.tolist(), plain_result["slot0"].values.tolist()
+        )
+        self.assertEqual(
+            reversed_result["slot2"].values.tolist(), plain_result["slot3"].values.tolist()
+        )
+        self.assertEqual(
+            reversed_result["slot3"].values.tolist(), plain_result["slot2"].values.tolist()
+        )
+
+    def test_train_test_split_shuffle_after_split_is_deterministic(self):
+        first, _first_logs = self.run_train_test_split(
+            split_model(test_size=1, gap=0, shuffle_after_split=True, random_state=42), rows=12
+        )
+        second, _second_logs = self.run_train_test_split(
+            split_model(test_size=1, gap=0, shuffle_after_split=True, random_state=42), rows=12
+        )
+        plain, _plain_logs = self.run_train_test_split(
+            split_model(test_size=1, gap=0, random_state=42), rows=12
+        )
+        self.assertEqual(first["slot0"].values.tolist(), second["slot0"].values.tolist())
+        self.assertEqual(first["slot1"].values.tolist(), second["slot1"].values.tolist())
+        self.assertNotEqual(first["slot0"].values.tolist(), plain["slot0"].values.tolist())
+
+    def test_train_test_split_zero_test_size_with_reverse_is_rejected(self):
+        model = split_model(test_size=0, gap=0, reverse=True)
+        with self.assertRaisesRegex(ValueError, "cannot be promoted to the training slot"):
+            self.run_train_test_split(model, rows=6)
+
+    def test_objective_column_normalizes_infinities_and_constants(self):
+        column = np.array([-np.inf, 2.0, np.inf])
+        normalized = QuickAdapterRegressorV3._normalize_objective_column(
+            column, optuna.study.StudyDirection.MINIMIZE
+        )
+        self.assertEqual(normalized.tolist(), [1.0, 0.5, 0.0])
+        normalized = QuickAdapterRegressorV3._normalize_objective_column(
+            column, optuna.study.StudyDirection.MAXIMIZE
+        )
+        self.assertEqual(normalized.tolist(), [0.0, 0.5, 1.0])
+        constant = np.array([5.0, 5.0, 5.0])
+        normalized = QuickAdapterRegressorV3._normalize_objective_column(
+            constant, optuna.study.StudyDirection.MAXIMIZE
+        )
+        self.assertEqual(normalized.tolist(), [0.5, 0.5, 0.5])
+
+    def test_objective_matrix_validation_messages_are_preserved(self):
+        with self.assertRaisesRegex(ValueError, "must be 2-dimensional"):
+            QuickAdapterRegressorV3._normalize_objective_values(
+                np.ones(3), [optuna.study.StudyDirection.MINIMIZE]
+            )
+        with self.assertRaisesRegex(ValueError, "at least one sample"):
+            QuickAdapterRegressorV3._normalize_objective_values(
+                np.zeros((0, 1)), [optuna.study.StudyDirection.MINIMIZE]
+            )
+        with self.assertRaisesRegex(ValueError, "must match number of objectives"):
+            QuickAdapterRegressorV3._normalize_objective_values(np.ones((2, 1)), [])
 
 
 class TestOptunaOptimiseEdges(unittest.TestCase):
