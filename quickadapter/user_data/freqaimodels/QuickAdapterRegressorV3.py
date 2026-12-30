@@ -3783,13 +3783,18 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         """Resolve the optional test_size into a row count, rejecting invalid values."""
         if test_size is None:
             return None
-        if not isinstance(test_size, bool) and isinstance(test_size, float) and 0 < test_size < 1:
-            return int(n_samples * test_size)
-        if not (not isinstance(test_size, bool) and isinstance(test_size, int) and test_size >= 1):
-            raise ValueError(
-                f"Invalid data_split_parameters.test_size value {test_size!r}: "
-                f"must be float in (0, 1) as fraction, int >= 1 as count, or None"
-            )
+        invalid = (
+            f"Invalid data_split_parameters.test_size value {test_size!r}: "
+            f"must be float in (0, 1) as fraction, int >= 1 as count, or None"
+        )
+        if isinstance(test_size, bool):
+            raise ValueError(invalid)
+        if isinstance(test_size, float):
+            if not 0 < test_size < 1:
+                raise ValueError(invalid)
+            test_size = int(n_samples * test_size)
+        elif not (isinstance(test_size, int) and test_size >= 1):
+            raise ValueError(invalid)
         if test_size < 1:
             raise ValueError(
                 f"Computed test_size ({test_size}) is too small. "

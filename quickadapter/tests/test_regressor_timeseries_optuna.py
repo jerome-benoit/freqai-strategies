@@ -118,15 +118,12 @@ class TestTimeseriesSplitEdges(unittest.TestCase):
         self.assertEqual(len(result["slot3"]), 5)
 
     def test_invalid_test_sizes_are_rejected(self):
-        for value, message in (
-            ("5", "Invalid data_split_parameters.test_size"),
-            (True, "Invalid data_split_parameters.test_size"),
-            (0, "Invalid data_split_parameters.test_size"),
-            (0.0, "Invalid data_split_parameters.test_size"),
-            (1.0, "Invalid data_split_parameters.test_size"),
-        ):
-            with self.subTest(value=value), self.assertRaisesRegex(ValueError, message):
-                self.run_split(split_model(test_size=value, gap=0))
+        for value in ("5", True, 0, 0.0, 1.0):
+            self.assert_invalid_test_size(value)
+
+    def assert_invalid_test_size(self, value):
+        with self.assertRaisesRegex(ValueError, "Invalid data_split_parameters.test_size"):
+            self.run_split(split_model(test_size=value, gap=0))
 
     def test_tiny_fraction_test_size_is_rejected(self):
         with self.assertRaises(ValueError):
