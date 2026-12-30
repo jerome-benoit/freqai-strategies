@@ -5,6 +5,7 @@ are downgraded with a warning, plus the hermetic Optuna sampler mapping and the
 label candle pool that feeds label selection; requires the Freqtrade QA image."""
 
 import json
+import logging
 import random
 import unittest
 from pathlib import Path
@@ -16,6 +17,7 @@ import QuickAdapterV3 as strategy_module
 from freqtrade.enums import RunMode
 from LabelTransformer import (
     CUSTOM_THRESHOLD_METHODS,
+    EXTREMA_SELECTION_METHODS,
     PREDICTION_METHODS,
     SKIMAGE_THRESHOLD_METHODS,
 )
@@ -1084,6 +1086,97 @@ class RegressorLabelConfigTest(QaTestCase):
             sorted(model._optuna_label_candle_pool),
             sorted(set(model._optuna_label_candle_pool_full) - {model._optuna_label_candle[PAIR]}),
         )
+
+
+class TestModelConfigurationLogContract(QaTestCase):
+    def test_timeseries_split_log_lines_report_gap_sources(self):
+        model = object.__new__(QuickAdapterRegressorV3)
+        model._causal_mode = True
+        lines = model._timeseries_split_log_lines(
+            {"test_size": None, "gap": 0, "n_splits": 5, "max_train_size": 40}
+        )
+        messages = [message for _, message in lines]
+        self.assertTrue(
+            any("test_size: dynamic (dataset size and n_splits)" in message for message in messages)
+        )
+        self.assertIn("  n_splits: 5", messages)
+        self.assertTrue(
+            any(
+                "gap: automatic from per-pair label_horizon_candles" in message
+                for message in messages
+            )
+        )
+        self.assertIn("  max_train_size: 40", messages)
+        model._causal_mode = False
+        messages = [
+            message for _, message in model._timeseries_split_log_lines({"test_size": 2, "gap": 3})
+        ]
+        self.assertIn("  test_size: 2", messages)
+        self.assertIn("  gap: 3", messages)
+        self.assertIn(
+            f"  max_train_size: {QuickAdapterRegressorV3.TIMESERIES_MAX_TRAIN_SIZE_DEFAULT}",
+            messages,
+        )
+
+    def test_thresholding_prediction_lines_include_conditioned_fields(self):
+        base = {
+            "selection_method": EXTREMA_SELECTION_METHODS[0],
+            "threshold_method": "soft_extremum",
+            "outlier_quantile": 0.95,
+            "soft_extremum_alpha": 0.25,
+            "keep_fraction": 0.1,
+        }
+        messages = [
+            message
+            for _, message in QuickAdapterRegressorV3._thresholding_prediction_lines(
+                dict(base, soft_extremum_alpha=0.25, keep_fraction=0.1)
+            )
+        ]
+        self.assertIn(f"    selection_method: {EXTREMA_SELECTION_METHODS[0]}", messages)
+        self.assertIn("    threshold_method: soft_extremum", messages)
+        self.assertTrue(any("soft_extremum_alpha: 0.25" in message for message in messages))
+        self.assertTrue(any("keep_fraction: 0.1" in message for message in messages))
+        base = dict(base, selection_method="partition", threshold_method="median")
+        messages = [
+            message for _, message in QuickAdapterRegressorV3._thresholding_prediction_lines(base)
+        ]
+        self.assertFalse(any("soft_extremum_alpha" in message for message in messages))
+        self.assertFalse(any("keep_fraction" in message for message in messages))
+
+    def test_label_parameter_lines_emit_warnings_in_pair_order(self):
+        with temporary_directory() as temp:
+            model = QuickAdapterRegressorV3(config=model_config(temp))
+            model.pairs = [PAIR, "s-extrema"]
+
+            def horizon(pair, warning_messages=None):
+                logging.getLogger(REGRESSOR_LOGGER).warning(f"horizon-warning:{pair}")
+                return 7
+
+            with (
+                mock.patch.object(
+                    QuickAdapterRegressorV3, "_label_horizon_candles", side_effect=horizon
+                ),
+                self.assertLogs(REGRESSOR_LOGGER, level="INFO") as logs,
+            ):
+                model._log_model_configuration()
+
+            warning_positions = [
+                index
+                for index, message in enumerate(logs.output)
+                for pair in (PAIR, "s-extrema")
+                if message.endswith(f"horizon-warning:{pair}")
+            ]
+            self.assertEqual(len(warning_positions), 2)
+            self.assertLess(warning_positions[0], warning_positions[1])
+            label_positions = [
+                index
+                for index, message in enumerate(logs.output)
+                if "label_horizon_candles=7 (resolved at startup)" in message
+            ]
+            self.assertEqual(len(label_positions), 2)
+            self.assertLess(label_positions[0], label_positions[1])
+            self.assertLess(warning_positions[0], label_positions[0])
+            self.assertLess(label_positions[0], warning_positions[1])
 
 
 if __name__ == "__main__":
