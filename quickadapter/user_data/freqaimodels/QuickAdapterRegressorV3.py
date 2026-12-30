@@ -3789,18 +3789,21 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         )
         if isinstance(test_size, bool):
             raise ValueError(invalid)
-        if isinstance(test_size, float):
-            if not 0 < test_size < 1:
+        if isinstance(test_size, int):
+            if test_size < 1:
                 raise ValueError(invalid)
-            test_size = int(n_samples * test_size)
-        elif not (isinstance(test_size, int) and test_size >= 1):
-            raise ValueError(invalid)
-        if test_size < 1:
-            raise ValueError(
-                f"Computed test_size ({test_size}) is too small. "
-                f"Increase test_size or provide more data."
-            )
-        return test_size
+            return test_size
+        if isinstance(test_size, float):
+            if test_size <= 0 or test_size >= 1:
+                raise ValueError(invalid)
+            computed = int(n_samples * test_size)
+            if computed < 1:
+                raise ValueError(
+                    f"Computed test_size ({computed}) is too small. "
+                    f"Increase test_size or provide more data."
+                )
+            return computed
+        raise ValueError(invalid)
 
     @staticmethod
     def _reverse_timeseries_order(

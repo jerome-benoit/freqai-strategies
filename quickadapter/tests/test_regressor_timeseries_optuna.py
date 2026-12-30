@@ -122,12 +122,14 @@ class TestTimeseriesSplitEdges(unittest.TestCase):
             self.assert_invalid_test_size(value)
 
     def assert_invalid_test_size(self, value):
+        model = split_model(test_size=value, gap=0)
         with self.assertRaisesRegex(ValueError, "Invalid data_split_parameters.test_size"):
-            self.run_split(split_model(test_size=value, gap=0))
+            self.run_split(model)
 
     def test_tiny_fraction_test_size_is_rejected(self):
+        model = split_model(test_size=0.01, gap=0)
         with self.assertRaises(ValueError):
-            self.run_split(split_model(test_size=0.01, gap=0))
+            self.run_split(model)
 
     def test_non_causal_gap_comes_from_label_period(self):
         _result, logs = self.run_split(split_model(gap=0, period_candles=3))
@@ -138,27 +140,33 @@ class TestTimeseriesSplitEdges(unittest.TestCase):
         self.assertTrue(any("label_horizon_candles: 4" in record["msg"] for record in logs))
 
     def test_causal_gap_smaller_than_horizon_is_rejected(self):
+        model = split_model(causal=True, gap=1, label_horizon=4)
         with self.assertRaisesRegex(ValueError, "smaller than"):
-            self.run_split(split_model(causal=True, gap=1, label_horizon=4))
+            self.run_split(model)
 
     def test_ordering_guards_are_preserved(self):
+        shuffle_after_split_model = split_model(shuffle_after_split=True, gap=0)
         with self.assertRaisesRegex(ValueError, "shuffle_after_split"):
-            self.run_split(split_model(shuffle_after_split=True, gap=0))
+            self.run_split(shuffle_after_split_model)
+        shuffled_model = split_model(causal=True, shuffle=True, gap=0)
         with self.assertRaisesRegex(
             ValueError, "causal_mode=True is incompatible with data_split_parameters.shuffle"
         ):
-            self.run_split(split_model(causal=True, shuffle=True, gap=0))
+            self.run_split(shuffled_model)
+        reversed_model = split_model(causal=True, reverse=True, gap=0)
         with self.assertRaisesRegex(
             ValueError, "causal_mode=True is incompatible with feature_parameters.reverse"
         ):
-            self.run_split(split_model(causal=True, reverse=True, gap=0))
+            self.run_split(reversed_model)
 
     def test_no_folds_error_is_preserved(self):
         model = split_model(n_splits=2, gap=0)
-        frame, _labels = split_data(rows=1)
+        frame, labels = split_data(rows=1)
+        sample_weights = weights(1)
+        kitchen = FakeKitchen()
         with self.assertRaises(ValueError):
             QuickAdapterRegressorV3._make_timeseries_split_datasets(
-                model, frame, _labels, weights(1), FakeKitchen(), frame
+                model, frame, labels, sample_weights, kitchen, frame
             )
 
     def test_causal_mask_returns_a_split(self):
