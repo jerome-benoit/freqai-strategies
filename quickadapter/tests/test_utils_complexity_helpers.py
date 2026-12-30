@@ -4,7 +4,6 @@ Each test pins one guard, boundary, or regime so the extracted helpers stay
 covered without leaning on the higher-level integration paths.
 """
 
-import functools
 import math
 import unittest
 
@@ -252,16 +251,16 @@ class TestOptunaRangeHelpers(unittest.TestCase):
             )
 
 
-def _record_suggested_parameters(
-    trial: optuna.trial.Trial,
+def _suggest_with(
     regressor: str,
-    sink: list[dict],
     best_parameters: dict,
     space_reduction: bool,
-) -> int:
-    """Suggest one trial's parameters and store the resulting mapping."""
-    sink.append(
-        Utils.get_optuna_study_model_parameters(
+) -> dict:
+    """Suggest one trial's parameters through a real Optuna study."""
+    study = optuna.create_study()
+    trial = study.ask()
+    try:
+        return Utils.get_optuna_study_model_parameters(
             trial,
             regressor,
             best_parameters,
@@ -269,43 +268,24 @@ def _record_suggested_parameters(
             space_reduction=space_reduction,
             space_fraction=0.5,
         )
-    )
-    return len(sink[-1])
+    finally:
+        study.tell(trial)
 
 
 class TestOptunaStudyParameters(unittest.TestCase):
     def test_every_regressor_suggests_a_parameter_set(self) -> None:
         for regressor in Utils.REGRESSORS:
             with self.subTest(regressor=regressor):
-                study = optuna.create_study()
-                captured: list[dict] = []
-                study.optimize(
-                    functools.partial(
-                        _record_suggested_parameters,
-                        regressor=regressor,
-                        sink=captured,
-                        best_parameters={},
-                        space_reduction=False,
-                    ),
-                    n_trials=1,
-                )
-                self.assertGreater(len(captured[0]), 0)
+                self.assertGreater(len(_suggest_with(regressor, {}, False)), 0)
 
     def test_space_reduction_uses_the_best_parameters(self) -> None:
-        study = optuna.create_study()
-        captured: list[dict] = []
-        study.optimize(
-            functools.partial(
-                _record_suggested_parameters,
-                regressor="xgboost",
-                sink=captured,
-                best_parameters={"n_estimators": 120, "learning_rate": 0.02, "max_depth": 4},
-                space_reduction=True,
-            ),
-            n_trials=1,
+        params = _suggest_with(
+            "xgboost",
+            {"n_estimators": 120, "learning_rate": 0.02, "max_depth": 4},
+            True,
         )
-        self.assertGreater(len(captured[0]), 5)
-        self.assertIn("n_estimators", captured[0])
+        self.assertGreater(len(params), 5)
+        self.assertIn("n_estimators", params)
 
     def test_reduction_short_circuits_and_skips_inverted_ranges(self) -> None:
         defaults = {"depth": (3.0, 10.0)}

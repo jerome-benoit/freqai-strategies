@@ -5658,6 +5658,94 @@ selection-algorithm semantics are versioned separately).
 """
 
 
+def _reject_optuna_label_params(pair: str, logger: Logger | None, reason: str) -> None:
+    """Emit the standard rejection warning for an Optuna label payload."""
+    if logger is not None:
+        logger.warning(f"[{pair}] Ignoring Optuna label best params: {reason}")
+
+
+def _is_schema_integer(value: Any) -> bool:
+    """True for an integer schema version; booleans are not schema versions."""
+    return not isinstance(value, bool) and isinstance(value, (int, np.integer))
+
+
+def _optuna_label_schema_version(value: Any, pair: str, logger: Logger | None) -> bool:
+    """True when the payload schema version is the expected one."""
+    if value is None:
+        _reject_optuna_label_params(pair, logger, "missing schema_version")
+        return False
+    if not _is_schema_integer(value):
+        _reject_optuna_label_params(
+            pair, logger, f"invalid schema_version={value!r} type (must be int)"
+        )
+        return False
+    if value != _OPTUNA_LABEL_BEST_PARAMS_SCHEMA_VERSION:
+        _reject_optuna_label_params(
+            pair,
+            logger,
+            f"incompatible schema_version={value!r} "
+            f"(expected {_OPTUNA_LABEL_BEST_PARAMS_SCHEMA_VERSION})",
+        )
+        return False
+    return True
+
+
+def _optuna_selection_schema_ok(metadata: Any, pair: str, logger: Logger | None) -> bool:
+    """True when the selection metadata and its schema version are valid."""
+    if not isinstance(metadata, dict):
+        _reject_optuna_label_params(pair, logger, "missing or invalid selection_metadata")
+        return False
+    version = metadata.get("schema_version")
+    if not _is_schema_integer(version):
+        _reject_optuna_label_params(
+            pair,
+            logger,
+            f"invalid selection_metadata.schema_version={version!r} (must be int)",
+        )
+        return False
+    if version != _OPTUNA_LABEL_SELECTION_SCHEMA_VERSION:
+        _reject_optuna_label_params(
+            pair,
+            logger,
+            f"incompatible selection_metadata.schema_version={version!r} "
+            f"(expected {_OPTUNA_LABEL_SELECTION_SCHEMA_VERSION})",
+        )
+        return False
+    return True
+
+
+def _is_positive_integer(value: Any) -> bool:
+    """True for a positive integer; booleans are not candle counts."""
+    return not isinstance(value, bool) and isinstance(value, (int, np.integer)) and value >= 1
+
+
+def _optuna_label_params_ok(params: dict[str, Any], pair: str, logger: Logger | None) -> bool:
+    """Validate the label fields carried by an Optuna best-params payload."""
+    period = params.get("label_period_candles")
+    if not _is_positive_integer(period):
+        _reject_optuna_label_params(
+            pair, logger, f"invalid label_period_candles={period!r} (must be int >= 1)"
+        )
+        return False
+    natr = params.get("label_natr_multiplier")
+    if not is_finite_number(natr) or natr <= 0:
+        _reject_optuna_label_params(
+            pair,
+            logger,
+            f"invalid label_natr_multiplier={natr!r} (must be finite number > 0)",
+        )
+        return False
+    horizon = params.get("label_horizon_candles")
+    if horizon is not None and not _is_positive_integer(horizon):
+        _reject_optuna_label_params(
+            pair,
+            logger,
+            f"invalid label_horizon_candles={horizon!r} (must be int >= 1)",
+        )
+        return False
+    return True
+
+
 def _validate_optuna_label_best_params(
     best_params: Any,
     pair: str,
@@ -5681,105 +5769,31 @@ def _validate_optuna_label_best_params(
     warning when ``logger`` is provided.
     """
     if not isinstance(best_params, dict):
-        if logger is not None:
-            logger.warning(f"[{pair}] Ignoring Optuna label best params: not a dict")
+        _reject_optuna_label_params(pair, logger, "not a dict")
         return None
-    schema_version = best_params.get("schema_version")
-    if schema_version is None:
-        if logger is not None:
-            logger.warning(f"[{pair}] Ignoring Optuna label best params: missing schema_version")
-        return None
-    if isinstance(schema_version, bool) or not isinstance(schema_version, (int, np.integer)):
-        if logger is not None:
-            logger.warning(
-                f"[{pair}] Ignoring Optuna label best params: invalid "
-                f"schema_version={schema_version!r} type "
-                f"(must be int)"
-            )
-        return None
-    if schema_version != _OPTUNA_LABEL_BEST_PARAMS_SCHEMA_VERSION:
-        if logger is not None:
-            logger.warning(
-                f"[{pair}] Ignoring Optuna label best params: incompatible "
-                f"schema_version={schema_version!r} "
-                f"(expected {_OPTUNA_LABEL_BEST_PARAMS_SCHEMA_VERSION})"
-            )
+    if not _optuna_label_schema_version(best_params.get("schema_version"), pair, logger):
         return None
     selection_metadata = best_params.get("selection_metadata")
-    if not isinstance(selection_metadata, dict):
-        if logger is not None:
-            logger.warning(
-                f"[{pair}] Ignoring Optuna label best params: missing or invalid selection_metadata"
-            )
-        return None
-    selection_schema_version = selection_metadata.get("schema_version")
-    if isinstance(selection_schema_version, bool) or not isinstance(
-        selection_schema_version, (int, np.integer)
-    ):
-        if logger is not None:
-            logger.warning(
-                f"[{pair}] Ignoring Optuna label best params: invalid "
-                f"selection_metadata.schema_version={selection_schema_version!r} "
-                f"(must be int)"
-            )
-        return None
-    if selection_schema_version != _OPTUNA_LABEL_SELECTION_SCHEMA_VERSION:
-        if logger is not None:
-            logger.warning(
-                f"[{pair}] Ignoring Optuna label best params: incompatible "
-                f"selection_metadata.schema_version={selection_schema_version!r} "
-                f"(expected {_OPTUNA_LABEL_SELECTION_SCHEMA_VERSION})"
-            )
+    if not _optuna_selection_schema_ok(selection_metadata, pair, logger):
         return None
     if (
         expected_selection_metadata is not None
         and selection_metadata != expected_selection_metadata
     ):
-        if logger is not None:
-            logger.warning(
-                f"[{pair}] Ignoring Optuna label best params: "
-                f"selection_metadata drift "
-                f"(stored: {selection_metadata!r}, "
-                f"expected: {expected_selection_metadata!r})"
-            )
+        _reject_optuna_label_params(
+            pair,
+            logger,
+            "selection_metadata drift "
+            f"(stored: {selection_metadata!r}, "
+            f"expected: {expected_selection_metadata!r})",
+        )
         return None
     params = best_params.get("params")
     if not isinstance(params, dict):
         if logger is not None:
             logger.warning(f"[{pair}] Ignoring Optuna label best params without params")
         return None
-    label_period_candles = params.get("label_period_candles")
-    label_natr_multiplier = params.get("label_natr_multiplier")
-    if (
-        isinstance(label_period_candles, bool)
-        or not isinstance(label_period_candles, (int, np.integer))
-        or label_period_candles < 1
-    ):
-        if logger is not None:
-            logger.warning(
-                f"[{pair}] Ignoring Optuna label best params: invalid "
-                f"label_period_candles={label_period_candles!r} (must be int >= 1)"
-            )
-        return None
-    if not is_finite_number(label_natr_multiplier) or label_natr_multiplier <= 0:
-        if logger is not None:
-            logger.warning(
-                f"[{pair}] Ignoring Optuna label best params: invalid "
-                f"label_natr_multiplier={label_natr_multiplier!r} "
-                f"(must be finite number > 0)"
-            )
-        return None
-    label_horizon_candles = params.get("label_horizon_candles")
-    if label_horizon_candles is not None and (
-        isinstance(label_horizon_candles, bool)
-        or not isinstance(label_horizon_candles, (int, np.integer))
-        or label_horizon_candles < 1
-    ):
-        if logger is not None:
-            logger.warning(
-                f"[{pair}] Ignoring Optuna label best params: invalid "
-                f"label_horizon_candles={label_horizon_candles!r} (must be int >= 1)"
-            )
+    if not _optuna_label_params_ok(params, pair, logger):
         return None
     return params
 
@@ -5875,6 +5889,67 @@ def _reject_optuna_best_params_symlink(best_params_path: Path) -> None:
         raise OSError(f"Optuna best params path {best_params_path} must not be a symlink")
 
 
+def _read_optuna_best_params(
+    base_path: Path,
+    pair: str,
+    namespace: OptunaNamespace,
+    best_params_path: Path,
+    pairs: Sequence[str] | None,
+    logger: Logger | None,
+) -> tuple[Path, Any, Literal["ok", "missing", "malformed"]]:
+    """Read a persisted best-params payload under a shared lock.
+
+    Returns the (possibly legacy-resolved) path, the decoded payload and a
+    status: ``missing`` when no file applies, ``malformed`` when the first
+    decode failed.
+    """
+    with _locked_optuna_best_params(best_params_path, exclusive=False):
+        _reject_optuna_best_params_symlink(best_params_path)
+        if not best_params_path.is_file():
+            legacy_best_params_path = _resolve_legacy_optuna_best_params(
+                base_path, pair, namespace, best_params_path, pairs, logger
+            )
+            if legacy_best_params_path is None:
+                return best_params_path, None, "missing"
+            best_params_path = legacy_best_params_path
+        try:
+            with best_params_path.open("r", encoding="utf-8") as read_file:
+                return best_params_path, json.load(read_file), "ok"
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return best_params_path, None, "malformed"
+
+
+def _repair_optuna_best_params(
+    best_params_path: Path,
+    pair: str,
+    namespace: OptunaNamespace,
+    logger: Logger | None,
+) -> Any:
+    """Re-read a corrupt payload exclusively, quarantining it when still bad.
+
+    Returns ``None`` when the file disappeared or was quarantined; re-raises
+    the decode error when quarantine is unavailable.
+    """
+    with _locked_optuna_best_params(best_params_path, exclusive=True):
+        _reject_optuna_best_params_symlink(best_params_path)
+        if not best_params_path.is_file():
+            return None
+        try:
+            with best_params_path.open("r", encoding="utf-8") as read_file:
+                return json.load(read_file)
+        except (json.JSONDecodeError, UnicodeDecodeError) as decode_error:
+            quarantined = _quarantine_corrupt_optuna_best_params(
+                best_params_path,
+                pair,
+                namespace,
+                decode_error,
+                logger,
+            )
+            if quarantined is None:
+                raise
+            return None
+
+
 def optuna_load_best_params(
     base_path: Path,
     pair: str,
@@ -5888,40 +5963,15 @@ def optuna_load_best_params(
     best_params_path = _optuna_best_params_path(base_path, pair, namespace)
     if not best_params_path.parent.is_dir():
         return None
-    malformed = False
-    with _locked_optuna_best_params(best_params_path, exclusive=False):
-        _reject_optuna_best_params_symlink(best_params_path)
-        if not best_params_path.is_file():
-            legacy_best_params_path = _resolve_legacy_optuna_best_params(
-                base_path, pair, namespace, best_params_path, pairs, logger
-            )
-            if legacy_best_params_path is None:
-                return None
-            best_params_path = legacy_best_params_path
-        try:
-            with best_params_path.open("r", encoding="utf-8") as read_file:
-                best_params = json.load(read_file)
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            malformed = True
-    if malformed:
-        with _locked_optuna_best_params(best_params_path, exclusive=True):
-            _reject_optuna_best_params_symlink(best_params_path)
-            if not best_params_path.is_file():
-                return None
-            try:
-                with best_params_path.open("r", encoding="utf-8") as read_file:
-                    best_params = json.load(read_file)
-            except (json.JSONDecodeError, UnicodeDecodeError) as decode_error:
-                quarantined = _quarantine_corrupt_optuna_best_params(
-                    best_params_path,
-                    pair,
-                    namespace,
-                    decode_error,
-                    logger,
-                )
-                if quarantined is None:
-                    raise
-                return None
+    best_params_path, best_params, status = _read_optuna_best_params(
+        base_path, pair, namespace, best_params_path, pairs, logger
+    )
+    if status == "missing":
+        return None
+    if status == "malformed":
+        best_params = _repair_optuna_best_params(best_params_path, pair, namespace, logger)
+        if best_params is None:
+            return None
     if namespace == _OPTUNA_NAMESPACES.label:
         return _validate_optuna_label_best_params(
             best_params,
