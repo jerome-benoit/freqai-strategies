@@ -1973,123 +1973,123 @@
     },
     {
       "endCharacter": 49,
-      "endLine": 5344,
+      "endLine": 5343,
       "file": "quickadapter/user_data/strategies/Utils.py",
       "message": "Argument of type \"CatBoostPruningCallback\" cannot be assigned to parameter \"object\" of type \"RegressorCallback\" in function \"append\"\n  Type \"CatBoostPruningCallback\" is not assignable to type \"RegressorCallback\"\n    Type \"CatBoostPruningCallback\" is not assignable to type \"(...) -> Any\"\n    \"CatBoostPruningCallback\" is not assignable to \"TrainingCallback\"",
       "rule": "reportArgumentType",
       "severity": "error",
       "startCharacter": 33,
-      "startLine": 5344
+      "startLine": 5343
     },
     {
       "endCharacter": 75,
-      "endLine": 5647,
+      "endLine": 5646,
       "file": "quickadapter/user_data/strategies/Utils.py",
       "message": "Operator \"<=\" not supported for \"None\"",
       "rule": "reportOptionalOperand",
       "severity": "error",
       "startCharacter": 54,
-      "startLine": 5647
+      "startLine": 5646
     },
     {
       "endCharacter": 23,
-      "endLine": 5810,
+      "endLine": 5809,
       "file": "quickadapter/user_data/strategies/Utils.py",
       "message": "\"best_params\" is possibly unbound",
       "rule": "reportPossiblyUnboundVariable",
       "severity": "error",
       "startCharacter": 12,
-      "startLine": 5810
+      "startLine": 5809
     },
     {
       "endCharacter": 38,
-      "endLine": 5817,
+      "endLine": 5816,
       "file": "quickadapter/user_data/strategies/Utils.py",
       "message": "\"best_params\" is possibly unbound",
       "rule": "reportPossiblyUnboundVariable",
       "severity": "error",
       "startCharacter": 27,
-      "startLine": 5817
+      "startLine": 5816
     },
     {
       "endCharacter": 22,
-      "endLine": 5829,
+      "endLine": 5828,
       "file": "quickadapter/user_data/strategies/Utils.py",
       "message": "\"best_params\" is possibly unbound",
       "rule": "reportPossiblyUnboundVariable",
       "severity": "error",
       "startCharacter": 11,
-      "startLine": 5829
+      "startLine": 5828
     },
     {
       "endCharacter": 22,
-      "endLine": 5987,
+      "endLine": 5986,
       "file": "quickadapter/user_data/strategies/Utils.py",
       "message": "Declaration \"default_ranges\" is obscured by a declaration of the same name",
       "rule": "reportRedeclaration",
       "severity": "error",
       "startCharacter": 8,
-      "startLine": 5987
+      "startLine": 5986
     },
     {
       "endCharacter": 14,
-      "endLine": 6023,
+      "endLine": 6022,
       "file": "quickadapter/user_data/strategies/Utils.py",
       "message": "Declaration \"params\" is obscured by a declaration of the same name",
       "rule": "reportRedeclaration",
       "severity": "error",
       "startCharacter": 8,
-      "startLine": 6023
+      "startLine": 6022
     },
     {
       "endCharacter": 22,
-      "endLine": 6107,
+      "endLine": 6106,
       "file": "quickadapter/user_data/strategies/Utils.py",
       "message": "Declaration \"default_ranges\" is obscured by a declaration of the same name",
       "rule": "reportRedeclaration",
       "severity": "error",
       "startCharacter": 8,
-      "startLine": 6107
+      "startLine": 6106
     },
     {
       "endCharacter": 14,
-      "endLine": 6141,
+      "endLine": 6140,
       "file": "quickadapter/user_data/strategies/Utils.py",
       "message": "Declaration \"params\" is obscured by a declaration of the same name",
       "rule": "reportRedeclaration",
       "severity": "error",
       "startCharacter": 8,
-      "startLine": 6141
+      "startLine": 6140
     },
     {
       "endCharacter": 22,
-      "endLine": 6212,
+      "endLine": 6211,
       "file": "quickadapter/user_data/strategies/Utils.py",
       "message": "Declaration \"default_ranges\" is obscured by a declaration of the same name",
       "rule": "reportRedeclaration",
       "severity": "error",
       "startCharacter": 8,
-      "startLine": 6212
+      "startLine": 6211
     },
     {
       "endCharacter": 22,
-      "endLine": 6313,
+      "endLine": 6312,
       "file": "quickadapter/user_data/strategies/Utils.py",
       "message": "Declaration \"default_ranges\" is obscured by a declaration of the same name",
       "rule": "reportRedeclaration",
       "severity": "error",
       "startCharacter": 8,
-      "startLine": 6313
+      "startLine": 6312
     },
     {
       "endCharacter": 26,
-      "endLine": 6396,
+      "endLine": 6395,
       "file": "quickadapter/user_data/strategies/Utils.py",
       "message": "Declaration \"default_ranges\" is obscured by a declaration of the same name",
       "rule": "reportRedeclaration",
       "severity": "error",
       "startCharacter": 12,
-      "startLine": 6396
+      "startLine": 6395
     }
   ],
   "filesAnalyzed": 6,

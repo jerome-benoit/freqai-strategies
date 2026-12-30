@@ -5248,10 +5248,9 @@ def _fit_ngboost(fit: _RegressorFit, seed_param: str) -> Any:
             max_depth=fit.parameters.pop("max_depth", None),
             min_samples_split=fit.parameters.pop("min_samples_split", 2),
             min_samples_leaf=fit.parameters.pop("min_samples_leaf", 1),
-            # Cost-complexity pruning stays at its sklearn default (0.0 = off);
-            # stating it explicitly keeps the estimator's full hyperparameter
-            # surface visible next to the other tuned tree parameters.
-            ccp_alpha=0.0,
+            # Cost-complexity pruning defaults to 0.0 (off); allowing the trial
+            # to tune it mirrors the other base-regressor hyperparameters.
+            ccp_alpha=fit.parameters.pop("ccp_alpha", 0.0),
             random_state=fit.parameters[seed_param],
         ),
         **fit.parameters,
