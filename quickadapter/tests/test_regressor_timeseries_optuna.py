@@ -1,0 +1,348 @@
+"""Edge-case tests for the chronological split and Optuna optimisation helpers."""
+
+import logging
+import unittest
+from typing import ClassVar
+from unittest import mock
+
+import numpy as np
+import pandas as pd
+
+import quickadapter.user_data.freqaimodels.QuickAdapterRegressorV3 as MODULE
+from quickadapter.user_data.freqaimodels.QuickAdapterRegressorV3 import (
+    QuickAdapterRegressorV3,
+)
+
+LABEL_METHOD = QuickAdapterRegressorV3.LABEL_METHOD_DEFAULT
+
+
+class RecordingLogger(logging.Logger):
+    def __init__(self, name):
+        super().__init__(name, level=logging.DEBUG)
+        self.records = []
+
+    def _log(self, level, msg, *args, **kwargs):
+        try:
+            message = msg % args if args else str(msg)
+        except (TypeError, ValueError):
+            message = str(msg)
+        record = self.makeRecord(self.name, level, "x", 0, message, (), None, None)
+        self.records.append({"level": record.levelno, "func": record.funcName, "msg": message})
+        super()._log(level, msg, *args, **kwargs)
+
+
+class FakeKitchen:
+    def __init__(self, pair="BTC/USDT"):
+        self.pair = pair
+
+    def build_data_dictionary(self, *frames, **kwargs):
+        return {f"slot{index}": value for index, value in enumerate(frames)}
+
+
+def weights(rows, with_label=True):
+    return MODULE.SampleWeightInputs(
+        base=np.ones(rows),
+        label=np.full(rows, 0.5) if with_label else None,
+        label_weighting_config={
+            "strategy": "label",
+            "support_policy": "fallback",
+            "min_pivot_equivalent_count": 1,
+            "min_positive_label_weight_fraction": 0.1,
+            "min_effective_sample_size": 2,
+        },
+    )
+
+
+def split_model(
+    *,
+    causal=False,
+    shuffle=False,
+    shuffle_after_split=False,
+    reverse=False,
+    n_splits=3,
+    gap=None,
+    max_train_size=None,
+    test_size=None,
+    period_candles=2,
+    label_horizon=2,
+):
+    model = object.__new__(QuickAdapterRegressorV3)
+    model._causal_mode = causal
+    model.ft_params = {
+        "shuffle_after_split": shuffle_after_split,
+        "reverse_train_test_order": reverse,
+        "label_method": LABEL_METHOD,
+    }
+    model.data_split_parameters = {
+        "method": "timeseries_split",
+        "shuffle": shuffle,
+        "n_splits": n_splits,
+        "gap": gap,
+        "max_train_size": max_train_size,
+        "test_size": test_size,
+    }
+    model.get_optuna_params = lambda *args, **kwargs: {"label_period_candles": period_candles}
+    model._label_horizon_candles = lambda pair: label_horizon
+    return model
+
+
+def split_data(rows=20):
+    index = pd.date_range("2024-01-01", periods=rows, freq="1h", tz="UTC")
+    frame = pd.DataFrame({"f0": np.arange(rows, dtype=float)}, index=index)
+    labels = pd.Series(np.arange(rows, dtype=float), index=index)
+    return frame, labels
+
+
+class TestTimeseriesSplitEdges(unittest.TestCase):
+    def run_split(self, model, rows=20, with_label=True, unfiltered=None):
+        frame, labels = split_data(rows)
+        logger = RecordingLogger("split")
+        with mock.patch.object(MODULE, "logger", logger, create=True):
+            result = model._make_timeseries_split_datasets(
+                frame,
+                labels,
+                weights(rows, with_label),
+                FakeKitchen(),
+                frame if unfiltered is None else unfiltered,
+            )
+        return result, logger.records
+
+    def test_reverse_order_swaps_train_and_test(self):
+        reverse, _reverse_logs = self.run_split(split_model(reverse=True, gap=0))
+        baseline, _baseline_logs = self.run_split(split_model(gap=0))
+        self.assertEqual(len(reverse["slot0"]), len(baseline["slot3"]))
+        self.assertEqual(len(reverse["slot3"]), len(baseline["slot0"]))
+
+    def test_fraction_test_size_matches_row_count(self):
+        result, _logs = self.run_split(split_model(test_size=0.25, gap=0))
+        self.assertEqual(len(result["slot3"]), 5)
+
+    def test_invalid_test_sizes_are_rejected(self):
+        for value, message in (
+            ("5", "Invalid data_split_parameters.test_size"),
+            (True, "Invalid data_split_parameters.test_size"),
+            (0, "Invalid data_split_parameters.test_size"),
+            (0.0, "Invalid data_split_parameters.test_size"),
+            (1.0, "Invalid data_split_parameters.test_size"),
+        ):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, message):
+                self.run_split(split_model(test_size=value, gap=0))
+
+    def test_tiny_fraction_test_size_is_rejected(self):
+        with self.assertRaises(ValueError):
+            self.run_split(split_model(test_size=0.01, gap=0))
+
+    def test_non_causal_gap_comes_from_label_period(self):
+        _result, logs = self.run_split(split_model(gap=0, period_candles=3))
+        self.assertTrue(any("label_period_candles: 3" in record["msg"] for record in logs))
+
+    def test_causal_gap_comes_from_label_horizon(self):
+        _result, logs = self.run_split(split_model(causal=True, gap=0, label_horizon=4))
+        self.assertTrue(any("label_horizon_candles: 4" in record["msg"] for record in logs))
+
+    def test_causal_gap_smaller_than_horizon_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "smaller than"):
+            self.run_split(split_model(causal=True, gap=1, label_horizon=4))
+
+    def test_ordering_guards_are_preserved(self):
+        with self.assertRaisesRegex(ValueError, "shuffle_after_split"):
+            self.run_split(split_model(shuffle_after_split=True, gap=0))
+        with self.assertRaisesRegex(
+            ValueError, "causal_mode=True is incompatible with data_split_parameters.shuffle"
+        ):
+            self.run_split(split_model(causal=True, shuffle=True, gap=0))
+        with self.assertRaisesRegex(
+            ValueError, "causal_mode=True is incompatible with feature_parameters.reverse"
+        ):
+            self.run_split(split_model(causal=True, reverse=True, gap=0))
+
+    def test_no_folds_error_is_preserved(self):
+        model = split_model(n_splits=2, gap=0)
+        frame, _labels = split_data(rows=1)
+        with self.assertRaises(ValueError):
+            QuickAdapterRegressorV3._make_timeseries_split_datasets(
+                model, frame, _labels, weights(1), FakeKitchen(), frame
+            )
+
+    def test_causal_mask_returns_a_split(self):
+        model = split_model(causal=True, gap=0, label_horizon=2)
+        frame, _labels = split_data(rows=20)
+        unfiltered = frame.copy()
+        unfiltered["candle_date"] = pd.to_datetime(unfiltered.index)
+        result, _logs = self.run_split(model, unfiltered=unfiltered)
+        self.assertIn("slot0", result)
+        self.assertLessEqual(len(result["slot0"]), 20)
+
+    def test_causal_without_lookahead_logs_once(self):
+        model = split_model(causal=True, gap=0, label_horizon=2)
+        frame, labels = split_data(rows=20)
+        with (
+            mock.patch.object(MODULE, "logger", RecordingLogger("split"), create=True),
+            mock.patch.object(MODULE, "_log_known_at_none_once") as log_none,
+        ):
+            result = model._make_timeseries_split_datasets(
+                frame, labels, weights(20), FakeKitchen(), frame
+            )
+        self.assertIn("slot0", result)
+        log_none.assert_called()
+
+
+class TestOptunaOptimiseEdges(unittest.TestCase):
+    class FakeStudy:
+        def __init__(self):
+            self.user_attrs = {}
+            self.calls = []
+            self.error = None
+
+        def optimize(self, objective, **kwargs):
+            self.calls.append(kwargs)
+            if self.error is not None:
+                raise self.error
+
+        @property
+        def best_value(self):
+            return 1.0
+
+        @property
+        def best_params(self):
+            return {"x": 1}
+
+    class FakeMultiTrial:
+        values: ClassVar[tuple[float, ...]] = (1.0, 2.0)
+        params: ClassVar[dict[str, int]] = {"x": 1, "y": 2}
+
+    def optimise(
+        self,
+        *,
+        single=True,
+        directions_count=2,
+        study=None,
+        live=False,
+        selection_metadata=None,
+        no_best=False,
+        optimize_error=None,
+        multi_error=None,
+        warm_start=False,
+        validate=True,
+        namespace="hp",
+    ):
+        model = object.__new__(QuickAdapterRegressorV3)
+        model.live = live
+        model._optuna_config = {
+            "warm_start": warm_start,
+            "n_trials": 2,
+            "n_jobs": 1,
+            "timeout": 60,
+        }
+        model.ft_params = {"label_method": LABEL_METHOD}
+        model._optuna_label_selection_metadata = lambda: selection_metadata
+        model.set_optuna_value = mock.Mock()
+        model.set_optuna_params = mock.Mock()
+        model.set_optuna_values = mock.Mock()
+        model.get_optuna_value = mock.Mock(return_value=1.0)
+        model.get_optuna_params = mock.Mock(return_value={"x": 1})
+        model.get_optuna_values = mock.Mock(return_value=[1.0, 2.0])
+        model.optuna_validate_params = mock.Mock(return_value=validate)
+        model.optuna_save_best_params = mock.Mock()
+        model.optuna_enqueue_previous_best_params = mock.Mock()
+        model._get_multi_objective_study_best_trial = mock.Mock(
+            return_value=self.FakeMultiTrial(), side_effect=multi_error
+        )
+        model.optuna_create_study = mock.Mock(return_value=study)
+        logger = RecordingLogger("optuna")
+        with (
+            mock.patch.object(MODULE, "logger", logger, create=True),
+            mock.patch.object(
+                QuickAdapterRegressorV3,
+                "optuna_study_has_best_trial",
+                staticmethod(lambda _study: not no_best),
+            ),
+        ):
+            study_out = model.optuna_optimize(
+                "BTC/USDT",
+                namespace,
+                lambda trial: 1.0,
+                direction="minimize" if single else None,
+                directions=None if single else ["minimize"] * directions_count,
+            )
+        return study_out, logger, model
+
+    def test_single_objective_persists_best_results(self):
+        study = self.FakeStudy()
+        study_out, logs, model = self.optimise(study=study)
+        self.assertIs(study_out, study)
+        model.set_optuna_value.assert_called_once()
+        model.set_optuna_params.assert_called_once()
+        self.assertTrue(any("completed" in record["msg"] for record in logs.records))
+
+    def test_multi_objective_persists_best_results(self):
+        study_out, logs, model = self.optimise(single=False, study=self.FakeStudy())
+        self.assertIsNotNone(study_out)
+        model.set_optuna_values.assert_called_once()
+        model.set_optuna_params.assert_called_once()
+        self.assertTrue(any("completed" in record["msg"] for record in logs.records))
+
+    def test_contradictory_direction_arguments_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, "Cannot specify both"):
+            QuickAdapterRegressorV3._optuna_objective_kind("minimize", ["minimize"])
+
+    def test_single_direction_objective_is_accepted(self):
+        single, label = QuickAdapterRegressorV3._optuna_objective_kind("minimize", None)
+        self.assertTrue(single)
+        self.assertEqual(label, "single")
+
+    def test_multi_objective_needs_two_objectives(self):
+        with self.assertRaisesRegex(ValueError, "at least 2 objectives"):
+            QuickAdapterRegressorV3._optuna_objective_kind(None, ["minimize"])
+
+    def test_missing_study_returns_none(self):
+        study_out, _logs, _model = self.optimise(study=None)
+        self.assertIsNone(study_out)
+
+    def test_missing_best_trial_is_logged(self):
+        study_out, logs, _model = self.optimise(study=self.FakeStudy(), no_best=True)
+        self.assertIsNone(study_out)
+        self.assertTrue(any(record["level"] == logging.ERROR for record in logs.records))
+
+    def test_optimise_failure_is_logged(self):
+        study = self.FakeStudy()
+        study.error = ValueError("boom")
+        study_out, logs, _model = self.optimise(study=study)
+        self.assertIsNone(study_out)
+        self.assertTrue(any(record["level"] == logging.ERROR for record in logs.records))
+
+    def test_multi_selection_failure_is_logged(self):
+        study_out, logs, _model = self.optimise(
+            single=False, study=self.FakeStudy(), multi_error=ValueError("boom")
+        )
+        self.assertIsNone(study_out)
+        self.assertTrue(any(record["level"] == logging.ERROR for record in logs.records))
+
+    def test_live_save_happens_when_selection_matches(self):
+        study_out, _logs, model = self.optimise(
+            study=self.FakeStudy(), live=True, namespace="label"
+        )
+        self.assertIsNotNone(study_out)
+        model.optuna_save_best_params.assert_called_once()
+
+    def test_live_save_is_skipped_when_selection_is_incompatible(self):
+        study_out, logs, model = self.optimise(
+            study=self.FakeStudy(), live=True, selection_metadata="stale", namespace="label"
+        )
+        self.assertIsNotNone(study_out)
+        model.optuna_save_best_params.assert_not_called()
+        self.assertTrue(any("not persisted" in record["msg"] for record in logs.records))
+
+    def test_warm_start_enqueues_previous_best(self):
+        _study_out, _logs, model = self.optimise(study=self.FakeStudy(), warm_start=True)
+        model.optuna_enqueue_previous_best_params.assert_called_once()
+
+    def test_invalid_optimization_target_is_warned(self):
+        _study_out, logs, _model = self.optimise(study=self.FakeStudy(), validate=False)
+        self.assertTrue(
+            any("invalid optimization target" in record["msg"] for record in logs.records)
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
