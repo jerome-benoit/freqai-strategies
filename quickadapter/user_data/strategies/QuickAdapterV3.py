@@ -1618,24 +1618,22 @@ class QuickAdapterV3(IStrategy):
             return None
         return float(take_profit_price), float(take_profit_distance)
 
-    def safe_append_trade_take_profit_price(
-        self, trade: Trade, take_profit_price: float, exit_stage: int
-    ) -> None:
+    @staticmethod
+    def _take_profit_history(trade: Trade) -> list[Any]:
+        """Stored take-profit price history, defaulting to an empty list."""
         history = trade.get_custom_data("history", {})
         if not isinstance(history, dict):
             history = {}
         price_history = history.get("take_profit_price", [])
         if not isinstance(price_history, list):
             price_history = []
-        history = {"take_profit_price": price_history}
-        previous_take_profit_entry = price_history[-1] if price_history else None
-        previous_exit_stage = None
-        previous_take_profit_price = None
-        if (
-            isinstance(previous_take_profit_entry, (tuple, list))
-            and len(previous_take_profit_entry) == 2
-        ):
-            candidate_exit_stage, candidate_take_profit_price = previous_take_profit_entry
+        return price_history
+
+    @staticmethod
+    def _previous_take_profit_entry(entry: Any) -> tuple[int | None, float | None]:
+        """Normalize the stored last take-profit entry into stage and price."""
+        if isinstance(entry, (tuple, list)) and len(entry) == 2:
+            candidate_exit_stage, candidate_take_profit_price = entry
             if isinstance(candidate_take_profit_price, bool):
                 candidate_take_profit_price = None
             else:
@@ -1650,13 +1648,19 @@ class QuickAdapterV3(IStrategy):
                 and np.isfinite(candidate_take_profit_price)
                 and candidate_take_profit_price > 0
             ):
-                previous_exit_stage = candidate_exit_stage
-                previous_take_profit_price = candidate_take_profit_price
-        elif isinstance(previous_take_profit_entry, float) and np.isfinite(
-            previous_take_profit_entry
-        ):
-            previous_exit_stage = -1
-            previous_take_profit_price = previous_take_profit_entry
+                return candidate_exit_stage, candidate_take_profit_price
+            return None, None
+        if isinstance(entry, float) and np.isfinite(entry):
+            return -1, entry
+        return None, None
+
+    def safe_append_trade_take_profit_price(
+        self, trade: Trade, take_profit_price: float, exit_stage: int
+    ) -> None:
+        price_history = self._take_profit_history(trade)
+        previous_exit_stage, previous_take_profit_price = self._previous_take_profit_entry(
+            price_history[-1] if price_history else None
+        )
         if (
             previous_take_profit_price is not None
             and (previous_exit_stage is None or previous_exit_stage == exit_stage)
@@ -1665,6 +1669,7 @@ class QuickAdapterV3(IStrategy):
             return
 
         price_history.append((exit_stage, take_profit_price))
+        history = {"take_profit_price": price_history}
         if len(price_history) > self._max_take_profit_history_size:
             history["take_profit_price"] = price_history[-self._max_take_profit_history_size :]
         trade.set_custom_data("history", history)
@@ -1785,6 +1790,107 @@ class QuickAdapterV3(IStrategy):
         return state if QuickAdapterV3._is_valid_final_take_profit_boundary(state) else None
 
     @staticmethod
+    def _final_take_profit_candles_are_valid(
+        minimum_utc: datetime.datetime,
+        current_utc: datetime.datetime,
+        timeframe: str,
+    ) -> bool:
+        """True when both candle dates are ordered and timeframe-aligned."""
+        return (
+            minimum_utc <= current_utc
+            and QuickAdapterV3._is_candle_date_aligned(minimum_utc, timeframe)
+            and QuickAdapterV3._is_candle_date_aligned(current_utc, timeframe)
+        )
+
+    @staticmethod
+    def _final_take_profit_identity_is_valid(
+        state: dict[str, Any],
+        *,
+        exit_stage: int,
+        trade_direction: LongShort,
+    ) -> bool:
+        """True when the state version, exit stage and direction are supported."""
+        version = state.get("version")
+        direction = state.get("trade_direction")
+        return (
+            type(version) is int
+            and version in QuickAdapterV3._FINAL_TAKE_PROFIT_SUPPORTED_STATE_VERSIONS
+            and (
+                version != QuickAdapterV3._FINAL_TAKE_PROFIT_STATE_VERSION
+                or "trigger_candle_date" in state
+            )
+            and type(state.get("exit_stage")) is int
+            and state.get("exit_stage") == exit_stage
+            and isinstance(direction, str)
+            and direction == trade_direction
+            and direction in QuickAdapterV3._TRADE_DIRECTIONS_SET
+        )
+
+    @staticmethod
+    def _final_take_profit_values_are_valid(
+        state: dict[str, Any],
+        *,
+        open_rate: float,
+        timeframe: str,
+    ) -> bool:
+        """True when rates, retracement and timeframe are usable."""
+        return (
+            is_finite_number(open_rate)
+            and open_rate > 0
+            and is_finite_number(state.get("best_rate"))
+            and state.get("best_rate") > 0
+            and is_finite_number(state.get("retracement_distance"))
+            and state.get("retracement_distance") > 0
+            and state.get("timeframe") == timeframe
+        )
+
+    @staticmethod
+    def _final_take_profit_state_dates(
+        state: dict[str, Any],
+        *,
+        timeframe: str,
+        minimum_candle_date_utc: datetime.datetime,
+        current_candle_date_utc: datetime.datetime,
+    ) -> tuple[datetime.datetime, datetime.datetime] | None:
+        """Boundary and last candle dates, or None when the state is unusable."""
+        last_candle_date = QuickAdapterV3._as_utc_candle_date(state.get("last_candle_date"))
+        boundary_candle_date = (
+            last_candle_date
+            if state["version"] == 1
+            else QuickAdapterV3._as_utc_candle_date(state.get("boundary_candle_date"))
+        )
+        if (
+            last_candle_date is None
+            or boundary_candle_date is None
+            or not QuickAdapterV3._is_candle_date_aligned(boundary_candle_date, timeframe)
+            or not QuickAdapterV3._is_candle_date_aligned(last_candle_date, timeframe)
+            or boundary_candle_date < minimum_candle_date_utc
+            or boundary_candle_date > last_candle_date
+            or last_candle_date > current_candle_date_utc
+        ):
+            return None
+        return boundary_candle_date, last_candle_date
+
+    @staticmethod
+    def _final_take_profit_trigger_is_valid(
+        raw_trigger_candle_date: Any,
+        trigger_candle_date: datetime.datetime | None,
+        *,
+        timeframe: str,
+        boundary_candle_date: datetime.datetime,
+        last_candle_date: datetime.datetime,
+    ) -> bool:
+        """True when the optional trigger date is absent or fully consistent."""
+        if raw_trigger_candle_date is None:
+            return True
+        if trigger_candle_date is None:
+            return False
+        return (
+            QuickAdapterV3._is_candle_date_aligned(trigger_candle_date, timeframe)
+            and trigger_candle_date > boundary_candle_date
+            and trigger_candle_date == last_candle_date
+        )
+
     def _normalize_final_take_profit_state(
         state: Any,
         *,
@@ -1802,38 +1908,28 @@ class QuickAdapterV3(IStrategy):
         if (
             minimum_candle_date_utc is None
             or current_candle_date_utc is None
-            or minimum_candle_date_utc > current_candle_date_utc
-            or not QuickAdapterV3._is_candle_date_aligned(minimum_candle_date_utc, timeframe)
-            or not QuickAdapterV3._is_candle_date_aligned(current_candle_date_utc, timeframe)
-            or not isinstance(state, dict)
-            or type(state.get("version")) is not int
-            or state.get("version")
-            not in QuickAdapterV3._FINAL_TAKE_PROFIT_SUPPORTED_STATE_VERSIONS
-            or (
-                state.get("version") == QuickAdapterV3._FINAL_TAKE_PROFIT_STATE_VERSION
-                and "trigger_candle_date" not in state
+            or not QuickAdapterV3._final_take_profit_candles_are_valid(
+                minimum_candle_date_utc, current_candle_date_utc, timeframe
             )
-            or type(state.get("exit_stage")) is not int
-            or state.get("exit_stage") != exit_stage
-            or not isinstance(state.get("trade_direction"), str)
-            or state.get("trade_direction") != trade_direction
-            or state.get("trade_direction") not in QuickAdapterV3._TRADE_DIRECTIONS_SET
-            or not is_finite_number(open_rate)
-            or open_rate <= 0
-            or not is_finite_number(state.get("best_rate"))
-            or state.get("best_rate") <= 0
-            or not is_finite_number(state.get("retracement_distance"))
-            or state.get("retracement_distance") <= 0
-            or state.get("timeframe") != timeframe
+            or not isinstance(state, dict)
+            or not QuickAdapterV3._final_take_profit_identity_is_valid(
+                state, exit_stage=exit_stage, trade_direction=trade_direction
+            )
+            or not QuickAdapterV3._final_take_profit_values_are_valid(
+                state, open_rate=open_rate, timeframe=timeframe
+            )
         ):
             return None, True
         state_version = state["version"]
-        last_candle_date = QuickAdapterV3._as_utc_candle_date(state.get("last_candle_date"))
-        boundary_candle_date = (
-            last_candle_date
-            if state_version == 1
-            else QuickAdapterV3._as_utc_candle_date(state.get("boundary_candle_date"))
+        dates = QuickAdapterV3._final_take_profit_state_dates(
+            state,
+            timeframe=timeframe,
+            minimum_candle_date_utc=minimum_candle_date_utc,
+            current_candle_date_utc=current_candle_date_utc,
         )
+        if dates is None:
+            return None, True
+        boundary_candle_date, last_candle_date = dates
         raw_trigger_candle_date = (
             state.get("trigger_candle_date")
             if state_version == QuickAdapterV3._FINAL_TAKE_PROFIT_STATE_VERSION
@@ -1844,23 +1940,12 @@ class QuickAdapterV3(IStrategy):
             if raw_trigger_candle_date is not None
             else None
         )
-        if (
-            last_candle_date is None
-            or boundary_candle_date is None
-            or not QuickAdapterV3._is_candle_date_aligned(boundary_candle_date, timeframe)
-            or not QuickAdapterV3._is_candle_date_aligned(last_candle_date, timeframe)
-            or boundary_candle_date < minimum_candle_date_utc
-            or boundary_candle_date > last_candle_date
-            or last_candle_date > current_candle_date_utc
-            or (raw_trigger_candle_date is not None and trigger_candle_date is None)
-            or (
-                trigger_candle_date is not None
-                and (
-                    not QuickAdapterV3._is_candle_date_aligned(trigger_candle_date, timeframe)
-                    or trigger_candle_date <= boundary_candle_date
-                    or trigger_candle_date != last_candle_date
-                )
-            )
+        if not QuickAdapterV3._final_take_profit_trigger_is_valid(
+            raw_trigger_candle_date,
+            trigger_candle_date,
+            timeframe=timeframe,
+            boundary_candle_date=boundary_candle_date,
+            last_candle_date=last_candle_date,
         ):
             return None, True
 

@@ -3245,6 +3245,75 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             return QuickAdapterRegressorV3._TEST_SIZE
         return validation_size
 
+    @staticmethod
+    def _reject_oversized_validation_split(
+        validation_size: Any,
+        n_train_rows: int,
+        pair: str,
+    ) -> None:
+        """Reject an inner validation count that does not fit in the training rows."""
+        if (
+            isinstance(validation_size, int)
+            and not isinstance(validation_size, bool)
+            and validation_size >= n_train_rows
+        ):
+            raise DependencyException(
+                f"[{pair}] inner validation count test_size={validation_size} is not "
+                f"smaller than the {n_train_rows} training rows remaining after the "
+                f"outer holdout; reduce test_size or provide more data"
+            )
+
+    @staticmethod
+    def _causal_validation_keep_mask(
+        train_features: Any,
+        validation_features: Any,
+        row_positions: pd.Series,
+        known_at_lookahead: pd.Series[Any] | None,
+        label_horizon_candles: int,
+    ) -> Any:
+        """Inner-train rows whose information is available at the holdout start."""
+        first_validation_position = int(row_positions.loc[validation_features.index].min())
+        train_positions = row_positions.loc[train_features.index]
+        if known_at_lookahead is None:
+            return (
+                train_positions.to_numpy(dtype=np.int64)
+                < first_validation_position - label_horizon_candles
+            )
+        return known_at_lookahead.loc[train_features.index].to_numpy(dtype=np.int64) < (
+            first_validation_position - train_positions.to_numpy(dtype=np.int64)
+        )
+
+    @staticmethod
+    def _recompose_validation_weights(
+        weights: SampleWeightInputs,
+        train_features: Any,
+        validation_features: Any,
+        features: Any,
+        pair: str,
+    ) -> tuple[Any, Any]:
+        """Recompose inner-train/validation weights on the actual split rows."""
+        train_positions = features.index.get_indexer(train_features.index)
+        validation_positions = features.index.get_indexer(validation_features.index)
+        if (train_positions < 0).any() or (validation_positions < 0).any():
+            raise ValueError(
+                f"[{pair}] _add_validation_split: unable to align split rows to "
+                f"sample weight inputs (missing train="
+                f"{int((train_positions < 0).sum())}, validation="
+                f"{int((validation_positions < 0).sum())})"
+            )
+        train_weights = QuickAdapterRegressorV3._compose_train_weights_with_support(
+            weights.base[train_positions],
+            None if weights.label is None else weights.label[train_positions],
+            weights.label_weighting_config,
+            context=f"[{pair}] validation_split:train",
+        )
+        validation_weights = QuickAdapterRegressorV3._compose_eval_weights(
+            weights.base[validation_positions],
+            None if weights.label is None else weights.label[validation_positions],
+            context=f"[{pair}] validation_split:validation",
+        )
+        return train_weights, validation_weights
+
     def _add_validation_split(
         self,
         data_dictionary: dict[str, Any],
@@ -3271,16 +3340,9 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             )
 
         n_train_rows = len(data_dictionary["train_features"])
-        if (
-            isinstance(validation_size, int)
-            and not isinstance(validation_size, bool)
-            and validation_size >= n_train_rows
-        ):
-            raise DependencyException(
-                f"[{pair}] inner validation count test_size={validation_size} is not "
-                f"smaller than the {n_train_rows} training rows remaining after the "
-                f"outer holdout; reduce test_size or provide more data"
-            )
+        QuickAdapterRegressorV3._reject_oversized_validation_split(
+            validation_size, n_train_rows, pair
+        )
 
         (
             train_features,
@@ -3298,19 +3360,16 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             row_positions = QuickAdapterRegressorV3._row_positions(
                 data_dictionary["train_features"], unfiltered_df
             )
-            first_validation_position = int(row_positions.loc[validation_features.index].min())
-            train_positions = row_positions.loc[train_features.index]
             known_at_lookahead = QuickAdapterRegressorV3._known_at_lookahead(
                 data_dictionary["train_features"], unfiltered_df
             )
-            if known_at_lookahead is None:
-                keep_mask = train_positions.to_numpy(
-                    dtype=np.int64
-                ) < first_validation_position - self._label_horizon_candles(pair)
-            else:
-                keep_mask = known_at_lookahead.loc[train_features.index].to_numpy(
-                    dtype=np.int64
-                ) < (first_validation_position - train_positions.to_numpy(dtype=np.int64))
+            keep_mask = QuickAdapterRegressorV3._causal_validation_keep_mask(
+                train_features,
+                validation_features,
+                row_positions,
+                known_at_lookahead,
+                self._label_horizon_candles(pair),
+            )
             train_features = train_features.loc[keep_mask]
             train_labels = train_labels.loc[keep_mask]
 
@@ -3345,25 +3404,8 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         # recompose renormalizes each subset to mean 1 (proportional to, not
         # byte-identical with, the old slice), which is scale-invariant for the
         # weighted-RMSE selection and consistent with the refit weight scale.
-        train_positions = features.index.get_indexer(train_features.index)
-        validation_positions = features.index.get_indexer(validation_features.index)
-        if (train_positions < 0).any() or (validation_positions < 0).any():
-            raise ValueError(
-                f"[{pair}] _add_validation_split: unable to align split rows to "
-                f"sample weight inputs (missing train="
-                f"{int((train_positions < 0).sum())}, validation="
-                f"{int((validation_positions < 0).sum())})"
-            )
-        train_weights = QuickAdapterRegressorV3._compose_train_weights_with_support(
-            weights.base[train_positions],
-            None if weights.label is None else weights.label[train_positions],
-            weights.label_weighting_config,
-            context=f"[{pair}] validation_split:train",
-        )
-        validation_weights = QuickAdapterRegressorV3._compose_eval_weights(
-            weights.base[validation_positions],
-            None if weights.label is None else weights.label[validation_positions],
-            context=f"[{pair}] validation_split:validation",
+        train_weights, validation_weights = QuickAdapterRegressorV3._recompose_validation_weights(
+            weights, train_features, validation_features, features, pair
         )
 
         data_dictionary["train_features"] = train_features
