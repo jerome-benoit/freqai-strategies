@@ -3,7 +3,7 @@ import json
 import logging
 import random
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -1857,235 +1857,378 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         self._log_model_configuration()
 
     def _log_model_configuration(self) -> None:
-        logger.info("=" * 60)
-        logger.info("QuickAdapterRegressor Model Configuration")
-        logger.info("=" * 60)
+        lines = self._identity_split_log_lines()
+        optuna = QuickAdapterRegressorV3._optuna_summary_log_lines(self)
+        lines += optuna["lines"]
+        for level, message in lines:
+            logger.log(level, message)
 
-        logger.info(f"Model Version: {self.version}")
-        logger.info(f"Regressor: {self.regressor}")
+        QuickAdapterRegressorV3._log_label_method_config(optuna["label_config"])
 
+        for helper in (
+            lambda: QuickAdapterRegressorV3._optuna_label_detail_log_lines(self, optuna),
+            self._label_pipeline_log_lines,
+            self._label_parameter_log_lines,
+            self._feature_parameter_log_lines,
+        ):
+            for level, message in helper():
+                logger.log(level, message)
+
+    def _identity_split_log_lines(self) -> list[tuple[int, str]]:
+        """Build identity, data-split, ordering and training configuration lines."""
         split_parameters = self.data_split_parameters
         split_method = split_parameters.get(
             "method", QuickAdapterRegressorV3.DATA_SPLIT_METHOD_DEFAULT
         )
-        logger.info("Data Split:")
-        logger.info(f"  method: {split_method}")
+        lines: list[tuple[int, str]] = [
+            (logging.INFO, "=" * 60),
+            (logging.INFO, "QuickAdapterRegressor Model Configuration"),
+            (logging.INFO, "=" * 60),
+            (logging.INFO, f"Model Version: {self.version}"),
+            (logging.INFO, f"Regressor: {self.regressor}"),
+            (logging.INFO, "Data Split:"),
+            (logging.INFO, f"  method: {split_method}"),
+        ]
         if split_method == QuickAdapterRegressorV3._DATA_SPLIT_TIMESERIES:
-            test_size = split_parameters.get("test_size")
-            logger.info(
-                f"  test_size: {format_number(test_size) if test_size is not None else 'dynamic (dataset size and n_splits)'}"
-            )
-            logger.info(
-                f"  n_splits: {split_parameters.get('n_splits', QuickAdapterRegressorV3.TIMESERIES_N_SPLITS_DEFAULT)}"
-            )
-            gap = split_parameters.get("gap")
-            if gap is None:
-                gap = QuickAdapterRegressorV3.TIMESERIES_GAP_DEFAULT
-            if gap == 0:
-                gap_source = (
-                    "label_horizon_candles" if self._causal_mode else "label_period_candles"
-                )
-                logger.info(
-                    f"  gap: automatic from per-pair {gap_source} (deferred until training)"
-                )
-            else:
-                logger.info(f"  gap: {gap}")
-            logger.info(
-                f"  max_train_size: {split_parameters.get('max_train_size', QuickAdapterRegressorV3.TIMESERIES_MAX_TRAIN_SIZE_DEFAULT)}"
-            )
+            lines += self._timeseries_split_log_lines(split_parameters)
         else:
-            logger.info(
-                f"  test_size: {format_number(split_parameters.get('test_size', QuickAdapterRegressorV3._TEST_SIZE))}"
+            lines.append(
+                (
+                    logging.INFO,
+                    f"  test_size: {format_number(split_parameters.get('test_size', QuickAdapterRegressorV3._TEST_SIZE))}",
+                )
             )
             for key in ("train_size", "random_state", "stratify"):
                 if key in split_parameters:
-                    logger.info(f"  {key}: {split_parameters[key]}")
-        logger.info(f"  validation_size: {format_number(self._get_validation_size())}")
-
-        logger.info("Causality and Ordering:")
-        logger.info(f"  causal_mode: {self._causal_mode}")
-        logger.info(f"  shuffle: {split_parameters.get('shuffle', False)}")
-        logger.info(f"  shuffle_after_split: {self.ft_params.get('shuffle_after_split', False)}")
-        logger.info(
-            f"  reverse_train_test_order: {self.ft_params.get('reverse_train_test_order', False)}"
+                    lines.append((logging.INFO, f"  {key}: {split_parameters[key]}"))
+        lines.append(
+            (
+                logging.INFO,
+                f"  validation_size: {format_number(self._get_validation_size())}",
+            )
         )
+        lines += [
+            (logging.INFO, "Causality and Ordering:"),
+            (logging.INFO, f"  causal_mode: {self._causal_mode}"),
+            (logging.INFO, f"  shuffle: {split_parameters.get('shuffle', False)}"),
+            (
+                logging.INFO,
+                f"  shuffle_after_split: {self.ft_params.get('shuffle_after_split', False)}",
+            ),
+            (
+                logging.INFO,
+                f"  reverse_train_test_order: {self.ft_params.get('reverse_train_test_order', False)}",
+            ),
+            (logging.INFO, "Training:"),
+            (logging.INFO, f"  continual_learning: {self.continual_learning}"),
+            (logging.INFO, "Configured Model Training Overrides:"),
+            (
+                logging.INFO,
+                "  These overrides are not final fitted, HPO-selected or refit parameters.",
+            ),
+            (
+                logging.INFO,
+                f"  model_training_parameters: {format_dict(self.model_training_parameters, style=_FORMAT_STYLE_DICT)}",
+            ),
+        ]
+        return lines
 
-        logger.info("Training:")
-        logger.info(f"  continual_learning: {self.continual_learning}")
-        logger.info("Configured Model Training Overrides:")
-        logger.info("  These overrides are not final fitted, HPO-selected or refit parameters.")
-        logger.info(
-            f"  model_training_parameters: {format_dict(self.model_training_parameters, style=_FORMAT_STYLE_DICT)}"
+    def _timeseries_split_log_lines(
+        self, split_parameters: dict[str, Any]
+    ) -> list[tuple[int, str]]:
+        """Build the timeseries-specific split lines, including automatic gap."""
+        test_size = split_parameters.get("test_size")
+        lines = [
+            (
+                logging.INFO,
+                f"  test_size: {format_number(test_size) if test_size is not None else 'dynamic (dataset size and n_splits)'}",
+            ),
+            (
+                logging.INFO,
+                f"  n_splits: {split_parameters.get('n_splits', QuickAdapterRegressorV3.TIMESERIES_N_SPLITS_DEFAULT)}",
+            ),
+        ]
+        gap = split_parameters.get("gap")
+        if gap is None:
+            gap = QuickAdapterRegressorV3.TIMESERIES_GAP_DEFAULT
+        if gap == 0:
+            gap_source = "label_horizon_candles" if self._causal_mode else "label_period_candles"
+            lines.append(
+                (
+                    logging.INFO,
+                    f"  gap: automatic from per-pair {gap_source} (deferred until training)",
+                )
+            )
+        else:
+            lines.append((logging.INFO, f"  gap: {gap}"))
+        lines.append(
+            (
+                logging.INFO,
+                f"  max_train_size: {split_parameters.get('max_train_size', QuickAdapterRegressorV3.TIMESERIES_MAX_TRAIN_SIZE_DEFAULT)}",
+            )
         )
+        return lines
 
-        logger.info("Optuna Hyperopt:")
-        optuna_config = self._optuna_config
-        logger.info(f"  enabled: {optuna_config.get('enabled')}")
-        logger.info(f"  active: {bool(self._optuna_hyperopt)}")
-        label_method = self.ft_params.get(
+    @staticmethod
+    def _optuna_summary_log_lines(
+        model: "QuickAdapterRegressorV3",
+    ) -> dict[str, Any]:
+        """Build Optuna activation lines and resolve the label method config."""
+        optuna_config = model._optuna_config
+        lines: list[tuple[int, str]] = [
+            (logging.INFO, "Optuna Hyperopt:"),
+            (logging.INFO, f"  enabled: {optuna_config.get('enabled')}"),
+            (logging.INFO, f"  active: {bool(model._optuna_hyperopt)}"),
+        ]
+        label_method = model.ft_params.get(
             "label_method", QuickAdapterRegressorV3.LABEL_METHOD_DEFAULT
         )
-        label_config = {}
+        label_config: dict[str, Any] = {}
         formatted_label_weights = None
         label_p_order = None
-        label_p_order_config = self.ft_params.get("label_p_order")
+        label_p_order_config = model.ft_params.get("label_p_order")
         # Preserve the configured-enabled validation boundary even when HPO is inactive.
         if optuna_config.get("enabled"):
-            label_config = self._resolve_label_method_config(label_method)
-            label_weights = self.ft_params.get("label_weights")
+            label_config = model._resolve_label_method_config(label_method)
+            label_weights = model.ft_params.get("label_weights")
             if label_weights is not None:
                 formatted_label_weights = [format_number(w) for w in label_weights]
             if label_p_order_config is not None:
                 label_p_order = float(label_p_order_config)
 
-        if not self._optuna_hyperopt:
+        if not model._optuna_hyperopt:
             if not optuna_config.get("enabled"):
                 inactive_reason = "configuration disabled"
-            elif not self.freqai_info.get("enabled", False):
+            elif not model.freqai_info.get("enabled", False):
                 inactive_reason = "FreqAI disabled"
             else:
                 inactive_reason = "zero validation/holdout size"
-            logger.info(f"  inactive_reason: {inactive_reason}")
+            lines.append((logging.INFO, f"  inactive_reason: {inactive_reason}"))
         else:
-            logger.info(f"  n_jobs: {optuna_config.get('n_jobs')}")
-            logger.info(f"  sampler: {optuna_config.get('sampler')}")
-            logger.info(f"  storage: {optuna_config.get('storage')}")
-            logger.info(f"  continuous: {optuna_config.get('continuous')}")
-            logger.info(f"  warm_start: {optuna_config.get('warm_start')}")
-            logger.info(f"  n_startup_trials: {optuna_config.get('n_startup_trials')}")
-            logger.info(f"  n_trials: {optuna_config.get('n_trials')}")
-            logger.info(f"  timeout: {optuna_config.get('timeout')}")
-            logger.info(f"  space_reduction: {optuna_config.get('space_reduction')}")
-            logger.info(f"  space_fraction: {format_number(optuna_config.get('space_fraction'))}")
-            logger.info(f"  min_resource: {optuna_config.get('min_resource')}")
-            logger.info(f"  seed: {optuna_config.get('seed')}")
-            logger.info(
-                "  reset_label_study_on_schema_mismatch: "
-                f"{optuna_config.get('reset_label_study_on_schema_mismatch')}"
-            )
-            logger.info(
-                f"  vary_model_seed_by_trial: {optuna_config.get('vary_model_seed_by_trial')}"
-            )
+            lines += [
+                (logging.INFO, f"  n_jobs: {optuna_config.get('n_jobs')}"),
+                (logging.INFO, f"  sampler: {optuna_config.get('sampler')}"),
+                (logging.INFO, f"  storage: {optuna_config.get('storage')}"),
+                (logging.INFO, f"  continuous: {optuna_config.get('continuous')}"),
+                (logging.INFO, f"  warm_start: {optuna_config.get('warm_start')}"),
+                (logging.INFO, f"  n_startup_trials: {optuna_config.get('n_startup_trials')}"),
+                (logging.INFO, f"  n_trials: {optuna_config.get('n_trials')}"),
+                (logging.INFO, f"  timeout: {optuna_config.get('timeout')}"),
+                (logging.INFO, f"  space_reduction: {optuna_config.get('space_reduction')}"),
+                (
+                    logging.INFO,
+                    f"  space_fraction: {format_number(optuna_config.get('space_fraction'))}",
+                ),
+                (logging.INFO, f"  min_resource: {optuna_config.get('min_resource')}"),
+                (logging.INFO, f"  seed: {optuna_config.get('seed')}"),
+                (
+                    logging.INFO,
+                    "  reset_label_study_on_schema_mismatch: "
+                    f"{optuna_config.get('reset_label_study_on_schema_mismatch')}",
+                ),
+                (
+                    logging.INFO,
+                    f"  vary_model_seed_by_trial: {optuna_config.get('vary_model_seed_by_trial')}",
+                ),
+                (logging.INFO, f"  label_sampler: {optuna_config.get('label_sampler')}"),
+                (
+                    logging.INFO,
+                    f"  label_candles_step: {optuna_config.get('label_candles_step')}",
+                ),
+                (logging.INFO, f"  label_method: {label_method}"),
+            ]
+        return {
+            "lines": lines,
+            "label_config": label_config,
+            "formatted_label_weights": formatted_label_weights,
+            "label_p_order": label_p_order,
+        }
 
-            logger.info(f"  label_sampler: {optuna_config.get('label_sampler')}")
-            logger.info(f"  label_candles_step: {optuna_config.get('label_candles_step')}")
-
-            logger.info(f"  label_method: {label_method}")
-
-            QuickAdapterRegressorV3._log_label_method_config(label_config)
-
+    @staticmethod
+    def _optuna_label_detail_log_lines(
+        model: "QuickAdapterRegressorV3", context: dict[str, Any]
+    ) -> list[tuple[int, str]]:
+        """Build label weight and label p-order lines after the method config."""
+        lines: list[tuple[int, str]] = []
+        label_config = context["label_config"]
+        formatted_label_weights = context["formatted_label_weights"]
+        label_p_order = context["label_p_order"]
+        if model._optuna_hyperopt:
             if formatted_label_weights is not None:
-                logger.info(f"  label_weights: [{', '.join(formatted_label_weights)}]")
+                lines.append(
+                    (logging.INFO, f"  label_weights: [{', '.join(formatted_label_weights)}]")
+                )
             else:
-                logger.info("  label_weights: [1.0, ...] * n_objectives, l1 normalized (default)")
-
-            if label_p_order_config is not None:
-                logger.info(f"  label_p_order: {format_number(label_p_order)}")
-            else:
-                distance_metric = label_config["distance_metric"]
-                if distance_metric in {
-                    QuickAdapterRegressorV3._METRIC_MINKOWSKI,
-                    QuickAdapterRegressorV3._METRIC_POWER_MEAN,
-                }:
-                    label_p_order_default = QuickAdapterRegressorV3._get_label_p_order_default(
-                        distance_metric
+                lines.append(
+                    (
+                        logging.INFO,
+                        "  label_weights: [1.0, ...] * n_objectives, l1 normalized (default)",
                     )
-                    logger.info(
-                        f"  label_p_order: {format_number(label_p_order_default)} (default for {distance_metric})"
+                )
+        if label_p_order is not None:
+            lines.append((logging.INFO, f"  label_p_order: {format_number(label_p_order)}"))
+        elif model._optuna_hyperopt:
+            distance_metric = label_config["distance_metric"]
+            if distance_metric in {
+                QuickAdapterRegressorV3._METRIC_MINKOWSKI,
+                QuickAdapterRegressorV3._METRIC_POWER_MEAN,
+            }:
+                label_p_order_default = QuickAdapterRegressorV3._get_label_p_order_default(
+                    distance_metric
+                )
+                lines.append(
+                    (
+                        logging.INFO,
+                        f"  label_p_order: {format_number(label_p_order_default)} (default for {distance_metric})",
                     )
+                )
+        return lines
 
+    def _label_pipeline_log_lines(self) -> list[tuple[int, str]]:
+        """Build per-label pipeline and prediction configuration lines."""
+        lines: list[tuple[int, str]] = []
         label_pipeline = self.label_pipeline
         label_prediction = self.label_prediction
         for label_col in LABEL_COLUMNS:
-            logger.info(f"Label [{label_col}]:")
-
+            lines.append((logging.INFO, f"Label [{label_col}]:"))
             col_pipeline = get_label_column_config(
                 label_col, label_pipeline["default"], label_pipeline["columns"]
             )
-            logger.info("  Pipeline:")
-            logger.info(f"    standardization: {col_pipeline['standardization']}")
+            lines.append((logging.INFO, "  Pipeline:"))
+            lines.append((logging.INFO, f"    standardization: {col_pipeline['standardization']}"))
             if col_pipeline["standardization"] == STANDARDIZATION_TYPES[2]:  # "robust"
-                logger.info(
-                    f"    robust_quantiles: ({format_number(col_pipeline['robust_quantiles'][0])}, {format_number(col_pipeline['robust_quantiles'][1])})"
+                lines.append(
+                    (
+                        logging.INFO,
+                        f"    robust_quantiles: ({format_number(col_pipeline['robust_quantiles'][0])}, {format_number(col_pipeline['robust_quantiles'][1])})",
+                    )
                 )
             elif col_pipeline["standardization"] == STANDARDIZATION_TYPES[3]:  # "mmad"
-                logger.info(
-                    f"    mmad_scaling_factor: {format_number(col_pipeline['mmad_scaling_factor'])}"
+                lines.append(
+                    (
+                        logging.INFO,
+                        f"    mmad_scaling_factor: {format_number(col_pipeline['mmad_scaling_factor'])}",
+                    )
                 )
-            logger.info(f"    normalization: {col_pipeline['normalization']}")
+            lines.append((logging.INFO, f"    normalization: {col_pipeline['normalization']}"))
             if col_pipeline["normalization"] == NORMALIZATION_TYPES[1]:  # "minmax"
-                logger.info(
-                    f"    minmax_range: ({format_number(col_pipeline['minmax_range'][0])}, {format_number(col_pipeline['minmax_range'][1])})"
+                lines.append(
+                    (
+                        logging.INFO,
+                        f"    minmax_range: ({format_number(col_pipeline['minmax_range'][0])}, {format_number(col_pipeline['minmax_range'][1])})",
+                    )
                 )
             elif col_pipeline["normalization"] == NORMALIZATION_TYPES[2]:  # "sigmoid"
-                logger.info(f"    sigmoid_scale: {format_number(col_pipeline['sigmoid_scale'])}")
-            logger.info(f"    gamma: {format_number(col_pipeline['gamma'])}")
-
+                lines.append(
+                    (
+                        logging.INFO,
+                        f"    sigmoid_scale: {format_number(col_pipeline['sigmoid_scale'])}",
+                    )
+                )
+            lines.append((logging.INFO, f"    gamma: {format_number(col_pipeline['gamma'])}"))
             col_prediction = get_label_column_config(
                 label_col, label_prediction["default"], label_prediction["columns"]
             )
-            logger.info("  Prediction:")
-            logger.info(f"    method: {col_prediction['method']}")
+            lines.append((logging.INFO, "  Prediction:"))
+            lines.append((logging.INFO, f"    method: {col_prediction['method']}"))
             if col_prediction["method"] == PREDICTION_METHODS[1]:  # "thresholding"
-                logger.info(f"    selection_method: {col_prediction['selection_method']}")
-                logger.info(f"    threshold_method: {col_prediction['threshold_method']}")
-                logger.info(
-                    f"    outlier_quantile: {format_number(col_prediction['outlier_quantile'])}"
-                )
-                if (
-                    col_prediction["threshold_method"] == CUSTOM_THRESHOLD_METHODS[1]
-                ):  # "soft_extremum"
-                    logger.info(
-                        f"    soft_extremum_alpha: {format_number(col_prediction['soft_extremum_alpha'])}"
-                    )
-                if col_prediction["selection_method"] in EXTREMA_SELECTION_METHODS[:2]:
-                    logger.info(
-                        f"    keep_fraction: {format_number(col_prediction['keep_fraction'])}"
-                    )
+                lines += QuickAdapterRegressorV3._thresholding_prediction_lines(col_prediction)
             if col_prediction["method"] == PREDICTION_METHODS[0]:  # "none"
-                logger.warning(
-                    f"  Prediction method is 'none' for label [{label_col}]: "
-                    f"minima_threshold/maxima_threshold will not be computed and "
-                    f"entry signals based on them will never trigger."
+                lines.append(
+                    (
+                        logging.WARNING,
+                        f"  Prediction method is 'none' for label [{label_col}]: "
+                        f"minima_threshold/maxima_threshold will not be computed and "
+                        f"entry signals based on them will never trigger.",
+                    )
                 )
+        return lines
 
-        logger.info("Label Parameters:")
-        logger.info(f"  fit_live_predictions_candles: {self._fit_live_predictions_candles}")
+    @staticmethod
+    def _thresholding_prediction_lines(
+        col_prediction: dict[str, Any],
+    ) -> list[tuple[int, str]]:
+        """Build thresholding prediction detail lines for one label."""
+        lines = [
+            (logging.INFO, f"    selection_method: {col_prediction['selection_method']}"),
+            (logging.INFO, f"    threshold_method: {col_prediction['threshold_method']}"),
+            (
+                logging.INFO,
+                f"    outlier_quantile: {format_number(col_prediction['outlier_quantile'])}",
+            ),
+        ]
+        if col_prediction["threshold_method"] == CUSTOM_THRESHOLD_METHODS[1]:
+            lines.append(
+                (
+                    logging.INFO,
+                    f"    soft_extremum_alpha: {format_number(col_prediction['soft_extremum_alpha'])}",
+                )
+            )
+        if col_prediction["selection_method"] in EXTREMA_SELECTION_METHODS[:2]:
+            lines.append(
+                (
+                    logging.INFO,
+                    f"    keep_fraction: {format_number(col_prediction['keep_fraction'])}",
+                )
+            )
+        return lines
+
+    def _label_parameter_log_lines(self) -> Iterator[tuple[int, str]]:
+        """Yield label parameter lines, resolving horizons in pair order."""
+        yield (logging.INFO, "Label Parameters:")
+        yield (
+            logging.INFO,
+            f"  fit_live_predictions_candles: {self._fit_live_predictions_candles}",
+        )
         horizon_warning_messages: set[str] = set()
         for pair in self.pairs:
             params = self.get_optuna_params(pair, _OPTUNA_NAMESPACES.label)
             horizon = self._label_horizon_candles(pair, warning_messages=horizon_warning_messages)
-            logger.info(
+            yield (
+                logging.INFO,
                 f"  {pair}: label_period_candles={params.get('label_period_candles')}, "
                 f"label_natr_multiplier={format_number(params.get('label_natr_multiplier'))}, "
-                f"label_horizon_candles={horizon} (resolved at startup)"
+                f"label_horizon_candles={horizon} (resolved at startup)",
             )
-
-        label_frequency_candles = self._label_frequency_candles
         if self._optuna_hyperopt:
-            logger.info("Label Hyperparameters:")
-            logger.info(f"  label_frequency_candles: {label_frequency_candles}")
-            logger.info(f"  min_label_period_candles: {self._min_label_period_candles}")
-            logger.info(f"  max_label_period_candles: {self._max_label_period_candles}")
-            logger.info(
-                f"  min_label_natr_multiplier: {format_number(self._min_label_natr_multiplier)}"
+            yield (logging.INFO, "Label Hyperparameters:")
+            yield (
+                logging.INFO,
+                f"  label_frequency_candles: {self._label_frequency_candles}",
             )
-            logger.info(
-                f"  max_label_natr_multiplier: {format_number(self._max_label_natr_multiplier)}"
+            yield (
+                logging.INFO,
+                f"  min_label_period_candles: {self._min_label_period_candles}",
+            )
+            yield (
+                logging.INFO,
+                f"  max_label_period_candles: {self._max_label_period_candles}",
+            )
+            yield (
+                logging.INFO,
+                f"  min_label_natr_multiplier: {format_number(self._min_label_natr_multiplier)}",
+            )
+            yield (
+                logging.INFO,
+                f"  max_label_natr_multiplier: {format_number(self._max_label_natr_multiplier)}",
             )
 
+    def _feature_parameter_log_lines(self) -> list[tuple[int, str]]:
+        """Build feature scaler/range lines and the closing separator."""
         scaler = self.ft_params.get("scaler", QuickAdapterRegressorV3.SCALER_DEFAULT)
         feature_range = self.ft_params.get("range", QuickAdapterRegressorV3.RANGE_DEFAULT)
         # Preserve range resolution independently of whether the selected scaler uses it.
         formatted_feature_range = (
             f"  range: ({format_number(feature_range[0])}, {format_number(feature_range[1])})"
         )
-        logger.info("Feature Parameters:")
-        logger.info(f"  scaler: {scaler}")
+        lines = [
+            (logging.INFO, "Feature Parameters:"),
+            (logging.INFO, f"  scaler: {scaler}"),
+        ]
         if scaler == QuickAdapterRegressorV3.SCALER_DEFAULT:  # "minmax"
-            logger.info(formatted_feature_range)
-
-        logger.info("=" * 60)
+            lines.append((logging.INFO, formatted_feature_range))
+        lines.append((logging.INFO, "=" * 60))
+        return lines
 
     def _resolve_optuna_store(
         self, namespace: OptunaNamespace, stores: dict[OptunaNamespace, Any]
