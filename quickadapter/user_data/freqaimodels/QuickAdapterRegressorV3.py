@@ -506,6 +506,11 @@ class _OptunaStudyMarker(NamedTuple):
     reset_on_mismatch: bool
 
 
+def _as_dataframe(value: Any) -> pd.DataFrame:
+    """Restore the DataFrame type that datasieve's ArrayLike hides."""
+    return cast("pd.DataFrame", value)
+
+
 class QuickAdapterRegressorV3(BaseRegressionModel):
     """
     The following freqaimodel is released to sponsors of the non-profit FreqAI open-source project.
@@ -3462,8 +3467,8 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                 transformed_features, transformed_labels, transformed_weights = (
                     dk.feature_pipeline.fit_transform(features, pipeline_labels, weights)
                 )
-                features = cast("pd.DataFrame", transformed_features)
-                pipeline_labels = cast("pd.DataFrame", transformed_labels)
+                features = _as_dataframe(transformed_features)
+                pipeline_labels = _as_dataframe(transformed_labels)
             else:
                 original_label_list = dk.feature_pipeline.label_list
                 dk.feature_pipeline.label_list = list(pipeline_labels.columns)
@@ -3472,8 +3477,8 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                 )
                 # DataFrame inputs are restored as DataFrames by datasieve;
                 # its generic ArrayLike annotation does not express this.
-                features = cast("pd.DataFrame", transformed_features)
-                pipeline_labels = cast("pd.DataFrame", transformed_labels)
+                features = _as_dataframe(transformed_features)
+                pipeline_labels = _as_dataframe(transformed_labels)
                 # Noise.transform is intentionally a no-op in datasieve. Only
                 # this final augmentation is fitted; coordinates remain frozen.
                 for name, transformer in dk.feature_pipeline.steps:
@@ -3510,7 +3515,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             transformed_labels, _, _ = dk.label_pipeline.fit_transform(labels)
         else:
             transformed_labels, _, _ = dk.label_pipeline.transform(labels)
-        labels = cast("pd.DataFrame", transformed_labels)
+        labels = _as_dataframe(transformed_labels)
         return features, labels, weights
 
     def _apply_pipelines(
