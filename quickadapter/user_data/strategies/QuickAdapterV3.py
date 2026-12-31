@@ -2236,15 +2236,21 @@ class QuickAdapterV3(IStrategy):
                 ),
             )
         if trade_partial_exit:
-            return self._partial_exit_trade_amount(trade, pair, current_exit_rate, min_stake)
+            return self._partial_exit_trade_amount(
+                trade, pair, current_exit_rate, min_stake, trade_exit_stage
+            )
 
         return None
 
     def _partial_exit_trade_amount(
-        self, trade: Trade, pair: str, current_exit_rate: float, min_stake: float | None
+        self,
+        trade: Trade,
+        pair: str,
+        current_exit_rate: float,
+        min_stake: float | None,
+        trade_exit_stage: int,
     ) -> float | tuple[float | None, str | None]:
         """Size a partial exit, falling back to the full stake on any guard."""
-        trade_exit_stage = QuickAdapterV3.get_trade_exit_stage(trade)
         remaining_stages = len(QuickAdapterV3.exit_stages) - trade_exit_stage
         tag = (
             f"{QuickAdapterV3._TAKE_PROFIT_ORDER_TAG_PREFIX}"
@@ -2564,8 +2570,7 @@ class QuickAdapterV3(IStrategy):
         if lookback_period_candles == 0:
             return current_ok
 
-        history_ok, message = QuickAdapterV3._reversal_history_ok(
-            self,
+        history_ok, message = self._reversal_history_ok(
             df,
             pair,
             side,
@@ -2612,7 +2617,7 @@ class QuickAdapterV3(IStrategy):
         )
         if last_candle.get("do_predict") == 2:
             return "model_expired"
-        outlier_note = QuickAdapterV3._outlier_note(
+        outlier_note = QuickAdapterV3._new_outlier_record(
             trade, last_candle, last_candle_date, has_valid_candle_date
         )
         if outlier_note is not None:
@@ -2626,6 +2631,9 @@ class QuickAdapterV3(IStrategy):
         reversal_exit = self._reversal_exit_reason(trade, last_candle, df, pair, current_rate)
         if reversal_exit is not None:
             return reversal_exit
+
+        if trade.has_open_orders:
+            return None
 
         trade_exit_stage = QuickAdapterV3.get_trade_exit_stage(trade)
         stopped, stop_reason = QuickAdapterV3._exit_stage_gate(
@@ -2675,7 +2683,7 @@ class QuickAdapterV3(IStrategy):
                 )
             return exit_reason
 
-        exit_reason, arm_state, target_price, unmeasurable = self._final_take_profit_arm(
+        arm_state, target_price, unmeasurable = self._final_take_profit_arm(
             df,
             pair,
             trade,
@@ -2712,7 +2720,7 @@ class QuickAdapterV3(IStrategy):
                 f"Take-profit armed at rate={format_number(current_rate)}, "
                 f"retracement_distance={format_number(arm_state['retracement_distance'])}"
             )
-        return exit_reason
+        return None
 
     @staticmethod
     def _reversal_validated_inputs(
@@ -2807,7 +2815,7 @@ class QuickAdapterV3(IStrategy):
         return True, None
 
     @staticmethod
-    def _outlier_note(
+    def _new_outlier_record(
         trade: Trade,
         last_candle: Any,
         last_candle_date: datetime.datetime | None,
@@ -2878,8 +2886,6 @@ class QuickAdapterV3(IStrategy):
         trade: Trade, trade_exit_stage: int, has_valid_candle_date: bool
     ) -> tuple[bool, str | None]:
         """Report whether the exit pipeline must stop before the take-profit logic."""
-        if trade.has_open_orders:
-            return True, None
         if QuickAdapterV3.is_partial_exit_stage(trade_exit_stage):
             return True, None
         if not has_valid_candle_date:
@@ -2945,16 +2951,16 @@ class QuickAdapterV3(IStrategy):
         current_rate: float,
         last_candle_date: datetime.datetime | None,
         has_valid_candle_date: bool,
-    ) -> tuple[str | None, Any, float | None, bool]:
-        """Arm the final take-profit; return exit reason, state, target price or flag."""
+    ) -> tuple[Any, float | None, bool]:
+        """Arm the final take-profit; return the state, target price or flag."""
         trade_take_profit_target = self.get_take_profit_target(df, trade, trade_exit_stage)
         if trade_take_profit_target is None:
-            return None, None, None, False
+            return None, None, False
         trade_take_profit_price, trade_take_profit_distance = trade_take_profit_target
 
         self.safe_append_trade_take_profit_price(trade, trade_take_profit_price, trade_exit_stage)
         if not QuickAdapterV3.can_take_profit(trade, current_rate, trade_take_profit_price):
-            return None, None, trade_take_profit_price, False
+            return None, trade_take_profit_price, False
 
         state = QuickAdapterV3._build_final_take_profit_state(
             exit_stage=trade_exit_stage,
@@ -2966,9 +2972,9 @@ class QuickAdapterV3(IStrategy):
             timeframe=self.timeframe,
         )
         if state is None:
-            return None, None, None, True
+            return None, None, True
 
-        return None, state, None, False
+        return state, None, False
 
     def confirm_trade_entry(
         self,
@@ -3122,7 +3128,7 @@ class QuickAdapterV3(IStrategy):
 
             if final_take_profit_state is not None:
                 annotations.extend(
-                    self._final_take_profit_trail_annotation(
+                    QuickAdapterV3._final_take_profit_trail_annotation(
                         final_take_profit_state,
                         trade_annotation_line_start_date,
                         start_date,
@@ -3153,7 +3159,6 @@ class QuickAdapterV3(IStrategy):
 
         return annotations
 
-    @staticmethod
     def _partial_take_profit_annotations(
         self,
         dataframe: DataFrame,

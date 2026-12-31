@@ -3,9 +3,11 @@
 import math
 import unittest
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest import mock
 
-from QuickAdapterV3 import QuickAdapterV3
+import pandas as pd
+from QuickAdapterV3 import EXTREMA_COLUMN, QuickAdapterV3
 
 FROZEN = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
 
@@ -214,3 +216,45 @@ def state_base(**overrides):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OpenTrade:
+    """Trade whose open orders force the exit pipeline to stop."""
+
+    has_open_orders = True
+    trade_direction = "long"
+    open_rate = 100.0
+    id = 1
+
+    def get_custom_data(self, key, default=None):
+        return default
+
+    def set_custom_data(self, key, value):
+        pass
+
+
+class TestExitStageShortCircuit(unittest.TestCase):
+    def test_open_orders_stop_before_exit_stage_lookup(self):
+        frame = pd.DataFrame(
+            {
+                "date": [FROZEN],
+                "do_predict": [0],
+                "DI_catch": [1],
+                EXTREMA_COLUMN: [0.0],
+                "minima_threshold": [-0.5],
+                "maxima_threshold": [0.5],
+            }
+        )
+        model = object.__new__(QuickAdapterV3)
+        model.timeframe = "4h"
+        model.config = {"timeframe": "4h"}
+        model.dp = SimpleNamespace(get_analyzed_dataframe=lambda pair, timeframe: (frame, None))
+
+        def unexpected_stage_lookup(trade):
+            raise AssertionError("exit stage must not be read while orders are open")
+
+        with mock.patch.object(QuickAdapterV3, "get_trade_exit_stage", unexpected_stage_lookup):
+            result = model.custom_exit(
+                "BTC/USDT", OpenTrade(), FROZEN + timedelta(hours=1), 100.0, 0.0
+            )
+        self.assertIsNone(result)

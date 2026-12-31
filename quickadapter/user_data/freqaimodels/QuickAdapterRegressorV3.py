@@ -1858,11 +1858,13 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
 
     def _log_model_configuration(self) -> None:
         lines = self._identity_split_log_lines()
-        optuna = QuickAdapterRegressorV3._optuna_summary_log_lines(self)
+        optuna = QuickAdapterRegressorV3._optuna_summary_log_context(self)
         lines += optuna["lines"]
         for level, message in lines:
             logger.log(level, message)
 
+        # Resolve the label config only once the activation lines are on record.
+        QuickAdapterRegressorV3._resolve_optuna_summary(self, optuna)
         QuickAdapterRegressorV3._log_label_method_config(optuna["label_config"])
 
         for helper in (
@@ -1970,10 +1972,10 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         return lines
 
     @staticmethod
-    def _optuna_summary_log_lines(
+    def _optuna_summary_log_context(
         model: "QuickAdapterRegressorV3",
     ) -> dict[str, Any]:
-        """Build Optuna activation lines and resolve the label method config."""
+        """Build Optuna activation lines and an empty label config context."""
         optuna_config = model._optuna_config
         lines: list[tuple[int, str]] = [
             (logging.INFO, "Optuna Hyperopt:"),
@@ -1983,18 +1985,6 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         label_method = model.ft_params.get(
             "label_method", QuickAdapterRegressorV3.LABEL_METHOD_DEFAULT
         )
-        label_config: dict[str, Any] = {}
-        formatted_label_weights = None
-        label_p_order = None
-        label_p_order_config = model.ft_params.get("label_p_order")
-        # Preserve the configured-enabled validation boundary even when HPO is inactive.
-        if optuna_config.get("enabled"):
-            label_config = model._resolve_label_method_config(label_method)
-            label_weights = model.ft_params.get("label_weights")
-            if label_weights is not None:
-                formatted_label_weights = [format_number(w) for w in label_weights]
-            if label_p_order_config is not None:
-                label_p_order = float(label_p_order_config)
 
         if not model._optuna_hyperopt:
             if not optuna_config.get("enabled"):
@@ -2039,10 +2029,36 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             ]
         return {
             "lines": lines,
-            "label_config": label_config,
-            "formatted_label_weights": formatted_label_weights,
-            "label_p_order": label_p_order,
+            "label_config": {},
+            "formatted_label_weights": None,
+            "label_p_order": None,
         }
+
+    @staticmethod
+    def _resolve_optuna_summary(
+        model: "QuickAdapterRegressorV3", context: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Resolve the label method config, weights and p-order into the context."""
+        optuna_config = model._optuna_config
+        label_method = model.ft_params.get(
+            "label_method", QuickAdapterRegressorV3.LABEL_METHOD_DEFAULT
+        )
+        label_config: dict[str, Any] = {}
+        formatted_label_weights = None
+        label_p_order = None
+        label_p_order_config = model.ft_params.get("label_p_order")
+        # Preserve the configured-enabled validation boundary even when HPO is inactive.
+        if optuna_config.get("enabled"):
+            label_config = model._resolve_label_method_config(label_method)
+            label_weights = model.ft_params.get("label_weights")
+            if label_weights is not None:
+                formatted_label_weights = [format_number(w) for w in label_weights]
+            if label_p_order_config is not None:
+                label_p_order = float(label_p_order_config)
+        context["label_config"] = label_config
+        context["formatted_label_weights"] = formatted_label_weights
+        context["label_p_order"] = label_p_order
+        return context
 
     @staticmethod
     def _optuna_label_detail_log_lines(
@@ -2619,12 +2635,12 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             fill(prepared)
             result = current.return_dataframe
             current.return_dataframe = self._normalise_prediction_returns(
-                self._backtest_aligned_frame(recorded, result)
+                QuickAdapterRegressorV3._backtest_aligned_frame(recorded, result)
             )
 
         @wraps(load)
         def loaded(drawer: FreqaiDataDrawer, coin: str, kitchen: FreqaiDataKitchen) -> Any:
-            return self._backtest_loaded_model(drawer, coin, kitchen, load)
+            return QuickAdapterRegressorV3._backtest_loaded_model(drawer, coin, kitchen, load)
 
         replacements = (models_path, populated, valid, appended, filled)
         for name, replacement in zip(hooks, replacements, strict=True):
@@ -4069,7 +4085,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                 raise ValueError(invalid)
             return test_size
         if isinstance(test_size, float):
-            if test_size <= 0:
+            if not np.isfinite(test_size) or test_size <= 0:
                 raise ValueError(invalid)
             computed = int(n_samples * test_size)
             if computed < 1:
@@ -4577,7 +4593,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         if self.live and pair not in self._session_fitted_pairs:
             self._capture_model_metric(dk, pair)
 
-        history, pred_df, remaining = QuickAdapterRegressorV3._live_calibration_history(
+        history, pred_df, remaining = QuickAdapterRegressorV3._prepare_live_calibration_window(
             self, dk, pair, fit_live_predictions_candles
         )
         warmed_up = remaining <= 0
@@ -4593,8 +4609,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         QuickAdapterRegressorV3._live_di_metrics(dk, di_values)
 
         for label_col in dk.label_list:
-            warning = QuickAdapterRegressorV3._live_label_threshold(
-                self,
+            warning = self._live_label_threshold(
                 dk,
                 pair,
                 label_col,
@@ -4614,7 +4629,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                     QuickAdapterRegressorV3._DI_CUTOFF_DEFAULT,
                 )
 
-        QuickAdapterRegressorV3._live_label_moments(self, dk, pair, pred_df, warmed_up)
+        self._live_label_moments(dk, pair, pred_df, warmed_up)
 
         label_params = self.get_optuna_params(pair, _OPTUNA_NAMESPACES.label)
         dk.data["extra_returns_per_train"]["label_period_candles"] = label_params.get(
@@ -4635,7 +4650,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             self._ensure_history_schema(dk, pair)
 
     @staticmethod
-    def _live_calibration_history(
+    def _prepare_live_calibration_window(
         model: "QuickAdapterRegressorV3",
         dk: FreqaiDataKitchen,
         pair: str,
@@ -5649,7 +5664,6 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                 )
             )
 
-    @staticmethod
     @staticmethod
     def _normalize_objective_values(
         objective_values_matrix: NDArray[np.floating],

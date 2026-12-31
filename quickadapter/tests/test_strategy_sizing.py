@@ -490,13 +490,14 @@ class RuntimeSizingTest(QaTestCase):
         for name in (
             "get_contract_size",
             "_contracts_to_amount",
-            "_get_min_order_cost",
             "_get_stake_amount_limit",
-            "get_precision_amount",
             "_get_stake_amount_considering_leverage",
             "get_min_pair_stake_amount",
             "get_max_pair_stake_amount",
         ):
+            setattr(exchange, name, MethodType(getattr(Exchange, name), exchange))
+        # Entry minimums additionally need these on freqtrade 2026.12+.
+        for name in ("_get_min_order_cost", "get_precision_amount"):
             method = getattr(Exchange, name, None)
             if method is not None:
                 setattr(exchange, name, MethodType(method, exchange))

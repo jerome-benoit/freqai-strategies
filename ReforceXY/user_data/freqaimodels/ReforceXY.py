@@ -614,7 +614,7 @@ def _is_number(value: Any) -> bool:
 
 
 def _is_finite_number(value: Any) -> bool:
-    """Return True when a rollout value is a finite number."""
+    """Return True when the value is a finite number."""
     if not _is_number(value):
         return False
     try:
@@ -700,11 +700,12 @@ def _aggregate_categorical_step_info(
 def _aggregate_step_infos(
     infos_list: list[Any],
 ) -> tuple[dict[str, Any], int, int]:
-    """Aggregate rollout infos; return metrics, environment count and filtered count."""
+    """Aggregate rollout infos; return qualified metrics, info count and filtered count."""
     numeric_acc, non_numeric_counts, filtered_values = _accumulate_step_infos(infos_list)
     aggregated_info = _aggregate_numeric_step_info(numeric_acc)
     aggregated_info.update(_aggregate_categorical_step_info(non_numeric_counts))
-    return aggregated_info, len(infos_list), filtered_values
+    qualified = {f"info/{key}": value for key, value in aggregated_info.items()}
+    return qualified, len(infos_list), filtered_values
 
 
 def _aggregate_tensorboard_metrics(
@@ -812,12 +813,11 @@ def _training_progress(callback: Any) -> tuple[float, float]:
         progress_done = np.clip(progress_done, 0.0, 1.0)
     else:
         progress_done = 0.0
-    progress_remaining = 1.0 - progress_done
-    return progress_done, progress_remaining
+    return float(progress_done), 1.0 - float(progress_done)
 
 
-def _eval_schedule(schedule: Any, progress_remaining: float) -> float | None:
-    """Evaluate a learning-rate schedule at the current progress."""
+def _evaluate_schedule_value(schedule: Any, progress_remaining: float) -> float | None:
+    """Evaluate a schedule value at the current progress."""
     schedule_type, _, _ = get_schedule_type(schedule)
     try:
         if schedule_type == ReforceXY._SCHEDULE_TYPES[0]:  # "linear"
@@ -839,7 +839,7 @@ def _training_hyperparameter_records(
     records: list[tuple[str, float]] = []
     try:
         lr = getattr(callback.model, "learning_rate", None)
-        lr = _eval_schedule(lr, progress_remaining)
+        lr = _evaluate_schedule_value(lr, progress_remaining)
         if _is_finite_number(lr):
             records.append(("train/learning_rate", float(lr)))
     except Exception:
@@ -848,7 +848,7 @@ def _training_hyperparameter_records(
     if ReforceXY._MODEL_TYPES[0] in callback.model.__class__.__name__:  # "PPO"
         try:
             cr = getattr(callback.model, "clip_range", None)
-            cr = _eval_schedule(cr, progress_remaining)
+            cr = _evaluate_schedule_value(cr, progress_remaining)
             if _is_finite_number(cr):
                 records.append(("train/clip_range", float(cr)))
         except Exception:
@@ -5771,7 +5771,7 @@ class InfoMetricsCallback(TensorboardCallback):
         )
 
         for metric, value in aggregated_info.items():
-            self._safe_logger_record(f"info/{metric}", value, exclude=logger_exclude)
+            self._safe_logger_record(metric, value, exclude=logger_exclude)
 
         if has_infos:
             for key, value in _category_count_records(infos_list):
