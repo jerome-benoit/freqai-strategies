@@ -608,6 +608,263 @@ matplotlib.use("Agg")
 logger = logging.getLogger(__name__)
 
 
+def _is_number(value: Any) -> bool:
+    """Return True for numeric rollout values, excluding booleans."""
+    return isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool)
+
+
+def _is_finite_number(value: Any) -> bool:
+    """Return True when a rollout value is a finite number."""
+    if not _is_number(value):
+        return False
+    try:
+        return bool(np.isfinite(float(value)))
+    except Exception:
+        return False
+
+
+def _accumulate_step_infos(
+    infos_list: list[Any],
+) -> tuple[dict[str, list[float]], dict[str, dict[Any, int]], int]:
+    """Split rollout info values into numeric accumulators and categorical counts."""
+    numeric_acc: dict[str, list[float]] = defaultdict(list)
+    non_numeric_counts: dict[str, dict[Any, int]] = defaultdict(lambda: defaultdict(int))
+    filtered_values = 0
+
+    for info_dict in infos_list:
+        if not isinstance(info_dict, dict):
+            continue
+        for k, v in info_dict.items():
+            if k in {"episode", "terminal_observation", "TimeLimit.truncated"}:
+                continue
+            if _is_finite_number(v):
+                numeric_acc[k].append(float(v))
+            elif _is_number(v):
+                filtered_values += 1
+            else:
+                non_numeric_counts[k][v] += 1
+
+    return numeric_acc, non_numeric_counts, filtered_values
+
+
+def _aggregate_numeric_step_info(
+    numeric_acc: dict[str, list[float]],
+) -> dict[str, Any]:
+    """Average numeric rollout values and add spread and percentile statistics."""
+    aggregated_info: dict[str, Any] = {}
+    for k, values in numeric_acc.items():
+        if not values:
+            continue
+        aggregated_info[k] = np.mean(values)
+        if len(values) > 1:
+            with suppress(Exception):
+                aggregated_info[f"{k}_std"] = np.std(values, ddof=1)
+
+    for key in ("reward", "pnl"):
+        values = numeric_acc.get(key)
+        if values:
+            try:
+                np_values = np.asarray(values, dtype=float)
+                aggregated_info[f"{key}_min"] = float(np.min(np_values))
+                aggregated_info[f"{key}_max"] = float(np.max(np_values))
+                percentiles = np.percentile(np_values, [25, 50, 75, 90])
+                aggregated_info[f"{key}_p25"] = float(percentiles[0])
+                aggregated_info[f"{key}_p50"] = float(percentiles[1])
+                aggregated_info[f"{key}_p75"] = float(percentiles[2])
+                aggregated_info[f"{key}_p90"] = float(percentiles[3])
+                med = float(percentiles[1])
+                mad = float(np.median(np.abs(np_values - med)))
+                aggregated_info[f"{key}_mad"] = mad
+            except Exception:
+                pass
+
+    return aggregated_info
+
+
+def _aggregate_categorical_step_info(
+    non_numeric_counts: dict[str, dict[Any, int]],
+) -> dict[str, Any]:
+    """Record rollout modes for non-numeric info values."""
+    aggregated_info: dict[str, Any] = {}
+    for k, counts in non_numeric_counts.items():
+        if not counts:
+            continue
+        if len(counts) == 1:
+            with suppress(Exception):
+                aggregated_info[f"{k}_mode"] = next(iter(counts.keys()))
+        else:
+            aggregated_info[f"{k}_mode"] = "mixed"
+    return aggregated_info
+
+
+def _aggregate_step_infos(
+    infos_list: list[Any],
+) -> tuple[dict[str, Any], int, int]:
+    """Aggregate rollout infos; return metrics, environment count and filtered count."""
+    numeric_acc, non_numeric_counts, filtered_values = _accumulate_step_infos(infos_list)
+    aggregated_info = _aggregate_numeric_step_info(numeric_acc)
+    aggregated_info.update(_aggregate_categorical_step_info(non_numeric_counts))
+    return aggregated_info, len(infos_list), filtered_values
+
+
+def _aggregate_tensorboard_metrics(
+    tensorboard_metrics_list: Any,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, int]]]:
+    """Sum finite tensorboard metrics per category and count their contributions."""
+    aggregated_tensorboard_metrics: dict[str, dict[str, Any]] = defaultdict(dict)
+    aggregated_tensorboard_metric_counts: dict[str, dict[str, int]] = defaultdict(dict)
+    for env_metrics in tensorboard_metrics_list or []:
+        if not isinstance(env_metrics, dict):
+            continue
+        for category, metrics in env_metrics.items():
+            if not isinstance(metrics, dict):
+                continue
+            cat_dict = aggregated_tensorboard_metrics.setdefault(category, {})
+            cnt_dict = aggregated_tensorboard_metric_counts.setdefault(category, {})
+            for metric, value in metrics.items():
+                _accumulate_tensorboard_metric(cat_dict, cnt_dict, metric, value)
+    return aggregated_tensorboard_metrics, aggregated_tensorboard_metric_counts
+
+
+def _accumulate_tensorboard_metric(
+    cat_dict: dict[str, Any], cnt_dict: dict[str, int], metric: str, value: Any
+) -> None:
+    """Add one metric value to its category sums and finite-value counts."""
+    if not _is_finite_number(value):
+        if cnt_dict.get(metric, 0) == 0:
+            cat_dict[metric] = value
+        return
+    v = float(value)
+    try:
+        base = float(cat_dict.get(metric, 0.0))
+    except (ValueError, TypeError):
+        base = 0.0
+    cat_dict[metric] = base + v
+    cnt_dict[metric] = cnt_dict.get(metric, 0) + 1
+
+
+def _category_count_records(infos_list: list[Any]) -> list[tuple[str, Any]]:
+    """Build action and position count and ratio records from rollout infos."""
+    cat_keys = ("action", "position")
+    cat_counts: dict[str, dict[Any, int]] = {k: defaultdict(int) for k in cat_keys}
+    cat_totals: dict[str, int] = dict.fromkeys(cat_keys, 0)
+    for info_dict in infos_list:
+        if not isinstance(info_dict, dict):
+            continue
+        for k in cat_keys:
+            if k in info_dict:
+                v = info_dict.get(k)
+                cat_counts[k][v] += 1
+                cat_totals[k] += 1
+
+    records: list[tuple[str, Any]] = []
+    for k, counts in cat_counts.items():
+        cat_total = max(1, int(cat_totals.get(k, 0)))
+        for name, cnt in counts.items():
+            name = str(name)
+            records.append((f"info/{k}/{name}_count", int(cnt)))
+            records.append((f"info/{k}/{name}_ratio", float(cnt) / float(cat_total)))
+    return records
+
+
+def _tensorboard_metric_records(
+    aggregated_tensorboard_metrics: dict[str, dict[str, Any]],
+    aggregated_tensorboard_metric_counts: dict[str, dict[str, int]],
+) -> list[tuple[str, Any]]:
+    """Build sum and mean records for aggregated tensorboard metrics."""
+    records: list[tuple[str, Any]] = []
+    for category, metrics in aggregated_tensorboard_metrics.items():
+        if isinstance(metrics, dict):
+            for metric, value in metrics.items():
+                records.append((f"{category}/{metric}_sum", value))
+                count = aggregated_tensorboard_metric_counts.get(category, {}).get(metric)
+                if _is_finite_number(value) and isinstance(count, int) and count > 0:
+                    records.append((f"{category}/{metric}_mean", float(value) / float(count)))
+    return records
+
+
+def _tensorboard_metrics_list(callback: Any) -> list[Any]:
+    """Read the environment tensorboard metrics, tolerating read failures."""
+    try:
+        return callback.training_env.get_attr("tensorboard_metrics")
+    except Exception:
+        return []
+
+
+def _training_update_records(callback: Any) -> list[tuple[str, float]]:
+    """Collect the model update count record when it is available."""
+    try:
+        n_updates = getattr(callback.model, "n_updates", None)
+        if n_updates is None:
+            n_updates = getattr(callback.model, "_n_updates", None)
+        if _is_finite_number(n_updates):
+            return [("train/n_updates", float(n_updates))]
+    except Exception:
+        pass
+    return []
+
+
+def _training_progress(callback: Any) -> tuple[float, float]:
+    """Return training progress done and remaining fractions."""
+    total_timesteps = getattr(callback.model, "_total_timesteps", None)
+    if total_timesteps is not None and not np.isclose(total_timesteps, 0.0):
+        progress_done = float(callback.num_timesteps) / float(total_timesteps)
+        progress_done = np.clip(progress_done, 0.0, 1.0)
+    else:
+        progress_done = 0.0
+    progress_remaining = 1.0 - progress_done
+    return progress_done, progress_remaining
+
+
+def _eval_schedule(schedule: Any, progress_remaining: float) -> float | None:
+    """Evaluate a learning-rate schedule at the current progress."""
+    schedule_type, _, _ = get_schedule_type(schedule)
+    try:
+        if schedule_type == ReforceXY._SCHEDULE_TYPES[0]:  # "linear"
+            return float(schedule(progress_remaining))
+        if schedule_type == ReforceXY._SCHEDULE_TYPES[1]:  # "constant"
+            if callable(schedule):
+                return float(schedule(0.0))
+            if isinstance(schedule, (int, float)):
+                return float(schedule)
+        return None
+    except Exception:
+        return None
+
+
+def _training_hyperparameter_records(
+    callback: Any, progress_remaining: float
+) -> list[tuple[str, float]]:
+    """Collect learning-rate, clip-range and exploration-rate records."""
+    records: list[tuple[str, float]] = []
+    try:
+        lr = getattr(callback.model, "learning_rate", None)
+        lr = _eval_schedule(lr, progress_remaining)
+        if _is_finite_number(lr):
+            records.append(("train/learning_rate", float(lr)))
+    except Exception:
+        pass
+
+    if ReforceXY._MODEL_TYPES[0] in callback.model.__class__.__name__:  # "PPO"
+        try:
+            cr = getattr(callback.model, "clip_range", None)
+            cr = _eval_schedule(cr, progress_remaining)
+            if _is_finite_number(cr):
+                records.append(("train/clip_range", float(cr)))
+        except Exception:
+            pass
+
+    if ReforceXY._MODEL_TYPES[3] in callback.model.__class__.__name__:  # "DQN"
+        try:
+            er = getattr(callback.model, "exploration_rate", None)
+            if _is_finite_number(er):
+                records.append(("train/exploration_rate", float(er)))
+        except Exception:
+            pass
+
+    return records
+
+
 class ReforceXY(BaseReinforcementLearningModel):
     """
     Custom Freqtrade Freqai reinforcement learning prediction model.
@@ -5491,74 +5748,13 @@ class InfoMetricsCallback(TensorboardCallback):
 
         logger_exclude = ("stdout", "log", "json", "csv")
 
-        def _is_number(x: Any) -> bool:
-            return isinstance(x, (int, float, np.integer, np.floating)) and not isinstance(x, bool)
-
-        def _is_finite_number(x: Any) -> bool:
-            if not _is_number(x):
-                return False
-            try:
-                return bool(np.isfinite(float(x)))
-            except Exception:
-                return False
-
         infos_list: list[dict[str, Any]] | None = self.locals.get("infos")
         aggregated_info: dict[str, Any] = {}
+        has_infos = isinstance(infos_list, list) and bool(infos_list)
 
-        if isinstance(infos_list, list) and infos_list:
-            numeric_acc: dict[str, list[float]] = defaultdict(list)
-            non_numeric_counts: dict[str, dict[Any, int]] = defaultdict(lambda: defaultdict(int))
-            filtered_values: int = 0
-
-            for info_dict in infos_list:
-                if not isinstance(info_dict, dict):
-                    continue
-                for k, v in info_dict.items():
-                    if k in {"episode", "terminal_observation", "TimeLimit.truncated"}:
-                        continue
-                    if _is_finite_number(v):
-                        numeric_acc[k].append(float(v))
-                    elif _is_number(v):
-                        filtered_values += 1
-                    else:
-                        non_numeric_counts[k][v] += 1
-
-            for k, values in numeric_acc.items():
-                if not values:
-                    continue
-                aggregated_info[k] = np.mean(values)
-                if len(values) > 1:
-                    with suppress(Exception):
-                        aggregated_info[f"{k}_std"] = np.std(values, ddof=1)
-
-            for key in ("reward", "pnl"):
-                values = numeric_acc.get(key)
-                if values:
-                    try:
-                        np_values = np.asarray(values, dtype=float)
-                        aggregated_info[f"{key}_min"] = float(np.min(np_values))
-                        aggregated_info[f"{key}_max"] = float(np.max(np_values))
-                        percentiles = np.percentile(np_values, [25, 50, 75, 90])
-                        aggregated_info[f"{key}_p25"] = float(percentiles[0])
-                        aggregated_info[f"{key}_p50"] = float(percentiles[1])
-                        aggregated_info[f"{key}_p75"] = float(percentiles[2])
-                        aggregated_info[f"{key}_p90"] = float(percentiles[3])
-                        med = float(percentiles[1])
-                        mad = float(np.median(np.abs(np_values - med)))
-                        aggregated_info[f"{key}_mad"] = mad
-                    except Exception:
-                        pass
-
-            for k, counts in non_numeric_counts.items():
-                if not counts:
-                    continue
-                if len(counts) == 1:
-                    with suppress(Exception):
-                        aggregated_info[f"{k}_mode"] = next(iter(counts.keys()))
-                else:
-                    aggregated_info[f"{k}_mode"] = "mixed"
-
-            self._safe_logger_record("info/n_envs", len(infos_list), exclude=logger_exclude)
+        if has_infos:
+            aggregated_info, n_envs, filtered_values = _aggregate_step_infos(infos_list)
+            self._safe_logger_record("info/n_envs", n_envs, exclude=logger_exclude)
 
             if filtered_values > 0:
                 self._safe_logger_record(
@@ -5568,85 +5764,26 @@ class InfoMetricsCallback(TensorboardCallback):
         if self.training_env is None:
             return True
 
-        try:
-            tensorboard_metrics_list = self.training_env.get_attr("tensorboard_metrics")
-        except Exception:
-            tensorboard_metrics_list = []
+        tensorboard_metrics_list = _tensorboard_metrics_list(self)
 
-        aggregated_tensorboard_metrics: dict[str, dict[str, Any]] = defaultdict(dict)
-        aggregated_tensorboard_metric_counts: dict[str, dict[str, int]] = defaultdict(dict)
-        for env_metrics in tensorboard_metrics_list or []:
-            if not isinstance(env_metrics, dict):
-                continue
-            for category, metrics in env_metrics.items():
-                if not isinstance(metrics, dict):
-                    continue
-                cat_dict = aggregated_tensorboard_metrics.setdefault(category, {})
-                cnt_dict = aggregated_tensorboard_metric_counts.setdefault(category, {})
-                for metric, value in metrics.items():
-                    if _is_finite_number(value):
-                        v = float(value)
-                        try:
-                            base = float(cat_dict.get(metric, 0.0))
-                        except (ValueError, TypeError):
-                            base = 0.0
-                        cat_dict[metric] = base + v
-                        cnt_dict[metric] = cnt_dict.get(metric, 0) + 1
-                    else:
-                        if cnt_dict.get(metric, 0) == 0:
-                            cat_dict[metric] = value
+        aggregated_tensorboard_metrics, aggregated_tensorboard_metric_counts = (
+            _aggregate_tensorboard_metrics(tensorboard_metrics_list)
+        )
 
         for metric, value in aggregated_info.items():
             self._safe_logger_record(f"info/{metric}", value, exclude=logger_exclude)
 
-        if isinstance(infos_list, list) and infos_list:
-            cat_keys = ("action", "position")
-            cat_counts: dict[str, dict[Any, int]] = {k: defaultdict(int) for k in cat_keys}
-            cat_totals: dict[str, int] = dict.fromkeys(cat_keys, 0)
-            for info_dict in infos_list:
-                if not isinstance(info_dict, dict):
-                    continue
-                for k in cat_keys:
-                    if k in info_dict:
-                        v = info_dict.get(k)
-                        cat_counts[k][v] += 1
-                        cat_totals[k] += 1
+        if has_infos:
+            for key, value in _category_count_records(infos_list):
+                self._safe_logger_record(f"info/{key}", value, exclude=logger_exclude)
 
-            for k, counts in cat_counts.items():
-                cat_total = max(1, int(cat_totals.get(k, 0)))
-                for name, cnt in counts.items():
-                    name = str(name)
-                    self._safe_logger_record(
-                        f"info/{k}/{name}_count", int(cnt), exclude=logger_exclude
-                    )
-                    self._safe_logger_record(
-                        f"info/{k}/{name}_ratio",
-                        float(cnt) / float(cat_total),
-                        exclude=logger_exclude,
-                    )
-
-        for category, metrics in aggregated_tensorboard_metrics.items():
-            if isinstance(metrics, dict):
-                for metric, value in metrics.items():
-                    self._safe_logger_record(
-                        f"{category}/{metric}_sum", value, exclude=logger_exclude
-                    )
-                    count = aggregated_tensorboard_metric_counts.get(category, {}).get(metric)
-                    if _is_finite_number(value) and isinstance(count, int) and count > 0:
-                        self._safe_logger_record(
-                            f"{category}/{metric}_mean",
-                            float(value) / float(count),
-                            exclude=logger_exclude,
-                        )
+        for key, value in _tensorboard_metric_records(
+            aggregated_tensorboard_metrics, aggregated_tensorboard_metric_counts
+        ):
+            self._safe_logger_record(key, value, exclude=logger_exclude)
 
         try:
-            total_timesteps = getattr(self.model, "_total_timesteps", None)
-            if total_timesteps is not None and not np.isclose(total_timesteps, 0.0):
-                progress_done = float(self.num_timesteps) / float(total_timesteps)
-                progress_done = np.clip(progress_done, 0.0, 1.0)
-            else:
-                progress_done = 0.0
-            progress_remaining = 1.0 - progress_done
+            progress_done, progress_remaining = _training_progress(self)
             self._safe_logger_record("train/progress_done", progress_done, exclude=logger_exclude)
             self._safe_logger_record(
                 "train/progress_remaining", progress_remaining, exclude=logger_exclude
@@ -5654,57 +5791,11 @@ class InfoMetricsCallback(TensorboardCallback):
         except Exception:
             progress_remaining = 1.0
 
-        try:
-            n_updates = getattr(self.model, "n_updates", None)
-            if n_updates is None:
-                n_updates = getattr(self.model, "_n_updates", None)
-            if _is_finite_number(n_updates):
-                self._safe_logger_record(
-                    "train/n_updates", float(n_updates), exclude=logger_exclude
-                )
-        except Exception:
-            pass
+        for key, value in _training_update_records(self):
+            self._safe_logger_record(key, value, exclude=logger_exclude)
 
-        def _eval_schedule(schedule: Any) -> float | None:
-            schedule_type, _, _ = get_schedule_type(schedule)
-            try:
-                if schedule_type == ReforceXY._SCHEDULE_TYPES[0]:  # "linear"
-                    return float(schedule(progress_remaining))
-                if schedule_type == ReforceXY._SCHEDULE_TYPES[1]:  # "constant"
-                    if callable(schedule):
-                        return float(schedule(0.0))
-                    if isinstance(schedule, (int, float)):
-                        return float(schedule)
-                return None
-            except Exception:
-                return None
-
-        try:
-            lr = getattr(self.model, "learning_rate", None)
-            lr = _eval_schedule(lr)
-            if _is_finite_number(lr):
-                self._safe_logger_record("train/learning_rate", float(lr), exclude=logger_exclude)
-        except Exception:
-            pass
-
-        if ReforceXY._MODEL_TYPES[0] in self.model.__class__.__name__:  # "PPO"
-            try:
-                cr = getattr(self.model, "clip_range", None)
-                cr = _eval_schedule(cr)
-                if _is_finite_number(cr):
-                    self._safe_logger_record("train/clip_range", float(cr), exclude=logger_exclude)
-            except Exception:
-                pass
-
-        if ReforceXY._MODEL_TYPES[3] in self.model.__class__.__name__:  # "DQN"
-            try:
-                er = getattr(self.model, "exploration_rate", None)
-                if _is_finite_number(er):
-                    self._safe_logger_record(
-                        "train/exploration_rate", float(er), exclude=logger_exclude
-                    )
-            except Exception:
-                pass
+        for key, value in _training_hyperparameter_records(self, progress_remaining):
+            self._safe_logger_record(key, value, exclude=logger_exclude)
 
         return True
 
