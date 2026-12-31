@@ -2271,3 +2271,70 @@ class KMeansFitTest(unittest.TestCase):
         self.assertEqual(centers.shape, (2, 2))
         self.assertEqual(labels.shape, (4,))
         self.assertTrue(np.all(np.isfinite(centers)))
+
+
+class SelectionHelperBranchTest(unittest.TestCase):
+    def test_cluster_center_scores_supports_both_methods(self):
+        centers = np.array([[0.0, 1.0], [1.0, 0.0]])
+        for method in (
+            QuickAdapterRegressorV3._METHOD_TOPSIS,
+            QuickAdapterRegressorV3._METHOD_COMPROMISE_PROGRAMMING,
+        ):
+            scores = QuickAdapterRegressorV3._cluster_center_scores(
+                centers, method, "euclidean", None, None, {}
+            )
+            self.assertEqual(scores.shape, (2,))
+            self.assertTrue(np.all(np.isfinite(scores)))
+
+    def test_cluster_center_scores_rejects_unknown_method(self):
+        with self.assertRaises(ValueError):
+            QuickAdapterRegressorV3._cluster_center_scores(
+                np.array([[0.0, 1.0]]), "unknown", "euclidean", None, None, {}
+            )
+
+    def test_best_nonempty_cluster_skips_empty_clusters(self):
+        labels = np.array([1, 0, 0, 2])
+        np.testing.assert_array_equal(
+            QuickAdapterRegressorV3._best_nonempty_cluster(labels, np.array([2, 1, 0])),
+            [3],
+        )
+        self.assertIsNone(
+            QuickAdapterRegressorV3._best_nonempty_cluster(np.array([0, 0, 0]), np.array([1, 2]))
+        )
+
+    def test_aggregation_routes_and_invalid_parameter(self):
+        distances = np.array([[0.0, 1.0], [1.0, 0.0]])
+        for aggregation in (
+            QuickAdapterRegressorV3._DENSITY_AGG_POWER_MEAN,
+            QuickAdapterRegressorV3._DENSITY_AGG_QUANTILE,
+            QuickAdapterRegressorV3._DENSITY_AGG_MIN,
+            QuickAdapterRegressorV3._DENSITY_AGG_MAX,
+        ):
+            result = QuickAdapterRegressorV3._aggregate_neighbor_distances(
+                distances, aggregation, None
+            )
+            self.assertEqual(result.shape, (2,))
+            self.assertTrue(np.all(np.isfinite(result)))
+        with self.assertRaises(ValueError):
+            QuickAdapterRegressorV3._aggregate_neighbor_distances(distances, "unknown", None)
+        with self.assertRaises(ValueError):
+            QuickAdapterRegressorV3._aggregate_neighbor_distances(
+                distances, QuickAdapterRegressorV3._DENSITY_AGG_QUANTILE, 1.5
+            )
+        with self.assertRaises(ValueError):
+            QuickAdapterRegressorV3._aggregate_neighbor_distances(
+                distances, QuickAdapterRegressorV3._DENSITY_AGG_POWER_MEAN, float("inf")
+            )
+
+    def test_aggregation_parameter_prefers_configured_value(self):
+        self.assertEqual(
+            QuickAdapterRegressorV3._aggregation_parameter(
+                0.25, QuickAdapterRegressorV3._DENSITY_AGG_QUANTILE
+            ),
+            0.25,
+        )
+        self.assertIsNotNone(
+            QuickAdapterRegressorV3._aggregation_parameter(
+                None, QuickAdapterRegressorV3._DENSITY_AGG_QUANTILE
+            )
+        )
