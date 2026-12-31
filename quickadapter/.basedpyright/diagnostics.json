@@ -463,43 +463,43 @@
     },
     {
       "endCharacter": 87,
-      "endLine": 5576,
+      "endLine": 5577,
       "file": "quickadapter/user_data/freqaimodels/QuickAdapterRegressorV3.py",
       "message": "Type \"tuple[ArrayND[float64 | Any, AnyShape], Array1D[int32]]\" is not assignable to return type \"tuple[NDArray[floating[Any]], NDArray[int64]]\"\n  \"tuple[ArrayND[float64 | Any, AnyShape], Array1D[int32]]\" is not assignable to \"tuple[NDArray[floating[Any]], NDArray[int64]]\"\n    Tuple entry 2 is incorrect type\n      \"ndarray[tuple[int], dtype[int32]]\" is not assignable to \"ndarray[_AnyShape, dtype[int64]]\"\n        Type parameter \"_DTypeT_co@ndarray\" is covariant, but \"dtype[int32]\" is not a subtype of \"dtype[int64]\"\n          \"dtype[int32]\" is not assignable to \"dtype[int64]\"",
       "rule": "reportReturnType",
       "severity": "error",
       "startCharacter": 15,
-      "startLine": 5576
+      "startLine": 5577
     },
     {
       "endCharacter": 99,
-      "endLine": 5646,
+      "endLine": 5647,
       "file": "quickadapter/user_data/freqaimodels/QuickAdapterRegressorV3.py",
       "message": "No overloads for \"pdist\" match the provided arguments",
       "rule": "reportCallIssue",
       "severity": "error",
       "startCharacter": 12,
-      "startLine": 5646
+      "startLine": 5647
     },
     {
       "endCharacter": 79,
-      "endLine": 5646,
+      "endLine": 5647,
       "file": "quickadapter/user_data/freqaimodels/QuickAdapterRegressorV3.py",
       "message": "Argument of type \"str\" cannot be assigned to parameter \"metric\" of type \"_MetricFunc\" in function \"pdist\"\n  Type \"str\" is not assignable to type \"_MetricFunc\"",
       "rule": "reportArgumentType",
       "severity": "error",
       "startCharacter": 64,
-      "startLine": 5646
+      "startLine": 5647
     },
     {
       "endCharacter": 25,
-      "endLine": 6602,
+      "endLine": 6603,
       "file": "quickadapter/user_data/freqaimodels/QuickAdapterRegressorV3.py",
       "message": "Argument of type \"list[StudyDirection] | None\" cannot be assigned to parameter \"obj\" of type \"Sized\" in function \"len\"\n  Type \"list[StudyDirection] | None\" is not assignable to type \"Sized\"\n    \"None\" is incompatible with protocol \"Sized\"\n      \"__len__\" is not present",
       "rule": "reportArgumentType",
       "severity": "error",
       "startCharacter": 15,
-      "startLine": 6602
+      "startLine": 6603
     },
     {
       "endCharacter": 55,
