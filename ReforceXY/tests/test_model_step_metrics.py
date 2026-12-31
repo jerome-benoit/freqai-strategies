@@ -5,8 +5,10 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import numpy as np
 from qa_support import QaTestCase
 
+from ReforceXY.user_data.freqaimodels import ReforceXY as metrics
 from ReforceXY.user_data.freqaimodels.ReforceXY import InfoMetricsCallback
 
 
@@ -187,3 +189,39 @@ class StepMetricsTest(QaTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StepMetricUpdateCountTest(QaTestCase):
+    """The snapshot and per-step records must share one finite update count."""
+
+    def test_numpy_integer_updates_are_counted(self):
+        records = metrics._training_update_records(SimpleNamespace(n_updates=np.int64(5)))
+        self.assertEqual(records, [("train/n_updates", 5.0)])
+
+    def test_boolean_updates_are_ignored(self):
+        self.assertEqual(metrics._training_update_records(SimpleNamespace(n_updates=True)), [])
+
+    def test_huge_integer_updates_are_ignored(self):
+        self.assertEqual(metrics._training_update_records(SimpleNamespace(n_updates=10**400)), [])
+
+    def test_snapshot_and_step_share_the_count(self):
+        callback, records = _callback(
+            model=SimpleNamespace(n_updates=np.int64(9), _total_timesteps=100),
+            num_timesteps=90,
+            training_env=_env({}),
+        )
+        _run(callback)
+        self.assertEqual(_values(records)["train/n_updates"], 9.0)
+        callback.model = SimpleNamespace(n_updates=4)
+        self.assertEqual(callback._model_n_updates(), {"n_updates": 4})
+
+
+class NumericScalarEdgeTest(QaTestCase):
+    def test_finite_number_edges(self):
+        self.assertFalse(metrics._is_finite_number(10**400))
+        self.assertFalse(metrics._is_finite_number(True))
+        self.assertFalse(metrics._is_finite_number(np.float64("inf")))
+        self.assertTrue(metrics._is_finite_number(np.int64(3)))
+        self.assertTrue(metrics._is_finite_number(np.float32(3.5)))
+        self.assertTrue(metrics._is_finite_number(3))
+        self.assertFalse(metrics._is_number("3"))
