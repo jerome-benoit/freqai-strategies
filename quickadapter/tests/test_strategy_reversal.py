@@ -355,10 +355,6 @@ class ReversalConfirmationTest(QaTestCase):
         self.assertAlmostEqual(state["calls"][2]["max"], 0.25)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ReversalInputValidationTest(unittest.TestCase):
     def test_negative_lookback_is_rejected(self):
         self.assertIsNone(
@@ -386,3 +382,7 @@ class ReversalInputValidationTest(unittest.TestCase):
         self.assertIsNone(
             QuickAdapterV3._reversal_validated_inputs(pd.DataFrame(), LONG, ENTRY, 2.0, 0, 0.1, 0.5)
         )
+
+
+if __name__ == "__main__":
+    unittest.main()

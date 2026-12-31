@@ -387,15 +387,15 @@ class TestOptunaOptimiseEdges(unittest.TestCase):
         study = self.FakeStudy()
         study_out, logs, model = self.optimise(study=study)
         self.assertIs(study_out, study)
-        model.set_optuna_value.assert_called_once()
-        model.set_optuna_params.assert_called_once()
+        model.set_optuna_value.assert_called_once_with("BTC/USDT", "hp", 1.0)
+        model.set_optuna_params.assert_called_once_with("BTC/USDT", "hp", {"x": 1})
         self.assertTrue(any("completed" in record["msg"] for record in logs.records))
 
     def test_multi_objective_persists_best_results(self):
         study_out, logs, model = self.optimise(single=False, study=self.FakeStudy())
         self.assertIsNotNone(study_out)
-        model.set_optuna_values.assert_called_once()
-        model.set_optuna_params.assert_called_once()
+        model.set_optuna_values.assert_called_once_with("BTC/USDT", "hp", (1.0, 2.0))
+        model.set_optuna_params.assert_called_once_with("BTC/USDT", "hp", {"x": 1, "y": 2})
         self.assertTrue(any("completed" in record["msg"] for record in logs.records))
 
     def test_contradictory_direction_arguments_are_rejected(self):
@@ -459,8 +459,9 @@ class TestOptunaOptimiseEdges(unittest.TestCase):
         self.assertTrue(any("not persisted" in record["msg"] for record in logs.records))
 
     def test_warm_start_enqueues_previous_best(self):
-        _study_out, _logs, model = self.optimise(study=self.FakeStudy(), warm_start=True)
-        model.optuna_enqueue_previous_best_params.assert_called_once()
+        study = self.FakeStudy()
+        _study_out, _logs, model = self.optimise(study=study, warm_start=True)
+        model.optuna_enqueue_previous_best_params.assert_called_once_with("BTC/USDT", "hp", study)
 
     def test_invalid_optimization_target_is_warned(self):
         _study_out, logs, _model = self.optimise(study=self.FakeStudy(), validate=False)

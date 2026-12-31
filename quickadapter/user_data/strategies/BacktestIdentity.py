@@ -172,15 +172,6 @@ def _collect_hash_sources(
     return sources
 
 
-def _is_rl_implementation(classes: dict[str, list[type]]) -> bool:
-    """Return True when any MRO class comes from the freqtrade RL package."""
-    return any(
-        cls.__module__.startswith("freqtrade.freqai.RL.")
-        for lineage in classes.values()
-        for cls in lineage
-    )
-
-
 def _dependency_versions(dependencies: tuple[str, ...]) -> dict[str, str | None]:
     """Resolve installed versions for the dependency set, None when a package is absent."""
     versions: dict[str, str | None] = {}
@@ -230,8 +221,13 @@ def implementation_fingerprint(implementations: Mapping[str, type]) -> str:
         return source_cache[path]
 
     sources = _collect_hash_sources(class_sources, roots, snapshots, excluded, payloads)
+    is_rl_implementation = any(
+        cls.__module__.startswith("freqtrade.freqai.RL.")
+        for lineage in classes.values()
+        for cls in lineage
+    )
     dependencies = _COMMON_DEPENDENCIES + (
-        _RL_DEPENDENCIES if _is_rl_implementation(classes) else _REGRESSION_DEPENDENCIES
+        _RL_DEPENDENCIES if is_rl_implementation else _REGRESSION_DEPENDENCIES
     )
     digest = sha256(
         json.dumps(

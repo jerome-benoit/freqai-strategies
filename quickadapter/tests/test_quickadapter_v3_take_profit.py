@@ -214,10 +214,6 @@ def state_base(**overrides):
     return normalised_state(**overrides)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class OpenTrade:
     """Trade whose open orders force the exit pipeline to stop."""
 
@@ -258,3 +254,7 @@ class TestExitStageShortCircuit(unittest.TestCase):
                 "BTC/USDT", OpenTrade(), FROZEN + timedelta(hours=1), 100.0, 0.0
             )
         self.assertIsNone(result)
+
+
+if __name__ == "__main__":
+    unittest.main()

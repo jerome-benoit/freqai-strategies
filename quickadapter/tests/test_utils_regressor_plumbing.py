@@ -561,6 +561,9 @@ class UtilsRegressorEvaluationTest(QaTestCase):
             {"max_iter": 5},
         )
         self.assertEqual(model.predict(X).shape, (30,))
+        # Early stopping on the evaluation set must cap the fitted iterations.
+        self.assertGreaterEqual(model.n_iter_, 1)
+        self.assertLessEqual(model.n_iter_, 5)
 
     def test_ngboost_fits_with_evaluation_set(self):
         X, y, X_val, y_val = random_evaluation_frames(11)
@@ -574,6 +577,9 @@ class UtilsRegressorEvaluationTest(QaTestCase):
             {"n_estimators": 3},
         )
         self.assertEqual(model.predict(X).shape, (30,))
+        # Early stopping on the evaluation set bounds the best iteration.
+        self.assertGreaterEqual(model.best_val_loss_itr, 0)
+        self.assertLess(model.best_val_loss_itr, 3)
 
     def test_catboost_fits_with_evaluation_set(self):
         X, y, X_val, y_val = random_evaluation_frames(19)
@@ -590,6 +596,7 @@ class UtilsRegressorEvaluationTest(QaTestCase):
             )
         self.assertEqual(model.predict(X).shape, (30,))
         self.assertGreaterEqual(model.best_iteration_, 0)
+        self.assertLess(model.best_iteration_, 5)
 
 
 class UtilsCatBoostTrainingTest(QaTestCase):

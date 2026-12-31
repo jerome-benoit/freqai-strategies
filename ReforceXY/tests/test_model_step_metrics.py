@@ -187,10 +187,6 @@ class StepMetricsTest(QaTestCase):
         self.assertEqual(values["train/learning_rate"], 0.5)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class StepMetricUpdateCountTest(QaTestCase):
     """The snapshot and per-step records must share one finite update count."""
 
@@ -225,3 +221,7 @@ class NumericScalarEdgeTest(QaTestCase):
         self.assertTrue(metrics._is_finite_number(np.float32(3.5)))
         self.assertTrue(metrics._is_finite_number(3))
         self.assertFalse(metrics._is_number("3"))
+
+
+if __name__ == "__main__":
+    unittest.main()

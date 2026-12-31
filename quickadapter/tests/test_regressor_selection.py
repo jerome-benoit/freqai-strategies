@@ -2248,10 +2248,6 @@ class SelectionHelperEdges(unittest.TestCase):
         self.assertEqual(same_weights.tolist(), [1.0, 2.0])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class KMeansFitTest(unittest.TestCase):
     def test_kmeans_returns_fitted_centers_and_labels(self):
         matrix = np.array([[0.0, 1.0], [1.0, 0.0], [0.1, 1.1], [1.1, 0.1]])
@@ -2338,3 +2334,7 @@ class SelectionHelperBranchTest(unittest.TestCase):
                 None, QuickAdapterRegressorV3._DENSITY_AGG_QUANTILE
             )
         )
+
+
+if __name__ == "__main__":
+    unittest.main()

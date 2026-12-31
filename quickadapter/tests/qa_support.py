@@ -114,6 +114,20 @@ _REGRESSOR_MODULE = importlib.import_module(REGRESSOR_MODULE)
 _KNOWN_AT_NONE_LOGGED_AT_IMPORT = set(_REGRESSOR_MODULE._KNOWN_AT_NONE_LOGGED)
 
 
+class RecordingLogger:
+    """Warning/debug capture fake shared by the QuickAdapter test suites."""
+
+    def __init__(self) -> None:
+        self.warnings: list[str] = []
+        self.debugs: list[str] = []
+
+    def warning(self, template: str, *args: object) -> None:
+        self.warnings.append(template % args if args else template)
+
+    def debug(self, template: str, *args: object) -> None:
+        self.debugs.append(template % args if args else template)
+
+
 class QaTestCase(unittest.TestCase):
     """Base case restoring the three process globals, in setUp and again in addCleanup."""
 

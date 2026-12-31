@@ -12,15 +12,12 @@ from quickadapter.user_data.freqaimodels.QuickAdapterRegressorV3 import (
 
 try:
     from xgboost import XGBRegressor
-
-    class DummyRegressor:
-        """Fallback when the optional regressor is unavailable."""
-
 except ImportError:
     XGBRegressor = None
 
-    class DummyRegressor:
-        """Fallback when the optional regressor is unavailable."""
+
+class DummyRegressor:
+    """Fallback when the optional regressor is unavailable."""
 
 
 PAIR = "BTC/USDT"
@@ -97,10 +94,19 @@ def cached_metadata(*, features=None, labels=None):
 
 class TestDeploymentRegressorClass(unittest.TestCase):
     def test_supported_regressors_resolve(self):
-        for regressor in ("xgboost", "lightgbm", "catboost"):
+        from catboost import CatBoostRegressor
+        from lightgbm import LGBMRegressor
+        from xgboost import XGBRegressor
+
+        expected = {
+            "xgboost": XGBRegressor,
+            "lightgbm": LGBMRegressor,
+            "catboost": CatBoostRegressor,
+        }
+        for regressor, expected_class in expected.items():
             with self.subTest(regressor=regressor):
                 instance, _dk = deployment_model(regressor=regressor, root=".")
-                self.assertIsNotNone(instance._deployment_regressor_class())
+                self.assertIs(instance._deployment_regressor_class(), expected_class)
 
     def test_catboost_gpu_is_not_supported(self):
         instance, _dk = deployment_model(regressor="catboost", task_type="GPU", root=".")

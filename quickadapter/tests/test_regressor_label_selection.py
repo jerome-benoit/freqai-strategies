@@ -10,23 +10,12 @@ import unittest
 from unittest import mock
 
 import numpy as np
+from qa_support import RecordingLogger
 
 import quickadapter.user_data.freqaimodels.QuickAdapterRegressorV3 as MODULE
 from quickadapter.user_data.freqaimodels.QuickAdapterRegressorV3 import (
     QuickAdapterRegressorV3,
 )
-
-
-class RecordingLogger:
-    def __init__(self) -> None:
-        self.warnings: list[str] = []
-        self.debugs: list[str] = []
-
-    def warning(self, template: str, *args: object) -> None:
-        self.warnings.append(template % args if args else template)
-
-    def debug(self, template: str, *args: object) -> None:
-        self.debugs.append(template % args if args else template)
 
 
 def _stub(**ft_params: object) -> QuickAdapterRegressorV3:
