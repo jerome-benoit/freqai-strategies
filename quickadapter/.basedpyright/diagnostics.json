@@ -1173,103 +1173,113 @@
     },
     {
       "endCharacter": 53,
-      "endLine": 2772,
+      "endLine": 2782,
       "file": "quickadapter/user_data/strategies/QuickAdapterV3.py",
       "message": "\"isoformat\" is not a known attribute of \"None\"",
       "rule": "reportOptionalMemberAccess",
       "severity": "error",
       "startCharacter": 44,
-      "startLine": 2772
+      "startLine": 2782
     },
     {
       "endCharacter": 69,
-      "endLine": 2794,
+      "endLine": 2804,
       "file": "quickadapter/user_data/strategies/QuickAdapterV3.py",
       "message": "Argument of type \"bool | int | float\" cannot be assigned to parameter \"lookback_period_candles\" of type \"int\" in function \"reversal_confirmed\"\n  Type \"bool | int | float\" is not assignable to type \"int\"\n    \"float\" is not assignable to \"int\"",
       "rule": "reportArgumentType",
       "severity": "error",
       "startCharacter": 16,
-      "startLine": 2794
+      "startLine": 2804
     },
     {
       "endCharacter": 69,
-      "endLine": 2810,
+      "endLine": 2820,
       "file": "quickadapter/user_data/strategies/QuickAdapterV3.py",
       "message": "Argument of type \"bool | int | float\" cannot be assigned to parameter \"lookback_period_candles\" of type \"int\" in function \"reversal_confirmed\"\n  Type \"bool | int | float\" is not assignable to type \"int\"\n    \"float\" is not assignable to \"int\"",
       "rule": "reportArgumentType",
       "severity": "error",
       "startCharacter": 16,
-      "startLine": 2810
+      "startLine": 2820
     },
     {
       "endCharacter": 48,
-      "endLine": 2847,
+      "endLine": 2857,
       "file": "quickadapter/user_data/strategies/QuickAdapterV3.py",
       "message": "Argument of type \"datetime | None\" cannot be assigned to parameter \"current_candle_date\" of type \"datetime\" in function \"_normalize_final_take_profit_state\"\n  Type \"datetime | None\" is not assignable to type \"datetime\"\n    \"None\" is not assignable to \"datetime\"",
       "rule": "reportArgumentType",
       "severity": "error",
       "startCharacter": 32,
-      "startLine": 2847
+      "startLine": 2857
     },
     {
       "endCharacter": 96,
-      "endLine": 2965,
+      "endLine": 2958,
       "file": "quickadapter/user_data/strategies/QuickAdapterV3.py",
       "message": "Argument of type \"Any | None\" cannot be assigned to parameter \"timeframe\" of type \"str\" in function \"get_analyzed_dataframe\"\n  Type \"Any | None\" is not assignable to type \"str\"\n    \"None\" is not assignable to \"str\"",
       "rule": "reportArgumentType",
       "severity": "error",
       "startCharacter": 68,
-      "startLine": 2965
+      "startLine": 2958
     },
     {
       "endCharacter": 69,
-      "endLine": 2978,
+      "endLine": 2971,
       "file": "quickadapter/user_data/strategies/QuickAdapterV3.py",
       "message": "Argument of type \"bool | int | float\" cannot be assigned to parameter \"lookback_period_candles\" of type \"int\" in function \"reversal_confirmed\"\n  Type \"bool | int | float\" is not assignable to type \"int\"\n    \"float\" is not assignable to \"int\"",
       "rule": "reportArgumentType",
       "severity": "error",
       "startCharacter": 16,
-      "startLine": 2978
+      "startLine": 2971
     },
     {
       "endCharacter": 32,
-      "endLine": 3058,
+      "endLine": 3051,
       "file": "quickadapter/user_data/strategies/QuickAdapterV3.py",
       "message": "Argument of type \"LocalTrade\" cannot be assigned to parameter \"trade\" of type \"Trade\" in function \"get_trade_annotation_line_start_date\"\n  \"LocalTrade\" is not assignable to \"Trade\"",
       "rule": "reportArgumentType",
       "severity": "error",
       "startCharacter": 27,
-      "startLine": 3058
+      "startLine": 3051
     },
     {
-      "endCharacter": 36,
-      "endLine": 3063,
+      "endCharacter": 17,
+      "endLine": 3057,
       "file": "quickadapter/user_data/strategies/QuickAdapterV3.py",
-      "message": "Argument of type \"LocalTrade\" cannot be assigned to parameter \"trade\" of type \"Trade\" in function \"_partial_take_profit_annotations\"\n  \"LocalTrade\" is not assignable to \"Trade\"",
-      "rule": "reportArgumentType",
+      "message": "Argument missing for parameter \"end_date\"",
+      "rule": "reportCallIssue",
       "severity": "error",
-      "startCharacter": 31,
-      "startLine": 3063
+      "startCharacter": 16,
+      "startLine": 3055
     },
     {
       "endCharacter": 71,
-      "endLine": 3079,
+      "endLine": 3072,
       "file": "quickadapter/user_data/strategies/QuickAdapterV3.py",
       "message": "Argument of type \"LocalTrade\" cannot be assigned to parameter \"trade\" of type \"Trade\" in function \"get_trade_entry_date\"\n  \"LocalTrade\" is not assignable to \"Trade\"",
       "rule": "reportArgumentType",
       "severity": "error",
       "startCharacter": 66,
-      "startLine": 3079
+      "startLine": 3072
     },
     {
       "endCharacter": 32,
-      "endLine": 3095,
+      "endLine": 3088,
       "file": "quickadapter/user_data/strategies/QuickAdapterV3.py",
       "message": "Argument of type \"LocalTrade\" cannot be assigned to parameter \"trade\" of type \"Trade\" in function \"get_take_profit_target\"\n  \"LocalTrade\" is not assignable to \"Trade\"",
       "rule": "reportArgumentType",
       "severity": "error",
       "startCharacter": 27,
-      "startLine": 3095
+      "startLine": 3088
+    },
+    {
+      "endCharacter": 12,
+      "endLine": 3111,
+      "file": "quickadapter/user_data/strategies/QuickAdapterV3.py",
+      "message": "Static methods should not take a \"self\" or \"cls\" parameter",
+      "rule": "reportSelfClsParameterName",
+      "severity": "warning",
+      "startCharacter": 8,
+      "startLine": 3111
     },
     {
       "endCharacter": 35,

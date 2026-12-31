@@ -2596,15 +2596,15 @@ class QuickAdapterV3(IStrategy):
                 trade, raw_final_take_profit_state, trade_exit_stage, last_candle_date
             )
         )
-        invalid_state_message = QuickAdapterV3._invalid_final_state_message(
-            pair, trade.id, raw_final_take_profit_state, final_take_profit_state
-        )
-        if invalid_state_message is not None:
+        if raw_final_take_profit_state is not None and final_take_profit_state is None:
             trade.set_custom_data(QuickAdapterV3._FINAL_TAKE_PROFIT_STATE_KEY, None)
             self.throttle_callback(
                 pair=pair,
                 current_time=current_time,
-                callback=lambda: logger.warning(invalid_state_message),
+                callback=lambda: logger.warning(
+                    f"[{pair}] Ignoring invalid final take-profit state for trade {trade.id}; "
+                    "the final exit will re-arm after its target is reached"
+                ),
             )
 
         if final_take_profit_state is not None:
@@ -2629,33 +2629,43 @@ class QuickAdapterV3(IStrategy):
                 )
             return exit_reason
 
-        exit_reason, arm_state, target_message, armed_message, warning_message = (
-            self._final_take_profit_arm(
-                df,
-                pair,
-                trade,
-                trade_exit_stage,
-                current_rate,
-                last_candle_date,
-                has_valid_candle_date,
-            )
+        exit_reason, arm_state, target_price, unmeasurable = self._final_take_profit_arm(
+            df,
+            pair,
+            trade,
+            trade_exit_stage,
+            current_rate,
+            last_candle_date,
+            has_valid_candle_date,
         )
-        if warning_message is not None:
+        if unmeasurable:
             self.throttle_callback(
                 pair=pair,
                 current_time=current_time,
-                callback=lambda: logger.warning(warning_message),
+                callback=lambda: logger.warning(
+                    f"[{pair}] {trade.trade_direction} final exit | "
+                    "Take-profit target reached but the trailing state is unmeasurable; "
+                    "exit not armed"
+                ),
             )
             return None
-        if target_message is not None:
+        if target_price is not None:
             self.throttle_callback(
                 pair=pair,
                 current_time=current_time,
-                callback=lambda: logger.info(target_message),
+                callback=lambda: logger.info(
+                    f"[{pair}] {trade.trade_direction} final exit | "
+                    f"Take-profit target: {format_number(target_price)}, rate: {format_number(current_rate)}"
+                ),
             )
+            return None
         if arm_state is not None:
             trade.set_custom_data(QuickAdapterV3._FINAL_TAKE_PROFIT_STATE_KEY, arm_state)
-            logger.info(armed_message)
+            logger.info(
+                f"[{pair}] {trade.trade_direction} final exit | "
+                f"Take-profit armed at rate={format_number(current_rate)}, "
+                f"retracement_distance={format_number(arm_state['retracement_distance'])}"
+            )
         return exit_reason
 
     @staticmethod
@@ -2889,20 +2899,16 @@ class QuickAdapterV3(IStrategy):
         current_rate: float,
         last_candle_date: datetime.datetime | None,
         has_valid_candle_date: bool,
-    ) -> tuple[str | None, Any, str | None, str | None, str | None]:
-        """Arm the final take-profit and report target, armed and warning messages."""
+    ) -> tuple[str | None, Any, float | None, bool]:
+        """Arm the final take-profit; return exit reason, state, target price or flag."""
         trade_take_profit_target = self.get_take_profit_target(df, trade, trade_exit_stage)
         if trade_take_profit_target is None:
-            return None, None, None, None, None
+            return None, None, None, False
         trade_take_profit_price, trade_take_profit_distance = trade_take_profit_target
 
         self.safe_append_trade_take_profit_price(trade, trade_take_profit_price, trade_exit_stage)
         if not QuickAdapterV3.can_take_profit(trade, current_rate, trade_take_profit_price):
-            message = (
-                f"[{pair}] {trade.trade_direction} final exit | "
-                f"Take-profit target: {format_number(trade_take_profit_price)}, rate: {format_number(current_rate)}"
-            )
-            return None, None, message, None, None
+            return None, None, trade_take_profit_price, False
 
         state = QuickAdapterV3._build_final_take_profit_state(
             exit_stage=trade_exit_stage,
@@ -2914,22 +2920,9 @@ class QuickAdapterV3(IStrategy):
             timeframe=self.timeframe,
         )
         if state is None:
-            return (
-                None,
-                None,
-                None,
-                None,
-                f"[{pair}] {trade.trade_direction} final exit | "
-                "Take-profit target reached but the trailing state is unmeasurable; "
-                "exit not armed",
-            )
+            return None, None, None, True
 
-        info_message = (
-            f"[{pair}] {trade.trade_direction} final exit | "
-            f"Take-profit armed at rate={format_number(current_rate)}, "
-            f"retracement_distance={format_number(state['retracement_distance'])}"
-        )
-        return None, state, None, info_message, None
+        return None, state, None, False
 
     def confirm_trade_entry(
         self,
@@ -3115,17 +3108,6 @@ class QuickAdapterV3(IStrategy):
         return annotations
 
     @staticmethod
-    def _invalid_final_state_message(
-        pair: str, trade_id: Any, raw_state: Any, normalized_state: Any
-    ) -> str | None:
-        """Return the warning message when a stored final state cannot be normalized."""
-        if raw_state is None or normalized_state is not None:
-            return None
-        return (
-            f"[{pair}] Ignoring invalid final take-profit state for trade {trade_id}; "
-            "the final exit will re-arm after its target is reached"
-        )
-
     def _partial_take_profit_annotations(
         self,
         dataframe: DataFrame,
