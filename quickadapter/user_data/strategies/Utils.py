@@ -6276,8 +6276,9 @@ def optuna_save_best_params(
         if temporary_path is not None:
             cleanup_error = _discard_optuna_temporary_best_params(temporary_path)
             if cleanup_error is not None:
-                logger.exception(
-                    f"[{pair}] Optuna {namespace} best params temporary file {temporary_path.name} cleanup failed"
+                logger.error(
+                    f"[{pair}] Optuna {namespace} best params temporary file {temporary_path.name} cleanup failed",
+                    exc_info=cleanup_error,
                 )
         if isinstance(error, Exception):
             logger.exception(f"[{pair}] Optuna {namespace} failed to save best params")

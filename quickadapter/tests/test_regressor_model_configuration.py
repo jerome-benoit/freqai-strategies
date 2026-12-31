@@ -7,9 +7,10 @@ from quickadapter.user_data.freqaimodels.QuickAdapterRegressorV3 import QuickAda
 
 class ModelConfigurationValidationTest(unittest.TestCase):
     def test_valid_configuration_is_accepted(self):
-        QuickAdapterRegressorV3._validate_model_configuration(
+        result = QuickAdapterRegressorV3._validate_model_configuration(
             ["BTC/USDT"], {"identifier": "quickadapter"}
         )
+        self.assertIsNone(result)
 
     def test_missing_pairs_are_rejected(self):
         for pairs in (None, []):

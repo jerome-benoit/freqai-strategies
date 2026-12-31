@@ -123,29 +123,31 @@ class TestDeploymentArtifactStaleness(unittest.TestCase):
             "model_filename": "cb_btc_1700000000",
             "trained_timestamp": 1700000000,
         }
-        self.assertTrue(QuickAdapterRegressorV3._deployment_artifact_is_stale(previous, PAIR, None))
         self.assertTrue(
-            QuickAdapterRegressorV3._deployment_artifact_is_stale(
+            QuickAdapterRegressorV3._deployment_artifact_is_ineligible(previous, PAIR, None)
+        )
+        self.assertTrue(
+            QuickAdapterRegressorV3._deployment_artifact_is_ineligible(
                 dict(previous, trained_timestamp=""), PAIR, 1700000001
             )
         )
         self.assertTrue(
-            QuickAdapterRegressorV3._deployment_artifact_is_stale(
+            QuickAdapterRegressorV3._deployment_artifact_is_ineligible(
                 dict(previous, model_filename="cb_btc"), PAIR, 1700000001
             )
         )
         self.assertTrue(
-            QuickAdapterRegressorV3._deployment_artifact_is_stale(
+            QuickAdapterRegressorV3._deployment_artifact_is_ineligible(
                 dict(previous, model_filename="cb_eth_1700000000"), PAIR, 1700000001
             )
         )
         self.assertTrue(
-            QuickAdapterRegressorV3._deployment_artifact_is_stale(
+            QuickAdapterRegressorV3._deployment_artifact_is_ineligible(
                 dict(previous, model_filename="cb_btc_abc"), PAIR, 1700000001
             )
         )
         self.assertTrue(
-            QuickAdapterRegressorV3._deployment_artifact_is_stale(previous, PAIR, 1700000000)
+            QuickAdapterRegressorV3._deployment_artifact_is_ineligible(previous, PAIR, 1700000000)
         )
 
     def test_covered_artifact_is_not_stale(self):
@@ -154,7 +156,7 @@ class TestDeploymentArtifactStaleness(unittest.TestCase):
             "trained_timestamp": 1700000000,
         }
         self.assertFalse(
-            QuickAdapterRegressorV3._deployment_artifact_is_stale(previous, PAIR, 1700000001)
+            QuickAdapterRegressorV3._deployment_artifact_is_ineligible(previous, PAIR, 1700000001)
         )
 
 
@@ -262,7 +264,10 @@ class TestDeploymentLoadingAndValidation(unittest.TestCase):
             instance, dk = deployment_model(
                 context={"window": 1}, pair_dict={PAIR: previous}, root=root
             )
-            self.assertIsNone(instance._resolve_deployment_state(dk, PAIR, as_of_ts=1))
+            with mock.patch.object(QuickAdapterRegressorV3, "_load_deployment_artifacts") as loader:
+                result = instance._resolve_deployment_state(dk, PAIR, as_of_ts=1700000001)
+            self.assertIsNone(result)
+            loader.assert_not_called()
 
     def test_missing_model_filename_returns_none(self):
         with tempfile.TemporaryDirectory() as root:
@@ -297,12 +302,13 @@ class TestDeploymentLoadingAndValidation(unittest.TestCase):
 class TestDeploymentPipelineVerification(unittest.TestCase):
     def test_pipeline_verification_accepts_matching_columns(self):
         dk = FakeDataKitchen(".")
-        QuickAdapterRegressorV3._verify_deployment_pipelines(
+        result = QuickAdapterRegressorV3._verify_deployment_pipelines(
             dk,
             {"training_features_list": ["f0"], "label_list": ["target"]},
             dk.feature_pipeline,
             dk.label_pipeline,
         )
+        self.assertIsNone(result)
 
     def test_pipeline_verification_rejects_label_order_changes(self):
         dk = FakeDataKitchen(".")

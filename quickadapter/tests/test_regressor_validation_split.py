@@ -81,12 +81,14 @@ class TestValidationSplitEdges(unittest.TestCase):
         train_features = pd.DataFrame({"f0": np.arange(10)}, index=index)
         validation_features = pd.DataFrame({"f0": [9.0]}, index=index[9:10])
         row_positions = pd.Series(np.arange(10), index=index)
-        known = pd.DataFrame({"candle_date": index}, index=index)
+        # Integer candle offsets: each row becomes available after this many candles.
+        known = pd.Series([0, 1, 2, 3, 4, 4, 4, 7, 8, 9], index=index)
         keep = QuickAdapterRegressorV3._causal_validation_keep_mask(
             train_features, validation_features, row_positions, known, 3
         )
+        expected = known.to_numpy() < (9 - row_positions.to_numpy())
+        np.testing.assert_array_equal(keep, expected)
         self.assertEqual(keep.dtype, np.dtype("bool"))
-        self.assertEqual(len(keep), len(train_features))
 
     def test_oversized_validation_size_message_is_preserved(self):
         model = split_model(test_size=20)

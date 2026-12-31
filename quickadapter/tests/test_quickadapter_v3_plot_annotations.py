@@ -107,8 +107,11 @@ class TestPlotAnnotations(unittest.TestCase):
         self.assertEqual(annotations, [])
 
     def test_empty_dataframe_yields_no_trail(self):
+        armed = FakeTrade(state=final_state())
+        with_trail = plot(strategy(), [armed])
+        self.assertIn("Final Take-Profit Trail (current)", {a["label"] for a in with_trail})
         empty = pd.DataFrame({"date": [], "close": []})
-        annotations = plot(strategy(), [FakeTrade()], empty)
+        annotations = plot(strategy(), [armed], empty)
         self.assertNotIn("Final Take-Profit Trail (current)", {a["label"] for a in annotations})
 
 

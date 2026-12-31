@@ -113,6 +113,18 @@ def random_evaluation_frames(
     )
 
 
+def constant_evaluation_frames(
+    seed: int,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Seeded train frames with a constant-zero evaluation target.
+
+    A constant validation target cannot keep improving, so bounded-patience
+    early stopping must fire well before the iteration cap.
+    """
+    X, y, X_val, _y_val = random_evaluation_frames(seed)
+    return X, y, X_val, pd.DataFrame({"y": np.zeros(10)})
+
+
 def validation_split() -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]:
     features = pd.DataFrame({"a": [1.0, 2.0, 3.0], "b": [4.0, 5.0, 6.0]})
     targets = pd.DataFrame({"&-s_close": [0.1, 0.2, 0.3]})
@@ -550,7 +562,7 @@ class UtilsRegressorEvaluationTest(QaTestCase):
         np.testing.assert_array_equal(kwargs["sample_weight_val"], eval_weights)
 
     def test_histgradientboosting_fits_with_evaluation_set(self):
-        X, y, X_val, y_val = random_evaluation_frames(7)
+        X, y, X_val, y_val = constant_evaluation_frames(7)
         model = fit_regressor(
             "histgradientboostingregressor",
             X,
@@ -558,15 +570,15 @@ class UtilsRegressorEvaluationTest(QaTestCase):
             np.ones(30),
             [(X_val, y_val)],
             [np.ones(10)],
-            {"max_iter": 5},
+            {"max_iter": 50, "early_stopping": True, "n_iter_no_change": 2},
         )
         self.assertEqual(model.predict(X).shape, (30,))
-        # Early stopping on the evaluation set must cap the fitted iterations.
+        # The constant evaluation target must stop before the cap, not merely fit it.
         self.assertGreaterEqual(model.n_iter_, 1)
-        self.assertLessEqual(model.n_iter_, 5)
+        self.assertLess(model.n_iter_, 50)
 
     def test_ngboost_fits_with_evaluation_set(self):
-        X, y, X_val, y_val = random_evaluation_frames(11)
+        X, y, X_val, y_val = constant_evaluation_frames(11)
         model = fit_regressor(
             "ngboost",
             X,
@@ -574,15 +586,15 @@ class UtilsRegressorEvaluationTest(QaTestCase):
             np.ones(30),
             [(X_val, y_val)],
             [np.ones(10)],
-            {"n_estimators": 3},
+            {"n_estimators": 50},
         )
         self.assertEqual(model.predict(X).shape, (30,))
-        # Early stopping on the evaluation set bounds the best iteration.
+        # The best validation iteration must precede the cap on a constant target.
         self.assertGreaterEqual(model.best_val_loss_itr, 0)
-        self.assertLess(model.best_val_loss_itr, 3)
+        self.assertLess(model.best_val_loss_itr, 50)
 
     def test_catboost_fits_with_evaluation_set(self):
-        X, y, X_val, y_val = random_evaluation_frames(19)
+        X, y, X_val, y_val = constant_evaluation_frames(19)
         with tempfile.TemporaryDirectory() as directory:
             model = fit_regressor(
                 "catboost",
@@ -591,12 +603,12 @@ class UtilsRegressorEvaluationTest(QaTestCase):
                 np.ones(30),
                 [(X_val, y_val)],
                 [np.ones(10)],
-                {"iterations": 5, "early_stopping_rounds": 3, "verbose": False},
+                {"iterations": 50, "early_stopping_rounds": 2, "verbose": False},
                 model_path=Path(directory),
             )
         self.assertEqual(model.predict(X).shape, (30,))
         self.assertGreaterEqual(model.best_iteration_, 0)
-        self.assertLess(model.best_iteration_, 5)
+        self.assertLess(model.best_iteration_, 50)
 
 
 class UtilsCatBoostTrainingTest(QaTestCase):

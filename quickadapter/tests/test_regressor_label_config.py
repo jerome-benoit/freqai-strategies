@@ -1160,11 +1160,14 @@ class TestModelConfigurationLogContract(QaTestCase):
             ):
                 model._log_model_configuration()
 
+            warned_pairs = [
+                message.rsplit(":", 1)[-1]
+                for message in logs.output
+                if "horizon-warning:" in message
+            ]
+            self.assertEqual(warned_pairs, [PAIR, "s-extrema"])
             warning_positions = [
-                index
-                for index, message in enumerate(logs.output)
-                for pair in (PAIR, "s-extrema")
-                if message.endswith(f"horizon-warning:{pair}")
+                index for index, message in enumerate(logs.output) if "horizon-warning:" in message
             ]
             self.assertEqual(len(warning_positions), 2)
             self.assertLess(warning_positions[0], warning_positions[1])
