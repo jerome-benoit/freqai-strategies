@@ -2286,7 +2286,6 @@ class QuickAdapterV3(IStrategy):
                 return None
             stake = math.nextafter(stake, math.inf if rounding_up else 0.0)
         return None
-        return None
 
     @staticmethod
     def weighted_close(series: Series, weight: float = 2.0) -> float:
