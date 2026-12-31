@@ -4577,15 +4577,16 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         if self.live and pair not in self._session_fitted_pairs:
             self._capture_model_metric(dk, pair)
 
-        history, pred_df, warmed_up = QuickAdapterRegressorV3._live_calibration_history(
+        history, pred_df, remaining = QuickAdapterRegressorV3._live_calibration_history(
             self, dk, pair, fit_live_predictions_candles
         )
+        warmed_up = remaining <= 0
         if not warmed_up:
             logger.debug(
                 "[%s] Fit live predictions not warmed up: %s produced observations "
                 "until warmup completion",
                 pair,
-                fit_live_predictions_candles - len(history),
+                remaining,
             )
 
         di_values = pred_df.get("DI_values")
@@ -4639,15 +4640,15 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         dk: FreqaiDataKitchen,
         pair: str,
         candles: int,
-    ) -> tuple[pd.DataFrame, pd.DataFrame, bool]:
-        """Return calibration history, the prediction window and warmup state."""
+    ) -> tuple[pd.DataFrame, pd.DataFrame, int]:
+        """Return history, the prediction window and remaining warmup count."""
         history = _dedupe_historic_predictions_on_date_pred(
             model.dd.historic_predictions[pair], pair
         )
         calibration_history = model._calibration_history(dk, pair, history, candles)
         remaining = candles - len(calibration_history)
         pred_df = calibration_history.tail(candles).reset_index(drop=True)
-        return history, pred_df, remaining <= 0
+        return history, pred_df, remaining
 
     @staticmethod
     def _live_di_metrics(dk: FreqaiDataKitchen, di_values: Any) -> None:
