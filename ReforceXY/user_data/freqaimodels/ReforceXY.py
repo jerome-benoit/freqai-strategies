@@ -5775,7 +5775,7 @@ class InfoMetricsCallback(TensorboardCallback):
 
         if has_infos:
             for key, value in _category_count_records(infos_list):
-                self._safe_logger_record(f"info/{key}", value, exclude=logger_exclude)
+                self._safe_logger_record(key, value, exclude=logger_exclude)
 
         for key, value in _tensorboard_metric_records(
             aggregated_tensorboard_metrics, aggregated_tensorboard_metric_counts
