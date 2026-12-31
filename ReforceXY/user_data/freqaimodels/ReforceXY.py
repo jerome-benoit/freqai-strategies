@@ -609,7 +609,7 @@ logger = logging.getLogger(__name__)
 
 
 def _is_number(value: Any) -> bool:
-    """Return True for numeric rollout values, excluding booleans."""
+    """Return True for a finite-numeric check input, excluding booleans."""
     return isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool)
 
 
@@ -804,7 +804,7 @@ def _tensorboard_metrics_list(environment: Any) -> list[Any]:
         return []
 
 
-def _model_update_count(model: Any) -> int | None:
+def _model_update_count(model: Any) -> int | float | None:
     """Return the model update count when it is a finite numeric scalar."""
     try:
         n_updates = getattr(model, "n_updates", None)
@@ -812,7 +812,7 @@ def _model_update_count(model: Any) -> int | None:
             n_updates = getattr(model, "_n_updates", None)
         if not _is_finite_number(n_updates):
             return None
-        return int(n_updates)
+        return n_updates
     except Exception:
         return None
 
@@ -823,9 +823,7 @@ def _training_update_records(model: Any) -> list[tuple[str, float]]:
     return [] if n_updates is None else [("train/n_updates", float(n_updates))]
 
 
-def _training_progress(
-    model: Any, num_timesteps: int, total_timesteps: int | None
-) -> tuple[float, float]:
+def _training_progress(num_timesteps: int, total_timesteps: int | None) -> tuple[float, float]:
     """Return training progress done and remaining fractions."""
     if total_timesteps is not None and not np.isclose(total_timesteps, 0.0):
         progress_done = float(num_timesteps) / float(total_timesteps)
@@ -835,22 +833,6 @@ def _training_progress(
     return float(progress_done), 1.0 - float(progress_done)
 
 
-def _evaluate_schedule_value(schedule: Any, progress_remaining: float) -> float | None:
-    """Evaluate a schedule value at the current progress."""
-    schedule_type, _, _ = get_schedule_type(schedule)
-    try:
-        if schedule_type == ReforceXY._SCHEDULE_TYPES[0]:  # "linear"
-            return float(schedule(progress_remaining))
-        if schedule_type == ReforceXY._SCHEDULE_TYPES[1]:  # "constant"
-            if callable(schedule):
-                return float(schedule(0.0))
-            if isinstance(schedule, (int, float)):
-                return float(schedule)
-        return None
-    except Exception:
-        return None
-
-
 def _training_hyperparameter_records(
     callback: Any, progress_remaining: float
 ) -> list[tuple[str, float]]:
@@ -858,7 +840,7 @@ def _training_hyperparameter_records(
     records: list[tuple[str, float]] = []
     try:
         lr = getattr(callback.model, "learning_rate", None)
-        lr = _evaluate_schedule_value(lr, progress_remaining)
+        lr = ReforceXY._evaluate_schedule_value(lr, progress_remaining)
         if _is_finite_number(lr):
             records.append(("train/learning_rate", float(lr)))
     except Exception:
@@ -867,7 +849,7 @@ def _training_hyperparameter_records(
     if ReforceXY._MODEL_TYPES[0] in callback.model.__class__.__name__:  # "PPO"
         try:
             cr = getattr(callback.model, "clip_range", None)
-            cr = _evaluate_schedule_value(cr, progress_remaining)
+            cr = ReforceXY._evaluate_schedule_value(cr, progress_remaining)
             if _is_finite_number(cr):
                 records.append(("train/clip_range", float(cr)))
         except Exception:
@@ -1949,7 +1931,7 @@ class ReforceXY(BaseReinforcementLearningModel):
             callbacks.append(self.optuna_eval_callback)
         return callbacks
 
-    def _deployment_artifact_unbounded(
+    def _deployment_artifact_not_before_cutoff(
         self, previous: Any, as_of_ts: int | None, pair: str
     ) -> bool:
         """True when the persisted artifact cannot be bounded to the evaluation window cutoff."""
@@ -2045,7 +2027,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         previous = self.dd.pair_dict.get(pair, {})
         if model is None and not previous.get("model_filename"):
             return None
-        if not self.live and self._deployment_artifact_unbounded(previous, as_of_ts, pair):
+        if not self.live and self._deployment_artifact_not_before_cutoff(previous, as_of_ts, pair):
             return None
         try:
             model, metadata, feature_pipeline = self._load_persisted_artifacts(
@@ -3460,7 +3442,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         logger.info("Hyperopt [%s]: saving best params to %s", pair, best_trial_params_path)
         temporary_path: Path | None = None
         try:
-            with self._locked_best_trial_params(best_trial_params_path, exclusive=True):
+            with ReforceXY._locked_best_trial_params(best_trial_params_path, exclusive=True):
                 ReforceXY._reject_best_trial_params_symlink(best_trial_params_path)
                 try:
                     existing_metadata = best_trial_params_path.stat()
@@ -3522,7 +3504,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         if not best_trial_params_path.parent.is_dir():
             return None
         malformed = False
-        with self._locked_best_trial_params(best_trial_params_path, exclusive=False):
+        with ReforceXY._locked_best_trial_params(best_trial_params_path, exclusive=False):
             ReforceXY._reject_best_trial_params_symlink(best_trial_params_path)
             if not best_trial_params_path.is_file():
                 return None
@@ -3537,7 +3519,7 @@ class ReforceXY(BaseReinforcementLearningModel):
             except (json.JSONDecodeError, UnicodeDecodeError):
                 malformed = True
         if malformed:
-            with self._locked_best_trial_params(best_trial_params_path, exclusive=True):
+            with ReforceXY._locked_best_trial_params(best_trial_params_path, exclusive=True):
                 ReforceXY._reject_best_trial_params_symlink(best_trial_params_path)
                 if not best_trial_params_path.is_file():
                     return None
@@ -3898,6 +3880,149 @@ class ReforceXY(BaseReinforcementLearningModel):
                 self.eval_env.close()
             finally:
                 self.eval_env = None
+
+    @staticmethod
+    def _evaluate_schedule_value(schedule: Any, progress_remaining: float) -> float | None:
+        """Evaluate a schedule value at the current progress."""
+        schedule_type, _, _ = get_schedule_type(schedule)
+        try:
+            if schedule_type == ReforceXY._SCHEDULE_TYPES[0]:  # "linear"
+                return float(schedule(progress_remaining))
+            if schedule_type == ReforceXY._SCHEDULE_TYPES[1]:  # "constant"
+                if callable(schedule):
+                    return float(schedule(0.0))
+                if isinstance(schedule, (int, float)):
+                    return float(schedule)
+            return None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _convert_ppo_optuna_params(
+        optuna_params: dict[str, Any], model_type: str, lr: Any
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Convert PPO-family hyperopt params; returns model and policy kwargs updates."""
+        model_params: dict[str, Any] = {}
+        policy_kwargs: dict[str, Any] = {}
+        required_ppo_params = [
+            "clip_range",
+            "n_steps",
+            "batch_size",
+            "gamma",
+            "ent_coef",
+            "n_epochs",
+            "gae_lambda",
+            "max_grad_norm",
+            "vf_coef",
+        ]
+        for param in required_ppo_params:
+            if optuna_params.get(param) is None:
+                raise ValueError(f"Hyperopt [{model_type}]: missing '{param}' in params")
+        cr = optuna_params.get("clip_range")
+        cr = get_schedule(
+            optuna_params.get("cr_schedule", ReforceXY._SCHEDULE_TYPES[1]),
+            float(cr),
+        )  # default: "constant"
+
+        model_params.update(
+            {
+                "n_steps": int(optuna_params.get("n_steps")),
+                "batch_size": int(optuna_params.get("batch_size")),
+                "gamma": ReforceXY._resolve_discount_gamma(optuna_params),
+                "learning_rate": lr,
+                "ent_coef": float(optuna_params.get("ent_coef")),
+                "clip_range": cr,
+                "n_epochs": int(optuna_params.get("n_epochs")),
+                "gae_lambda": float(optuna_params.get("gae_lambda")),
+                "max_grad_norm": float(optuna_params.get("max_grad_norm")),
+                "vf_coef": float(optuna_params.get("vf_coef")),
+            }
+        )
+        if "target_kl" in optuna_params:
+            target_kl = optuna_params["target_kl"]
+            model_params["target_kl"] = None if target_kl is None else float(target_kl)
+        if ReforceXY._MODEL_TYPES[1] in model_type:  # "RecurrentPPO"
+            policy_kwargs["lstm_hidden_size"] = int(optuna_params.get("lstm_hidden_size"))
+            policy_kwargs["n_lstm_layers"] = int(optuna_params.get("n_lstm_layers"))
+            if optuna_params.get("enable_critic_lstm") is not None:
+                policy_kwargs["enable_critic_lstm"] = bool(optuna_params.get("enable_critic_lstm"))
+        return model_params, policy_kwargs
+
+    @staticmethod
+    def _convert_dqn_optuna_params(
+        optuna_params: dict[str, Any], model_type: str, lr: Any
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Convert DQN-family hyperopt params; returns model and policy kwargs updates."""
+        model_params: dict[str, Any] = {}
+        policy_kwargs: dict[str, Any] = {}
+        required_dqn_params = [
+            "gamma",
+            "batch_size",
+            "buffer_size",
+            "train_freq",
+            "exploration_fraction",
+            "exploration_initial_eps",
+            "exploration_final_eps",
+            "target_update_interval",
+            "learning_starts",
+            "subsample_steps",
+        ]
+        for param in required_dqn_params:
+            if optuna_params.get(param) is None:
+                raise ValueError(f"Hyperopt [{model_type}]: missing '{param}' in params")
+        train_freq = optuna_params.get("train_freq")
+        subsample_steps = optuna_params.get("subsample_steps")
+        gradient_steps = compute_gradient_steps(train_freq, subsample_steps)
+
+        model_params.update(
+            {
+                "gamma": ReforceXY._resolve_discount_gamma(optuna_params),
+                "batch_size": int(optuna_params.get("batch_size")),
+                "learning_rate": lr,
+                "buffer_size": int(optuna_params.get("buffer_size")),
+                "train_freq": train_freq,
+                "gradient_steps": gradient_steps,
+                "exploration_fraction": float(optuna_params.get("exploration_fraction")),
+                "exploration_initial_eps": float(optuna_params.get("exploration_initial_eps")),
+                "exploration_final_eps": float(optuna_params.get("exploration_final_eps")),
+                "target_update_interval": int(optuna_params.get("target_update_interval")),
+                "learning_starts": int(optuna_params.get("learning_starts")),
+            }
+        )
+        if (
+            ReforceXY._MODEL_TYPES[4] in model_type and optuna_params.get("n_quantiles") is not None
+        ):  # "QRDQN"
+            policy_kwargs["n_quantiles"] = int(optuna_params["n_quantiles"])
+        return model_params, policy_kwargs
+
+    @staticmethod
+    def _convert_optional_policy_kwargs(
+        optuna_params: dict[str, Any], model_type: str
+    ) -> dict[str, Any]:
+        """Convert the optional architecture, activation, optimizer and init hyperopt params."""
+        policy_kwargs: dict[str, Any] = {}
+        if optuna_params.get("net_arch"):
+            net_arch_value = str(optuna_params["net_arch"])
+            if net_arch_value in ReforceXY._NET_ARCH_SIZES:
+                policy_kwargs["net_arch"] = get_net_arch(
+                    model_type,
+                    cast("NetArchSize", net_arch_value),
+                )
+        if optuna_params.get("activation_fn"):
+            activation_fn_value = str(optuna_params["activation_fn"])
+            if activation_fn_value in ReforceXY._ACTIVATION_FUNCTIONS:
+                policy_kwargs["activation_fn"] = get_activation_fn(
+                    cast("ActivationFunction", activation_fn_value)
+                )
+        if optuna_params.get("optimizer_class"):
+            optimizer_value = str(optuna_params["optimizer_class"])
+            if optimizer_value in ReforceXY._OPTIMIZER_CLASSES:
+                policy_kwargs["optimizer_class"] = get_optimizer_class(
+                    cast("OptimizerClass", optimizer_value)
+                )
+        if optuna_params.get("ortho_init") is not None:
+            policy_kwargs["ortho_init"] = bool(optuna_params["ortho_init"])
+        return policy_kwargs
 
 
 def _make_dummy_vec_env(env_fns: list[Callable[[], BaseEnvironment]]) -> DummyVecEnv:
@@ -5635,7 +5760,7 @@ class InfoMetricsCallback(TensorboardCallback):
     def _model_n_updates(self) -> dict[str, Any]:
         """Report the model update count when it is a finite number."""
         n_updates = _model_update_count(self.model)
-        return {} if n_updates is None else {"n_updates": n_updates}
+        return {} if n_updates is None else {"n_updates": int(n_updates)}
 
     def _ppo_hparams(self) -> dict[str, Any]:
         """Collect PPO and RecurrentPPO hyperparameters for the snapshot."""
@@ -5796,7 +5921,7 @@ class InfoMetricsCallback(TensorboardCallback):
 
         try:
             progress_done, progress_remaining = _training_progress(
-                self.model, self.num_timesteps, getattr(self.model, "_total_timesteps", None)
+                self.num_timesteps, getattr(self.model, "_total_timesteps", None)
             )
             self._safe_logger_record("train/progress_done", progress_done, exclude=logger_exclude)
             self._safe_logger_record(
@@ -6180,133 +6305,6 @@ def get_optimizer_class(
     }.get(optimizer_class_name, th.optim.Adam)
 
 
-def _convert_ppo_optuna_params(
-    optuna_params: dict[str, Any], model_type: str, lr: Any
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Convert PPO-family hyperopt params; returns model and policy kwargs updates."""
-    model_params: dict[str, Any] = {}
-    policy_kwargs: dict[str, Any] = {}
-    required_ppo_params = [
-        "clip_range",
-        "n_steps",
-        "batch_size",
-        "gamma",
-        "ent_coef",
-        "n_epochs",
-        "gae_lambda",
-        "max_grad_norm",
-        "vf_coef",
-    ]
-    for param in required_ppo_params:
-        if optuna_params.get(param) is None:
-            raise ValueError(f"Hyperopt [{model_type}]: missing '{param}' in params")
-    cr = optuna_params.get("clip_range")
-    cr = get_schedule(
-        optuna_params.get("cr_schedule", ReforceXY._SCHEDULE_TYPES[1]),
-        float(cr),
-    )  # default: "constant"
-
-    model_params.update(
-        {
-            "n_steps": int(optuna_params.get("n_steps")),
-            "batch_size": int(optuna_params.get("batch_size")),
-            "gamma": ReforceXY._resolve_discount_gamma(optuna_params),
-            "learning_rate": lr,
-            "ent_coef": float(optuna_params.get("ent_coef")),
-            "clip_range": cr,
-            "n_epochs": int(optuna_params.get("n_epochs")),
-            "gae_lambda": float(optuna_params.get("gae_lambda")),
-            "max_grad_norm": float(optuna_params.get("max_grad_norm")),
-            "vf_coef": float(optuna_params.get("vf_coef")),
-        }
-    )
-    if "target_kl" in optuna_params:
-        target_kl = optuna_params["target_kl"]
-        model_params["target_kl"] = None if target_kl is None else float(target_kl)
-    if ReforceXY._MODEL_TYPES[1] in model_type:  # "RecurrentPPO"
-        policy_kwargs["lstm_hidden_size"] = int(optuna_params.get("lstm_hidden_size"))
-        policy_kwargs["n_lstm_layers"] = int(optuna_params.get("n_lstm_layers"))
-        if optuna_params.get("enable_critic_lstm") is not None:
-            policy_kwargs["enable_critic_lstm"] = bool(optuna_params.get("enable_critic_lstm"))
-    return model_params, policy_kwargs
-
-
-def _convert_dqn_optuna_params(
-    optuna_params: dict[str, Any], model_type: str, lr: Any
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Convert DQN-family hyperopt params; returns model and policy kwargs updates."""
-    model_params: dict[str, Any] = {}
-    policy_kwargs: dict[str, Any] = {}
-    required_dqn_params = [
-        "gamma",
-        "batch_size",
-        "buffer_size",
-        "train_freq",
-        "exploration_fraction",
-        "exploration_initial_eps",
-        "exploration_final_eps",
-        "target_update_interval",
-        "learning_starts",
-        "subsample_steps",
-    ]
-    for param in required_dqn_params:
-        if optuna_params.get(param) is None:
-            raise ValueError(f"Hyperopt [{model_type}]: missing '{param}' in params")
-    train_freq = optuna_params.get("train_freq")
-    subsample_steps = optuna_params.get("subsample_steps")
-    gradient_steps = compute_gradient_steps(train_freq, subsample_steps)
-
-    model_params.update(
-        {
-            "gamma": ReforceXY._resolve_discount_gamma(optuna_params),
-            "batch_size": int(optuna_params.get("batch_size")),
-            "learning_rate": lr,
-            "buffer_size": int(optuna_params.get("buffer_size")),
-            "train_freq": train_freq,
-            "gradient_steps": gradient_steps,
-            "exploration_fraction": float(optuna_params.get("exploration_fraction")),
-            "exploration_initial_eps": float(optuna_params.get("exploration_initial_eps")),
-            "exploration_final_eps": float(optuna_params.get("exploration_final_eps")),
-            "target_update_interval": int(optuna_params.get("target_update_interval")),
-            "learning_starts": int(optuna_params.get("learning_starts")),
-        }
-    )
-    if (
-        ReforceXY._MODEL_TYPES[4] in model_type and optuna_params.get("n_quantiles") is not None
-    ):  # "QRDQN"
-        policy_kwargs["n_quantiles"] = int(optuna_params["n_quantiles"])
-    return model_params, policy_kwargs
-
-
-def _convert_optional_policy_kwargs(
-    optuna_params: dict[str, Any], model_type: str
-) -> dict[str, Any]:
-    """Convert the optional architecture, activation, optimizer and init hyperopt params."""
-    policy_kwargs: dict[str, Any] = {}
-    if optuna_params.get("net_arch"):
-        net_arch_value = str(optuna_params["net_arch"])
-        if net_arch_value in ReforceXY._NET_ARCH_SIZES:
-            policy_kwargs["net_arch"] = get_net_arch(
-                model_type,
-                cast("NetArchSize", net_arch_value),
-            )
-    if optuna_params.get("activation_fn"):
-        activation_fn_value = str(optuna_params["activation_fn"])
-        if activation_fn_value in ReforceXY._ACTIVATION_FUNCTIONS:
-            policy_kwargs["activation_fn"] = get_activation_fn(
-                cast("ActivationFunction", activation_fn_value)
-            )
-    if optuna_params.get("optimizer_class"):
-        optimizer_value = str(optuna_params["optimizer_class"])
-        if optimizer_value in ReforceXY._OPTIMIZER_CLASSES:
-            policy_kwargs["optimizer_class"] = get_optimizer_class(
-                cast("OptimizerClass", optimizer_value)
-            )
-    if optuna_params.get("ortho_init") is not None:
-        policy_kwargs["ortho_init"] = bool(optuna_params["ortho_init"])
-    return policy_kwargs
-
-
 def convert_optuna_params_to_model_params(
     model_type: str, optuna_params: dict[str, Any]
 ) -> dict[str, Any]:
@@ -6321,17 +6319,21 @@ def convert_optuna_params_to_model_params(
     )  # default: "constant"
 
     if ReforceXY._MODEL_TYPES[0] in model_type:  # "PPO"
-        ppo_params, ppo_policy_kwargs = _convert_ppo_optuna_params(optuna_params, model_type, lr)
+        ppo_params, ppo_policy_kwargs = ReforceXY._convert_ppo_optuna_params(
+            optuna_params, model_type, lr
+        )
         model_params.update(ppo_params)
         policy_kwargs.update(ppo_policy_kwargs)
     elif ReforceXY._MODEL_TYPES[3] in model_type:  # "DQN"
-        dqn_params, dqn_policy_kwargs = _convert_dqn_optuna_params(optuna_params, model_type, lr)
+        dqn_params, dqn_policy_kwargs = ReforceXY._convert_dqn_optuna_params(
+            optuna_params, model_type, lr
+        )
         model_params.update(dqn_params)
         policy_kwargs.update(dqn_policy_kwargs)
     else:
         raise ValueError(f"Hyperopt [global]: model type '{model_type}' not supported")
 
-    policy_kwargs.update(_convert_optional_policy_kwargs(optuna_params, model_type))
+    policy_kwargs.update(ReforceXY._convert_optional_policy_kwargs(optuna_params, model_type))
 
     model_params["policy_kwargs"] = policy_kwargs
     return model_params

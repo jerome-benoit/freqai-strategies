@@ -1867,7 +1867,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             logger.log(level, message)
 
         # Resolve the label config only once the activation lines are on record.
-        QuickAdapterRegressorV3._resolve_optuna_summary(self, optuna)
+        optuna = QuickAdapterRegressorV3._resolve_optuna_summary(self, optuna)
         QuickAdapterRegressorV3._log_label_method_config(optuna["label_config"])
 
         for helper in (
@@ -2041,7 +2041,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
     def _resolve_optuna_summary(
         model: "QuickAdapterRegressorV3", context: dict[str, Any]
     ) -> dict[str, Any]:
-        """Resolve the label method config, weights and p-order into the context."""
+        """Return a copy of the context with the label method config resolved."""
         optuna_config = model._optuna_config
         label_method = model.ft_params.get(
             "label_method", QuickAdapterRegressorV3.LABEL_METHOD_DEFAULT
@@ -2058,10 +2058,12 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                 formatted_label_weights = [format_number(w) for w in label_weights]
             if label_p_order_config is not None:
                 label_p_order = float(label_p_order_config)
-        context["label_config"] = label_config
-        context["formatted_label_weights"] = formatted_label_weights
-        context["label_p_order"] = label_p_order
-        return context
+        return {
+            **context,
+            "label_config": label_config,
+            "formatted_label_weights": formatted_label_weights,
+            "label_p_order": label_p_order,
+        }
 
     @staticmethod
     def _optuna_label_detail_log_lines(
@@ -4595,8 +4597,8 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         if self.live and pair not in self._session_fitted_pairs:
             self._capture_model_metric(dk, pair)
 
-        history, pred_df, remaining = QuickAdapterRegressorV3._prepare_live_calibration_window(
-            self, dk, pair, fit_live_predictions_candles
+        history, pred_df, remaining = self._prepare_live_calibration_window(
+            dk, pair, fit_live_predictions_candles
         )
         warmed_up = remaining <= 0
         if not warmed_up:
@@ -4642,27 +4644,24 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         )
 
         decision_time = self._calibration_decision_time(dk, pair, history)
-        current_holdout_rmse = QuickAdapterRegressorV3._live_holdout_rmse(
-            self, pair, history, decision_time
-        )
+        current_holdout_rmse = self._live_holdout_rmse(pair, history, decision_time)
         dk.data["extra_returns_per_train"]["holdout_rmse"] = (
             QuickAdapterRegressorV3._coerce_holdout_rmse(current_holdout_rmse)
         )
         if self.live:
             self._ensure_history_schema(dk, pair)
 
-    @staticmethod
     def _prepare_live_calibration_window(
-        model: "QuickAdapterRegressorV3",
+        self,
         dk: FreqaiDataKitchen,
         pair: str,
         candles: int,
     ) -> tuple[pd.DataFrame, pd.DataFrame, int]:
         """Return history, the prediction window and remaining warmup count."""
         history = _dedupe_historic_predictions_on_date_pred(
-            model.dd.historic_predictions[pair], pair
+            self.dd.historic_predictions[pair], pair
         )
-        calibration_history = model._calibration_history(dk, pair, history, candles)
+        calibration_history = self._calibration_history(dk, pair, history, candles)
         remaining = candles - len(calibration_history)
         pred_df = calibration_history.tail(candles).reset_index(drop=True)
         return history, pred_df, remaining
@@ -4792,21 +4791,20 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                 f[1],
             )
 
-    @staticmethod
     def _live_holdout_rmse(
-        model: "QuickAdapterRegressorV3",
+        self,
         pair: str,
         history: pd.DataFrame,
         decision_time: Any,
     ) -> Any:
         """Resolve the current holdout RMSE for live, replay or session-fitted pairs."""
-        current_holdout_rmse = model._holdout_rmse.get(pair)
-        if not model.live:
+        current_holdout_rmse = self._holdout_rmse.get(pair)
+        if not self.live:
             # The replay cursor supplies original per-candle metadata in constant time.
-            current_metrics = model._backtest_current_metrics.get(pair, {})
+            current_metrics = self._backtest_current_metrics.get(pair, {})
             current_holdout_rmse = current_metrics.get("holdout_rmse", np.inf)
-        elif pair not in model._session_fitted_pairs:
-            current_holdout_rmse = model._loaded_holdout_rmse.get(pair)
+        elif pair not in self._session_fitted_pairs:
+            current_holdout_rmse = self._loaded_holdout_rmse.get(pair)
             if (
                 current_holdout_rmse is None
                 and decision_time is not None
@@ -5575,7 +5573,9 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             kmeans = sklearn.cluster.KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
             cluster_labels = kmeans.fit_predict(normalized_matrix)
             return kmeans.cluster_centers_, cluster_labels
-        return sp.cluster.vq.kmeans2(normalized_matrix, n_clusters, rng=42, minit="++")
+        if cluster_method == QuickAdapterRegressorV3._CLUSTER_KMEANS2:
+            return sp.cluster.vq.kmeans2(normalized_matrix, n_clusters, rng=42, minit="++")
+        raise ValueError(f"Unsupported cluster method: {cluster_method!r}")
 
     @staticmethod
     def _cluster_center_scores(

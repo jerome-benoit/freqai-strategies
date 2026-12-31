@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 import Utils
+from qa_support import QaTestCase
 from Utils import CONFIG_DEPRECATIONS, migrate_config, optuna_save_best_params
 
 PAIR = "BTC/USDT"
@@ -47,7 +48,7 @@ def has_only_predicate_free_renames():
     return [row for row in CONFIG_DEPRECATIONS if row[1] and row[2] is None]
 
 
-class TestMigrateConfigEdges(unittest.TestCase):
+class TestMigrateConfigEdges(QaTestCase):
     def test_obsolete_value_is_removed(self):
         obsolete = next(row for row in CONFIG_DEPRECATIONS if row[1] is None)
         old_path, _new_path, _predicate, _guidance = obsolete

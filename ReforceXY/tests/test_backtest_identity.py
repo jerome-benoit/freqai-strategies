@@ -3,7 +3,9 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import BacktestIdentity
 import freqtrade
 from BacktestIdentity import implementation_fingerprint
 from freqtrade.exceptions import OperationalException
@@ -31,16 +33,32 @@ class ImplementationFingerprintTest(QaTestCase):
         )
 
     def test_fingerprint_skips_builtin_modules(self):
-        class _Builtin:
-            __module__ = "sys"
-
-        self.assertIsInstance(implementation_fingerprint({"strategy": _Builtin}), str)
+        skipped = type("Dyn", (), {"__module__": "sys"})
+        with tempfile.TemporaryDirectory() as directory:
+            local = Path(directory) / "local_source.py"
+            local.write_text("value = 1\n")
+            with_file = type("Dyn", (), {"__module__": "sys", "__file__": str(local)})
+            self.assertIsInstance(implementation_fingerprint({"strategy": skipped}), str)
+            # Same qualname and module: only the resolvable __file__ changes the
+            # fingerprint, proving the builtin-module class was skipped.
+            self.assertNotEqual(
+                implementation_fingerprint({"strategy": skipped}),
+                implementation_fingerprint({"strategy": with_file}),
+            )
 
     def test_fingerprint_skips_installed_library_sources(self):
-        class _Installed:
-            __file__ = freqtrade.__file__
-
-        self.assertIsInstance(implementation_fingerprint({"strategy": _Installed}), str)
+        with tempfile.TemporaryDirectory() as directory:
+            local = Path(directory) / "local_source.py"
+            local.write_text("value = 1\n")
+            installed = type("Dyn", (), {"__file__": freqtrade.__file__})
+            local_source = type("Dyn", (), {"__file__": str(local)})
+            self.assertIsInstance(implementation_fingerprint({"strategy": installed}), str)
+            # Same qualname: the installed-library source is excluded, the local
+            # file is hashed, so the fingerprints must differ.
+            self.assertNotEqual(
+                implementation_fingerprint({"strategy": installed}),
+                implementation_fingerprint({"strategy": local_source}),
+            )
 
     def test_fingerprint_raises_when_source_unlocatable(self):
         class _Orphan:
@@ -63,16 +81,25 @@ class ImplementationFingerprintTest(QaTestCase):
         self.assertIn("Python source is required", str(caught.exception))
 
     def test_fingerprint_selects_rl_dependencies(self):
-        class _RL:
-            __module__ = "freqtrade.freqai.RL.ppo"
+        # Same qualname, differing only by module: the dependency set must follow
+        # the RL package, not the class name.
+        rl = type("Dyn", (), {"__module__": "freqtrade.freqai.RL.ppo"})
+        regression = type("Dyn", (), {"__module__": "freqtrade.freqai.models.custom"})
+        captured: list[tuple[str, ...]] = []
 
-        class _Regression:
-            __module__ = "freqtrade.freqai.models.custom"
+        def record_versions(dependencies):
+            captured.append(tuple(dependencies))
+            return dict.fromkeys(dependencies)
 
-        self.assertNotEqual(
-            implementation_fingerprint({"model": _RL}),
-            implementation_fingerprint({"model": _Regression}),
-        )
+        with mock.patch.object(
+            BacktestIdentity, "_dependency_versions", side_effect=record_versions
+        ):
+            implementation_fingerprint({"model": rl})
+            implementation_fingerprint({"model": regression})
+        self.assertIn("stable-baselines3", captured[0])
+        self.assertNotIn("xgboost", captured[0])
+        self.assertIn("xgboost", captured[1])
+        self.assertNotIn("stable-baselines3", captured[1])
 
 
 if __name__ == "__main__":

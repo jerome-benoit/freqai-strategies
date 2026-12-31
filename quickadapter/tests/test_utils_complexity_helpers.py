@@ -14,18 +14,7 @@ from unittest import mock
 import numpy as np
 import optuna
 import Utils
-
-
-class RecordingLogger:
-    def __init__(self) -> None:
-        self.warnings: list[str] = []
-        self.debugs: list[str] = []
-
-    def warning(self, template: str, *args: object) -> None:
-        self.warnings.append(template % args if args else template)
-
-    def debug(self, template: str, *args: object) -> None:
-        self.debugs.append(template % args if args else template)
+from qa_support import RecordingLogger
 
 
 class TestDistributionGuards(unittest.TestCase):

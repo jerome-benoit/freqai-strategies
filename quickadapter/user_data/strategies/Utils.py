@@ -5834,7 +5834,7 @@ def _is_schema_integer(value: Any) -> bool:
     return not isinstance(value, bool) and isinstance(value, (int, np.integer))
 
 
-def _optuna_label_schema_version(value: Any, pair: str, logger: Logger | None) -> bool:
+def _optuna_label_schema_version_ok(value: Any, pair: str, logger: Logger | None) -> bool:
     """True when the payload schema version is the expected one."""
     if value is None:
         _reject_optuna_label_params(pair, logger, "missing schema_version")
@@ -5936,7 +5936,7 @@ def _validate_optuna_label_best_params(
     if not isinstance(best_params, dict):
         _reject_optuna_label_params(pair, logger, "not a dict")
         return None
-    if not _optuna_label_schema_version(best_params.get("schema_version"), pair, logger):
+    if not _optuna_label_schema_version_ok(best_params.get("schema_version"), pair, logger):
         return None
     selection_metadata = best_params.get("selection_metadata")
     if not _optuna_selection_schema_ok(selection_metadata, pair, logger):
@@ -6746,6 +6746,7 @@ def _ngboost_trial_parameters(
         "max_depth": (2, 6),
         "min_samples_split": (2, 20),
         "min_samples_leaf": (1, 8),
+        "ccp_alpha": (0.0, 0.1),
         # Sampling
         "minibatch_frac": (0.6, 1.0),
         "col_sample": (0.4, 1.0),
@@ -6786,6 +6787,11 @@ def _ngboost_trial_parameters(
         ),
         "min_samples_leaf": _optuna_suggest_int_from_range(
             trial, "min_samples_leaf", ranges["min_samples_leaf"], min_val=1
+        ),
+        "ccp_alpha": trial.suggest_float(
+            "ccp_alpha",
+            ranges["ccp_alpha"][0],
+            ranges["ccp_alpha"][1],
         ),
         # Sampling
         "minibatch_frac": trial.suggest_float(
