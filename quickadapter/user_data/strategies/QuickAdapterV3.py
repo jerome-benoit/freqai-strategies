@@ -2642,6 +2642,29 @@ class QuickAdapterV3(IStrategy):
         if stopped:
             return stop_reason
 
+        return self._final_take_profit_exit(
+            pair,
+            trade,
+            current_time,
+            current_rate,
+            df,
+            trade_exit_stage,
+            last_candle_date,
+            has_valid_candle_date,
+        )
+
+    def _final_take_profit_exit(
+        self,
+        pair: str,
+        trade: Trade,
+        current_time: datetime.datetime,
+        current_rate: float,
+        df: DataFrame,
+        trade_exit_stage: int,
+        last_candle_date: datetime.datetime | None,
+        has_valid_candle_date: bool,
+    ) -> str | None:
+        """Run the final take-profit validation, exit and arming pipeline."""
         raw_final_take_profit_state = trade.get_custom_data(
             QuickAdapterV3._FINAL_TAKE_PROFIT_STATE_KEY
         )

@@ -712,25 +712,38 @@ def _aggregate_tensorboard_metrics(
     tensorboard_metrics_list: Any,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, int]]]:
     """Sum finite tensorboard metrics per category and count their contributions."""
-    aggregated_tensorboard_metrics: dict[str, dict[str, Any]] = defaultdict(dict)
-    aggregated_tensorboard_metric_counts: dict[str, dict[str, int]] = defaultdict(dict)
+    per_category: dict[str, list[tuple[str, Any]]] = defaultdict(list)
     for env_metrics in tensorboard_metrics_list or []:
         if not isinstance(env_metrics, dict):
             continue
         for category, metrics in env_metrics.items():
-            if not isinstance(metrics, dict):
-                continue
-            cat_dict = aggregated_tensorboard_metrics.setdefault(category, {})
-            cnt_dict = aggregated_tensorboard_metric_counts.setdefault(category, {})
-            for metric, value in metrics.items():
-                total, count = _sum_tensorboard_metric(cat_dict.get(metric, 0.0), value)
-                if count == 0:
-                    if cnt_dict.get(metric, 0) == 0:
-                        cat_dict[metric] = value
-                    continue
-                cat_dict[metric] = total
-                cnt_dict[metric] = cnt_dict.get(metric, 0) + count
+            if isinstance(metrics, dict):
+                per_category[category].extend(metrics.items())
+
+    aggregated_tensorboard_metrics: dict[str, dict[str, Any]] = {}
+    aggregated_tensorboard_metric_counts: dict[str, dict[str, int]] = {}
+    for category, items in per_category.items():
+        aggregated_tensorboard_metrics[category], aggregated_tensorboard_metric_counts[category] = (
+            _sum_tensorboard_items(items)
+        )
     return aggregated_tensorboard_metrics, aggregated_tensorboard_metric_counts
+
+
+def _sum_tensorboard_items(
+    items: list[tuple[str, Any]],
+) -> tuple[dict[str, Any], dict[str, int]]:
+    """Total every metric of one category and count the finite contributions."""
+    totals: dict[str, Any] = {}
+    counts: dict[str, int] = {}
+    for metric, value in items:
+        total, count = _sum_tensorboard_metric(totals.get(metric, 0.0), value)
+        if count == 0:
+            if counts.get(metric, 0) == 0:
+                totals[metric] = value
+            continue
+        totals[metric] = total
+        counts[metric] = counts.get(metric, 0) + count
+    return totals, counts
 
 
 def _sum_tensorboard_metric(current: Any, value: Any) -> tuple[Any, int]:
