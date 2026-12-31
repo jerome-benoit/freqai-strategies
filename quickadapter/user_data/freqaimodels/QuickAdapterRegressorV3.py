@@ -1750,6 +1750,19 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             config = {**config, **label_params}
         return get_label_horizon_candles(config, logger, warning_messages=warning_messages)
 
+    @staticmethod
+    def _validate_model_configuration(pairs: list[str] | None, freqai_info: dict[str, Any]) -> None:
+        """Require a pair whitelist and a non-empty FreqAI identifier."""
+        if not pairs:
+            raise ValueError(
+                "Invalid configuration: 'pair_whitelist' must be defined in exchange section and StaticPairList must be configured in pairlists"
+            )
+        identifier = freqai_info.get("identifier")
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise ValueError(
+                "Invalid freqai configuration: 'identifier' must be a non-empty string"
+            )
+
     @property
     def _optuna_label_candle_pool_full(self) -> list[int]:
         label_frequency_candles = self._label_frequency_candles
@@ -1776,17 +1789,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             self.freqai_info, logger
         )
         self.pairs: list[str] = self.config.get("exchange", {}).get("pair_whitelist")
-        if not self.pairs:
-            raise ValueError(
-                "Invalid configuration: 'pair_whitelist' must be defined in exchange section and StaticPairList must be configured in pairlists"
-            )
-        if (
-            not isinstance(self.freqai_info.get("identifier"), str)
-            or not self.freqai_info.get("identifier", "").strip()
-        ):
-            raise ValueError(
-                "Invalid freqai configuration: 'identifier' must be a non-empty string"
-            )
+        QuickAdapterRegressorV3._validate_model_configuration(self.pairs, self.freqai_info)
         self._optuna_hyperopt: bool | None = (
             self.freqai_info.get("enabled", False)
             and self._optuna_config.get("enabled")
@@ -5511,47 +5514,23 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             QuickAdapterRegressorV3._CLUSTER_KMEANS,
             QuickAdapterRegressorV3._CLUSTER_KMEANS2,
         }:
-            if cluster_method == QuickAdapterRegressorV3._CLUSTER_KMEANS:
-                kmeans = sklearn.cluster.KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
-                cluster_labels = kmeans.fit_predict(normalized_matrix)
-                cluster_centers = kmeans.cluster_centers_
-            else:  # kmeans2
-                cluster_centers, cluster_labels = sp.cluster.vq.kmeans2(
-                    normalized_matrix, n_clusters, rng=42, minit="++"
-                )
+            cluster_centers, cluster_labels = QuickAdapterRegressorV3._fit_kmeans_clusters(
+                normalized_matrix, cluster_method, n_clusters
+            )
 
-            if selection_method == QuickAdapterRegressorV3._METHOD_COMPROMISE_PROGRAMMING:
-                cluster_center_scores = QuickAdapterRegressorV3._compromise_programming_scores(
-                    cluster_centers,
-                    distance_metric,
-                    weights=weights,
-                    distance_kwargs=distance_kwargs,
-                    p=p,
-                )
-            elif selection_method == QuickAdapterRegressorV3._METHOD_TOPSIS:
-                cluster_center_scores = QuickAdapterRegressorV3._topsis_scores(
-                    cluster_centers,
-                    distance_metric,
-                    weights=weights,
-                    distance_kwargs=distance_kwargs,
-                    p=p,
-                )
-            else:
-                raise ValueError(
-                    enum_error_message(
-                        "selection_method",
-                        selection_method,
-                        QuickAdapterRegressorV3._DISTANCE_METHODS,
-                    )
-                )
+            cluster_center_scores = QuickAdapterRegressorV3._cluster_center_scores(
+                cluster_centers,
+                selection_method,
+                distance_metric,
+                weights,
+                p,
+                distance_kwargs,
+            )
             ordered_cluster_indices = np.argsort(cluster_center_scores)
 
-            best_cluster_indices = None
-            for cluster_index in ordered_cluster_indices:
-                cluster_indices = np.flatnonzero(cluster_labels == cluster_index)
-                if cluster_indices.size > 0:
-                    best_cluster_indices = cluster_indices
-                    break
+            best_cluster_indices = QuickAdapterRegressorV3._best_nonempty_cluster(
+                cluster_labels, ordered_cluster_indices
+            )
 
             trial_distances = np.full(n_samples, np.inf)
             if best_cluster_indices is not None and best_cluster_indices.size > 0:
@@ -5586,6 +5565,63 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             )
 
     @staticmethod
+    def _fit_kmeans_clusters(
+        normalized_matrix: NDArray[np.floating],
+        cluster_method: ClusterMethod,
+        n_clusters: int,
+    ) -> tuple[NDArray[np.floating], NDArray[np.int64]]:
+        """Fit kmeans or kmeans2 and return the centers and cluster labels."""
+        if cluster_method == QuickAdapterRegressorV3._CLUSTER_KMEANS:
+            kmeans = sklearn.cluster.KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
+            return kmeans.cluster_centers_, kmeans.fit_predict(normalized_matrix)
+        return sp.cluster.vq.kmeans2(normalized_matrix, n_clusters, rng=42, minit="++")
+
+    @staticmethod
+    def _cluster_center_scores(
+        cluster_centers: NDArray[np.floating],
+        selection_method: DistanceMethod,
+        distance_metric: str,
+        weights: NDArray[np.floating] | None,
+        p: float | None,
+        distance_kwargs: dict[str, Any],
+    ) -> NDArray[np.floating]:
+        """Score cluster centers with the requested selection method."""
+        if selection_method == QuickAdapterRegressorV3._METHOD_COMPROMISE_PROGRAMMING:
+            return QuickAdapterRegressorV3._compromise_programming_scores(
+                cluster_centers,
+                distance_metric,
+                weights=weights,
+                distance_kwargs=distance_kwargs,
+                p=p,
+            )
+        if selection_method == QuickAdapterRegressorV3._METHOD_TOPSIS:
+            return QuickAdapterRegressorV3._topsis_scores(
+                cluster_centers,
+                distance_metric,
+                weights=weights,
+                distance_kwargs=distance_kwargs,
+                p=p,
+            )
+        raise ValueError(
+            enum_error_message(
+                "selection_method",
+                selection_method,
+                QuickAdapterRegressorV3._DISTANCE_METHODS,
+            )
+        )
+
+    @staticmethod
+    def _best_nonempty_cluster(
+        cluster_labels: NDArray[np.int64], ordered_cluster_indices: NDArray[np.intp]
+    ) -> NDArray[np.intp] | None:
+        """Return the indices of the first cluster holding at least one sample."""
+        for cluster_index in ordered_cluster_indices:
+            cluster_indices = np.flatnonzero(cluster_labels == cluster_index)
+            if cluster_indices.size > 0:
+                return cluster_indices
+        return None
+
+    @staticmethod
     def _knn_based_selection(
         normalized_matrix: NDArray[np.floating],
         aggregation: DensityAggregation,
@@ -5617,14 +5653,19 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         if neighbor_distances.shape[1] < 1:
             return np.full(n_samples, np.inf)
 
+        return QuickAdapterRegressorV3._aggregate_neighbor_distances(
+            neighbor_distances, aggregation, aggregation_param
+        )
+
+    @staticmethod
+    def _aggregate_neighbor_distances(
+        neighbor_distances: NDArray[np.floating],
+        aggregation: DensityAggregation,
+        aggregation_param: float | None,
+    ) -> NDArray[np.floating]:
+        """Aggregate neighbour distances with the requested density aggregation."""
         if aggregation == QuickAdapterRegressorV3._DENSITY_AGG_POWER_MEAN:
-            power = (
-                aggregation_param
-                if aggregation_param is not None
-                else QuickAdapterRegressorV3._get_label_density_aggregation_param_default(
-                    aggregation
-                )
-            )
+            power = QuickAdapterRegressorV3._aggregation_parameter(aggregation_param, aggregation)
             if power is None:
                 power = 1.0
             power = QuickAdapterRegressorV3._validate_power_mean_p(
@@ -5633,13 +5674,9 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             )
             assert power is not None
             return np.asarray(sp.stats.pmean(neighbor_distances, p=power, axis=1))
-        elif aggregation == QuickAdapterRegressorV3._DENSITY_AGG_QUANTILE:
-            quantile = (
-                aggregation_param
-                if aggregation_param is not None
-                else QuickAdapterRegressorV3._get_label_density_aggregation_param_default(
-                    aggregation
-                )
+        if aggregation == QuickAdapterRegressorV3._DENSITY_AGG_QUANTILE:
+            quantile = QuickAdapterRegressorV3._aggregation_parameter(
+                aggregation_param, aggregation
             )
             if quantile is None:
                 quantile = 0.5
@@ -5649,18 +5686,26 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             )
             assert quantile is not None
             return np.asarray(np.nanquantile(neighbor_distances, quantile, axis=1))
-        elif aggregation == QuickAdapterRegressorV3._DENSITY_AGG_MIN:
+        if aggregation == QuickAdapterRegressorV3._DENSITY_AGG_MIN:
             return np.nanmin(neighbor_distances, axis=1)
-        elif aggregation == QuickAdapterRegressorV3._DENSITY_AGG_MAX:
+        if aggregation == QuickAdapterRegressorV3._DENSITY_AGG_MAX:
             return np.nanmax(neighbor_distances, axis=1)
-        else:
-            raise ValueError(
-                enum_error_message(
-                    "aggregation",
-                    aggregation,
-                    QuickAdapterRegressorV3._DENSITY_AGGREGATIONS,
-                )
+        raise ValueError(
+            enum_error_message(
+                "aggregation",
+                aggregation,
+                QuickAdapterRegressorV3._DENSITY_AGGREGATIONS,
             )
+        )
+
+    @staticmethod
+    def _aggregation_parameter(
+        aggregation_param: float | None, aggregation: DensityAggregation
+    ) -> float | None:
+        """Return the configured aggregation parameter or its canonical default."""
+        if aggregation_param is not None:
+            return aggregation_param
+        return QuickAdapterRegressorV3._get_label_density_aggregation_param_default(aggregation)
 
     @staticmethod
     def _normalize_objective_values(
