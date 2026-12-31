@@ -2471,32 +2471,18 @@ class QuickAdapterV3(IStrategy):
         rate, negative lookback, ``decay_fraction`` outside ``(0, 1]``, or
         invalid min/max ordering.
         """
-        if df.empty:
+        validated = QuickAdapterV3._reversal_validated_inputs(
+            df,
+            side,
+            order,
+            rate,
+            lookback_period_candles,
+            min_natr_multiplier_fraction,
+            max_natr_multiplier_fraction,
+        )
+        if validated is None:
             return False
-        if side not in QuickAdapterV3._TRADE_DIRECTIONS_SET:
-            return False
-        if order not in QuickAdapterV3._ORDER_TYPES_SET:
-            return False
-        if not is_finite_number(rate):
-            return False
-        if (
-            not is_finite_number(min_natr_multiplier_fraction)
-            or not is_finite_number(max_natr_multiplier_fraction)
-            or min_natr_multiplier_fraction < 0
-            or max_natr_multiplier_fraction < 0
-            or min_natr_multiplier_fraction > max_natr_multiplier_fraction
-        ):
-            return False
-
-        trade_direction = side
-
-        max_lookback_period_candles = max(0, len(df) - 1)
-        if (
-            order == QuickAdapterV3._ORDER_ENTRY
-            and lookback_period_candles > max_lookback_period_candles
-        ):
-            return False
-        lookback_period_candles = min(lookback_period_candles, max_lookback_period_candles)
+        trade_direction, lookback_period_candles = validated
         if not is_finite_number(decay_fraction):
             logger.debug(f"[{pair}] Denied {trade_direction} {order}: invalid decay_fraction type")
             return False
@@ -2532,44 +2518,22 @@ class QuickAdapterV3(IStrategy):
         if lookback_period_candles == 0:
             return current_ok
 
-        unmeasurable_history_ok = order == QuickAdapterV3._ORDER_EXIT and current_ok
-        for k in range(1, lookback_period_candles + 1):
-            close_k = df.iloc[-k].get("close")
-            if close_k is None or not is_finite_number(close_k):
-                return unmeasurable_history_ok
-
-            decay_factor = decay_fraction**k
-            decayed_min_natr_multiplier_fraction = max(
-                0.0, min(1.0, min_natr_multiplier_fraction * decay_factor)
-            )
-            decayed_max_natr_multiplier_fraction = max(
-                decayed_min_natr_multiplier_fraction,
-                min(1.0, max_natr_multiplier_fraction * decay_factor),
-            )
-
-            threshold_k = self._calculate_candle_threshold(
-                df,
-                pair,
-                side,
-                min_natr_multiplier_fraction=decayed_min_natr_multiplier_fraction,
-                max_natr_multiplier_fraction=decayed_max_natr_multiplier_fraction,
-                candle_idx=-(k + 1),
-            )
-            if not is_finite_number(threshold_k):
-                return unmeasurable_history_ok
-
-            if (side == QuickAdapterV3._TRADE_LONG and close_k <= threshold_k) or (
-                side == QuickAdapterV3._TRADE_SHORT and close_k >= threshold_k
-            ):
-                logger.debug(
-                    f"[{pair}] Denied {trade_direction} {order}: "
-                    f"close_k[{-k}] {format_number(close_k)} "
-                    f"did not break threshold_k[{-(k + 1)}] {format_number(threshold_k)} "
-                    f"(decayed natr_multiplier_fraction: min={format_number(decayed_min_natr_multiplier_fraction)}, max={format_number(decayed_max_natr_multiplier_fraction)})"
-                )
-                return False
-
-        return True
+        history_ok, message = QuickAdapterV3._reversal_history_ok(
+            self,
+            df,
+            pair,
+            side,
+            trade_direction,
+            order,
+            current_ok,
+            lookback_period_candles,
+            min_natr_multiplier_fraction,
+            max_natr_multiplier_fraction,
+            decay_fraction,
+        )
+        if message is not None:
+            logger.debug(message)
+        return history_ok
 
     @staticmethod
     @lru_cache(maxsize=_CACHE_MAXSIZE_LARGE)
@@ -2602,26 +2566,235 @@ class QuickAdapterV3(IStrategy):
         )
         if last_candle.get("do_predict") == 2:
             return "model_expired"
-        if last_candle.get("DI_catch") == 0:
-            last_outlier_date_isoformat = trade.get_custom_data("last_outlier_date")
-            last_outlier_date = (
-                datetime.datetime.fromisoformat(last_outlier_date_isoformat)
-                if QuickAdapterV3.is_isoformat(last_outlier_date_isoformat)
-                else None
+        outlier_note = QuickAdapterV3._outlier_note(
+            trade, last_candle, last_candle_date, has_valid_candle_date
+        )
+        if outlier_note is not None:
+            n_outliers, last_outlier_date = outlier_note
+            logger.warning(
+                f"[{pair}] Detected new predictions outlier ({n_outliers=}) on trade {trade.id}"
             )
-            if has_valid_candle_date and last_outlier_date != last_candle_date:
-                n_outliers = trade.get_custom_data("n_outliers", 0)
-                n_outliers += 1
-                logger.warning(
-                    f"[{pair}] Detected new predictions outlier ({n_outliers=}) on trade {trade.id}"
-                )
-                trade.set_custom_data("n_outliers", n_outliers)
-                trade.set_custom_data("last_outlier_date", last_candle_date.isoformat())
+            trade.set_custom_data("n_outliers", n_outliers)
+            trade.set_custom_data("last_outlier_date", last_outlier_date)
 
+        reversal_exit = self._reversal_exit_reason(trade, last_candle, df, pair, current_rate)
+        if reversal_exit is not None:
+            return reversal_exit
+
+        trade_exit_stage = QuickAdapterV3.get_trade_exit_stage(trade)
+        stopped, stop_reason = QuickAdapterV3._exit_stage_gate(
+            trade, trade_exit_stage, has_valid_candle_date
+        )
+        if stopped:
+            return stop_reason
+
+        raw_final_take_profit_state = trade.get_custom_data(
+            QuickAdapterV3._FINAL_TAKE_PROFIT_STATE_KEY
+        )
+        final_take_profit_state, state_normalized = (
+            self._normalized_final_take_profit_state_for_candle(
+                trade, raw_final_take_profit_state, trade_exit_stage, last_candle_date
+            )
+        )
+        if raw_final_take_profit_state is not None and final_take_profit_state is None:
+            trade.set_custom_data(QuickAdapterV3._FINAL_TAKE_PROFIT_STATE_KEY, None)
+            self.throttle_callback(
+                pair=pair,
+                current_time=current_time,
+                callback=lambda: logger.warning(
+                    f"[{pair}] Ignoring invalid final take-profit state for trade {trade.id}; "
+                    "the final exit will re-arm after its target is reached"
+                ),
+            )
+
+        if final_take_profit_state is not None:
+            exit_reason, state_to_store, info_message = self._final_take_profit_state_exit(
+                pair,
+                trade,
+                final_take_profit_state,
+                state_normalized,
+                last_candle_date,
+                current_rate,
+            )
+            if state_to_store is not None:
+                trade.set_custom_data(
+                    QuickAdapterV3._FINAL_TAKE_PROFIT_STATE_KEY,
+                    state_to_store,
+                )
+            if info_message is not None:
+                self.throttle_callback(
+                    pair=pair,
+                    current_time=current_time,
+                    callback=lambda: logger.info(info_message),
+                )
+            return exit_reason
+
+        exit_reason, arm_state, target_price, unmeasurable = self._final_take_profit_arm(
+            df,
+            pair,
+            trade,
+            trade_exit_stage,
+            current_rate,
+            last_candle_date,
+            has_valid_candle_date,
+        )
+        if unmeasurable:
+            self.throttle_callback(
+                pair=pair,
+                current_time=current_time,
+                callback=lambda: logger.warning(
+                    f"[{pair}] {trade.trade_direction} final exit | "
+                    "Take-profit target reached but the trailing state is unmeasurable; "
+                    "exit not armed"
+                ),
+            )
+            return None
+        if target_price is not None:
+            self.throttle_callback(
+                pair=pair,
+                current_time=current_time,
+                callback=lambda: logger.info(
+                    f"[{pair}] {trade.trade_direction} final exit | "
+                    f"Take-profit target: {format_number(target_price)}, rate: {format_number(current_rate)}"
+                ),
+            )
+            return None
+        if arm_state is not None:
+            trade.set_custom_data(QuickAdapterV3._FINAL_TAKE_PROFIT_STATE_KEY, arm_state)
+            logger.info(
+                f"[{pair}] {trade.trade_direction} final exit | "
+                f"Take-profit armed at rate={format_number(current_rate)}, "
+                f"retracement_distance={format_number(arm_state['retracement_distance'])}"
+            )
+        return exit_reason
+
+    @staticmethod
+    def _reversal_validated_inputs(
+        df: DataFrame,
+        side: LongShort,
+        order: EntryExit,
+        rate: float,
+        lookback_period_candles: int,
+        min_natr_multiplier_fraction: float,
+        max_natr_multiplier_fraction: float,
+    ) -> tuple[str, int] | None:
+        """Return the trade direction and clamped lookback, or None when invalid."""
+        if df.empty:
+            return None
+        if side not in QuickAdapterV3._TRADE_DIRECTIONS_SET:
+            return None
+        if order not in QuickAdapterV3._ORDER_TYPES_SET:
+            return None
+        if not is_finite_number(rate):
+            return None
+        if (
+            not is_finite_number(min_natr_multiplier_fraction)
+            or not is_finite_number(max_natr_multiplier_fraction)
+            or min_natr_multiplier_fraction < 0
+            or max_natr_multiplier_fraction < 0
+            or min_natr_multiplier_fraction > max_natr_multiplier_fraction
+        ):
+            return None
+
+        trade_direction = side
+
+        max_lookback_period_candles = max(0, len(df) - 1)
+        if (
+            order == QuickAdapterV3._ORDER_ENTRY
+            and lookback_period_candles > max_lookback_period_candles
+        ):
+            return None
+        lookback_period_candles = min(lookback_period_candles, max_lookback_period_candles)
+        return trade_direction, lookback_period_candles
+
+    def _reversal_history_ok(
+        self,
+        df: DataFrame,
+        pair: str,
+        side: LongShort,
+        trade_direction: str,
+        order: EntryExit,
+        current_ok: bool,
+        lookback_period_candles: int,
+        min_natr_multiplier_fraction: float,
+        max_natr_multiplier_fraction: float,
+        decay_fraction: float,
+    ) -> tuple[bool, str | None]:
+        """Check the lookback chain; return the result and an optional debug message."""
+        unmeasurable_history_ok = order == QuickAdapterV3._ORDER_EXIT and current_ok
+        for k in range(1, lookback_period_candles + 1):
+            close_k = df.iloc[-k].get("close")
+            if close_k is None or not is_finite_number(close_k):
+                return unmeasurable_history_ok, None
+
+            decay_factor = decay_fraction**k
+            decayed_min_natr_multiplier_fraction = max(
+                0.0, min(1.0, min_natr_multiplier_fraction * decay_factor)
+            )
+            decayed_max_natr_multiplier_fraction = max(
+                decayed_min_natr_multiplier_fraction,
+                min(1.0, max_natr_multiplier_fraction * decay_factor),
+            )
+
+            threshold_k = self._calculate_candle_threshold(
+                df,
+                pair,
+                side,
+                min_natr_multiplier_fraction=decayed_min_natr_multiplier_fraction,
+                max_natr_multiplier_fraction=decayed_max_natr_multiplier_fraction,
+                candle_idx=-(k + 1),
+            )
+            if not is_finite_number(threshold_k):
+                return unmeasurable_history_ok, None
+
+            if (side == QuickAdapterV3._TRADE_LONG and close_k <= threshold_k) or (
+                side == QuickAdapterV3._TRADE_SHORT and close_k >= threshold_k
+            ):
+                message = (
+                    f"[{pair}] Denied {trade_direction} {order}: "
+                    f"close_k[{-k}] {format_number(close_k)} "
+                    f"did not break threshold_k[{-(k + 1)}] {format_number(threshold_k)} "
+                    f"(decayed natr_multiplier_fraction: min={format_number(decayed_min_natr_multiplier_fraction)}, max={format_number(decayed_max_natr_multiplier_fraction)})"
+                )
+                return False, message
+
+        return True, None
+
+    @staticmethod
+    def _outlier_note(
+        trade: Trade,
+        last_candle: Any,
+        last_candle_date: datetime.datetime | None,
+        has_valid_candle_date: bool,
+    ) -> tuple[int, str] | None:
+        """Return the new outlier count and date when a prediction outlier appears."""
+        if last_candle.get("DI_catch") != 0:
+            return None
+        last_outlier_date_isoformat = trade.get_custom_data("last_outlier_date")
+        last_outlier_date = (
+            datetime.datetime.fromisoformat(last_outlier_date_isoformat)
+            if QuickAdapterV3.is_isoformat(last_outlier_date_isoformat)
+            else None
+        )
+        if not (has_valid_candle_date and last_outlier_date != last_candle_date):
+            return None
+        n_outliers = trade.get_custom_data("n_outliers", 0)
+        n_outliers += 1
+        return n_outliers, last_candle_date.isoformat()
+
+    def _reversal_exit_reason(
+        self,
+        trade: Trade,
+        last_candle: Any,
+        df: DataFrame,
+        pair: str,
+        current_rate: float,
+    ) -> str | None:
+        """Return a reversal-based exit reason for the current candle."""
+        if last_candle.get("do_predict") != 1 or last_candle.get("DI_catch") != 1:
+            return None
         if (
             trade.trade_direction == QuickAdapterV3._TRADE_SHORT
-            and last_candle.get("do_predict") == 1
-            and last_candle.get("DI_catch") == 1
             and last_candle.get(EXTREMA_COLUMN) < last_candle.get("minima_threshold")
             and self.reversal_confirmed(
                 df,
@@ -2638,8 +2811,6 @@ class QuickAdapterV3(IStrategy):
             return "minima_detected_short"
         if (
             trade.trade_direction == QuickAdapterV3._TRADE_LONG
-            and last_candle.get("do_predict") == 1
-            and last_candle.get("DI_catch") == 1
             and last_candle.get(EXTREMA_COLUMN) > last_candle.get("maxima_threshold")
             and self.reversal_confirmed(
                 df,
@@ -2654,86 +2825,90 @@ class QuickAdapterV3(IStrategy):
             )
         ):
             return "maxima_detected_long"
+        return None
 
+    @staticmethod
+    def _exit_stage_gate(
+        trade: Trade, trade_exit_stage: int, has_valid_candle_date: bool
+    ) -> tuple[bool, str | None]:
+        """Report whether the exit pipeline must stop before the take-profit logic."""
         if trade.has_open_orders:
-            return None
-
-        trade_exit_stage = QuickAdapterV3.get_trade_exit_stage(trade)
+            return True, None
         if QuickAdapterV3.is_partial_exit_stage(trade_exit_stage):
-            return None
-
+            return True, None
         if not has_valid_candle_date:
-            return None
+            return True, None
+        return False, None
 
-        raw_final_take_profit_state = trade.get_custom_data(
-            QuickAdapterV3._FINAL_TAKE_PROFIT_STATE_KEY
+    def _normalized_final_take_profit_state_for_candle(
+        self,
+        trade: Trade,
+        raw_final_take_profit_state: Any,
+        trade_exit_stage: int,
+        last_candle_date: datetime.datetime | None,
+    ) -> tuple[Any, bool]:
+        """Normalize the stored final take-profit state against the latest candle."""
+        return QuickAdapterV3._normalize_final_take_profit_state(
+            raw_final_take_profit_state,
+            exit_stage=trade_exit_stage,
+            trade_direction=trade.trade_direction,
+            open_rate=trade.open_rate,
+            timeframe=self.timeframe,
+            minimum_candle_date=self.get_trade_entry_date(trade),
+            current_candle_date=last_candle_date,
         )
-        final_take_profit_state, state_normalized = (
-            QuickAdapterV3._normalize_final_take_profit_state(
-                raw_final_take_profit_state,
-                exit_stage=trade_exit_stage,
-                trade_direction=trade.trade_direction,
-                open_rate=trade.open_rate,
-                timeframe=self.timeframe,
-                minimum_candle_date=self.get_trade_entry_date(trade),
-                current_candle_date=last_candle_date,
-            )
+
+    def _final_take_profit_state_exit(
+        self,
+        pair: str,
+        trade: Trade,
+        final_take_profit_state: Any,
+        state_normalized: bool,
+        last_candle_date: datetime.datetime | None,
+        current_rate: float,
+    ) -> tuple[str | None, Any, str | None]:
+        """Advance a trailing state; return exit reason, state to store and info message."""
+        boundary, trade_exit, state_changed = QuickAdapterV3._advance_final_take_profit_state(
+            final_take_profit_state,
+            current_rate=current_rate,
+            candle_date=last_candle_date,
         )
-        if raw_final_take_profit_state is not None and final_take_profit_state is None:
-            trade.set_custom_data(QuickAdapterV3._FINAL_TAKE_PROFIT_STATE_KEY, None)
-            self.throttle_callback(
-                pair=pair,
-                current_time=current_time,
-                callback=lambda: logger.warning(
-                    f"[{pair}] Ignoring invalid final take-profit state for trade {trade.id}; "
-                    "the final exit will re-arm after its target is reached"
-                ),
+        state_to_store = final_take_profit_state if (state_normalized or state_changed) else None
+        info_message = None
+        if state_changed:
+            info_message = (
+                f"[{pair}] {trade.trade_direction} final exit | "
+                "Take-profit trail: "
+                f"best={format_number(final_take_profit_state['best_rate'])}, "
+                f"boundary={format_number(boundary)}, rate={format_number(current_rate)}"
             )
-
-        if final_take_profit_state is not None:
-            boundary, trade_exit, state_changed = QuickAdapterV3._advance_final_take_profit_state(
-                final_take_profit_state,
-                current_rate=current_rate,
-                candle_date=last_candle_date,
+        if trade_exit:
+            return (
+                f"{QuickAdapterV3._TAKE_PROFIT_ORDER_TAG_PREFIX}{trade.trade_direction}_final",
+                state_to_store,
+                info_message,
             )
-            if state_normalized or state_changed:
-                trade.set_custom_data(
-                    QuickAdapterV3._FINAL_TAKE_PROFIT_STATE_KEY,
-                    final_take_profit_state,
-                )
-            if state_changed:
-                self.throttle_callback(
-                    pair=pair,
-                    current_time=current_time,
-                    callback=lambda: logger.info(
-                        f"[{pair}] {trade.trade_direction} final exit | "
-                        "Take-profit trail: "
-                        f"best={format_number(final_take_profit_state['best_rate'])}, "
-                        f"boundary={format_number(boundary)}, rate={format_number(current_rate)}"
-                    ),
-                )
-            if trade_exit:
-                return (
-                    f"{QuickAdapterV3._TAKE_PROFIT_ORDER_TAG_PREFIX}{trade.trade_direction}_final"
-                )
-            return None
+        return None, state_to_store, info_message
 
+    def _final_take_profit_arm(
+        self,
+        df: DataFrame,
+        pair: str,
+        trade: Trade,
+        trade_exit_stage: int,
+        current_rate: float,
+        last_candle_date: datetime.datetime | None,
+        has_valid_candle_date: bool,
+    ) -> tuple[str | None, Any, float | None, bool]:
+        """Arm the final take-profit; return exit reason, state, target price or flag."""
         trade_take_profit_target = self.get_take_profit_target(df, trade, trade_exit_stage)
         if trade_take_profit_target is None:
-            return None
+            return None, None, None, False
         trade_take_profit_price, trade_take_profit_distance = trade_take_profit_target
 
         self.safe_append_trade_take_profit_price(trade, trade_take_profit_price, trade_exit_stage)
         if not QuickAdapterV3.can_take_profit(trade, current_rate, trade_take_profit_price):
-            self.throttle_callback(
-                pair=pair,
-                current_time=current_time,
-                callback=lambda: logger.info(
-                    f"[{pair}] {trade.trade_direction} final exit | "
-                    f"Take-profit target: {format_number(trade_take_profit_price)}, rate: {format_number(current_rate)}"
-                ),
-            )
-            return None
+            return None, None, trade_take_profit_price, False
 
         state = QuickAdapterV3._build_final_take_profit_state(
             exit_stage=trade_exit_stage,
@@ -2745,24 +2920,9 @@ class QuickAdapterV3(IStrategy):
             timeframe=self.timeframe,
         )
         if state is None:
-            self.throttle_callback(
-                pair=pair,
-                current_time=current_time,
-                callback=lambda: logger.warning(
-                    f"[{pair}] {trade.trade_direction} final exit | "
-                    "Take-profit target reached but the trailing state is unmeasurable; "
-                    "exit not armed"
-                ),
-            )
-            return None
+            return None, None, None, True
 
-        trade.set_custom_data(QuickAdapterV3._FINAL_TAKE_PROFIT_STATE_KEY, state)
-        logger.info(
-            f"[{pair}] {trade.trade_direction} final exit | "
-            f"Take-profit armed at rate={format_number(current_rate)}, "
-            f"retracement_distance={format_number(state['retracement_distance'])}"
-        )
-        return None
+        return None, state, None, False
 
     def confirm_trade_entry(
         self,
@@ -2892,31 +3052,11 @@ class QuickAdapterV3(IStrategy):
                 dataframe, trade
             )
 
-            trade_exit_stage = QuickAdapterV3.get_trade_exit_stage(trade)
-
-            for take_profit_stage in QuickAdapterV3.partial_exit_stages():
-                if take_profit_stage < trade_exit_stage:
-                    continue
-
-                partial_take_profit_target = self.get_take_profit_target(
-                    dataframe, trade, take_profit_stage
+            annotations.extend(
+                self._partial_take_profit_annotations(
+                    dataframe, trade, trade_annotation_line_start_date, start_date, end_date
                 )
-                if partial_take_profit_target is None:
-                    continue
-                partial_take_profit_price, _ = partial_take_profit_target
-                take_profit_line_annotation: AnnotationType = {
-                    "type": "line",
-                    "start": max(trade_annotation_line_start_date, start_date),
-                    "end": end_date,
-                    "y_start": partial_take_profit_price,
-                    "y_end": partial_take_profit_price,
-                    "color": QuickAdapterV3.exit_stages[take_profit_stage],
-                    "line_style": "solid",
-                    "width": 1,
-                    "label": f"Partial Take-Profit Stage {take_profit_stage}",
-                    "z_level": 10 + take_profit_stage,
-                }
-                annotations.append(take_profit_line_annotation)
+            )
 
             final_exit_stage = QuickAdapterV3.final_exit_stage()
             raw_final_take_profit_state = trade.get_custom_data(
@@ -2935,31 +3075,14 @@ class QuickAdapterV3(IStrategy):
                 )
 
             if final_take_profit_state is not None:
-                boundary_candle_date = QuickAdapterV3._as_utc_candle_date(
-                    final_take_profit_state["boundary_candle_date"]
+                annotations.extend(
+                    self._final_take_profit_trail_annotation(
+                        final_take_profit_state,
+                        trade_annotation_line_start_date,
+                        start_date,
+                        end_date,
+                    )
                 )
-                if boundary_candle_date is not None:
-                    trail_start = max(boundary_candle_date, start_date)
-                    if trail_start <= end_date:
-                        final_take_profit_price = QuickAdapterV3._final_take_profit_boundary(
-                            final_take_profit_state
-                        )
-                        annotations.append(
-                            {
-                                "type": "line",
-                                "start": trail_start,
-                                "end": end_date,
-                                "y_start": final_take_profit_price,
-                                "y_end": final_take_profit_price,
-                                "color": QuickAdapterV3.exit_stages[
-                                    QuickAdapterV3.final_exit_stage()
-                                ],
-                                "line_style": "solid",
-                                "width": 1,
-                                "label": "Final Take-Profit Trail (current)",
-                                "z_level": 10 + final_exit_stage,
-                            }
-                        )
                 continue
 
             final_take_profit_target = self.get_take_profit_target(
@@ -2983,6 +3106,79 @@ class QuickAdapterV3(IStrategy):
                 )
 
         return annotations
+
+    @staticmethod
+    def _partial_take_profit_annotations(
+        self,
+        dataframe: DataFrame,
+        trade: Trade,
+        line_start_date: datetime.datetime,
+        start_date: datetime.datetime,
+        end_date: datetime.datetime,
+    ) -> list[AnnotationType]:
+        """Build one line per not-yet-reached partial take-profit stage."""
+        annotations: list[AnnotationType] = []
+        trade_exit_stage = QuickAdapterV3.get_trade_exit_stage(trade)
+
+        for take_profit_stage in QuickAdapterV3.partial_exit_stages():
+            if take_profit_stage < trade_exit_stage:
+                continue
+
+            partial_take_profit_target = self.get_take_profit_target(
+                dataframe, trade, take_profit_stage
+            )
+            if partial_take_profit_target is None:
+                continue
+            partial_take_profit_price, _ = partial_take_profit_target
+            take_profit_line_annotation: AnnotationType = {
+                "type": "line",
+                "start": max(line_start_date, start_date),
+                "end": end_date,
+                "y_start": partial_take_profit_price,
+                "y_end": partial_take_profit_price,
+                "color": QuickAdapterV3.exit_stages[take_profit_stage],
+                "line_style": "solid",
+                "width": 1,
+                "label": f"Partial Take-Profit Stage {take_profit_stage}",
+                "z_level": 10 + take_profit_stage,
+            }
+            annotations.append(take_profit_line_annotation)
+
+        return annotations
+
+    @staticmethod
+    def _final_take_profit_trail_annotation(
+        final_take_profit_state: Any,
+        line_start_date: datetime.datetime,
+        start_date: datetime.datetime,
+        end_date: datetime.datetime,
+    ) -> list[AnnotationType]:
+        """Build the final take-profit trail line when a measurable boundary exists."""
+        boundary_candle_date = QuickAdapterV3._as_utc_candle_date(
+            final_take_profit_state["boundary_candle_date"]
+        )
+        if boundary_candle_date is None:
+            return []
+        trail_start = max(boundary_candle_date, start_date)
+        if trail_start > end_date:
+            return []
+        final_take_profit_price = QuickAdapterV3._final_take_profit_boundary(
+            final_take_profit_state
+        )
+        return [
+            {
+                "type": "line",
+                "start": trail_start,
+                "end": end_date,
+                "y_start": final_take_profit_price,
+                "y_end": final_take_profit_price,
+                "color": QuickAdapterV3.exit_stages[QuickAdapterV3.final_exit_stage()],
+                "line_style": "solid",
+                "width": 1,
+                "label": "Final Take-Profit Trail (current)",
+                "z_level": 10 + QuickAdapterV3.final_exit_stage(),
+            }
+        ]
 
     def optuna_load_best_params(
         self, pair: str, namespace: OptunaNamespace
