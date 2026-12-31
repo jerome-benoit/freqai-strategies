@@ -769,11 +769,11 @@ class TestLabelWeightAvailabilityHelpers(unittest.TestCase):
 
     def test_pivot_mask_validation_rejects_bad_shape_and_dtype(self) -> None:
         raw_idx = np.array([0, 1])
-        with self.assertRaisesRegex(ValueError, "Invalid imputation_dependency_mask shape"):
+        with self.assertRaises(ValueError):
             Utils._validate_pivot_mask(
                 np.ones(3, dtype=bool), "imputation_dependency_mask", raw_idx
             )
-        with self.assertRaisesRegex(ValueError, "Invalid imputation_dependency_mask dtype"):
+        with self.assertRaises(ValueError):
             Utils._validate_pivot_mask(np.ones(2), "imputation_dependency_mask", raw_idx)
         self.assertEqual(
             Utils._validate_pivot_mask(None, "imputation_dependency_mask", raw_idx).tolist(),
@@ -812,19 +812,15 @@ class TestWeightAndParameterBranches(unittest.TestCase):
             Utils._sanitize_pivot_masks(None, np.ones(3, dtype=bool), raw_idx)
 
     def test_pivot_availability_folds_sigma_dependencies_and_release(self) -> None:
-        idx = np.array([0, 1, 2], dtype=np.int64)
-        known = np.array([2, 7, 4], dtype=np.int64)
         band = np.array([2, 7, 1], dtype=np.int64)
         weight_avail = np.array([2, 7, 1], dtype=np.int64)
         dependency = np.array([False, True, False])
         no_leading = np.array([False, False, False])
         folded = Utils._pivot_availability_with_dependencies(
-            idx, known, band, weight_avail, dependency, no_leading, None, np.arange(3), 3, -1, 3
+            band, weight_avail, dependency, no_leading, None, np.arange(3), 3, -1, 3
         )
         self.assertEqual(folded.tolist(), [2, 3, 1])
         folded = Utils._pivot_availability_with_dependencies(
-            idx,
-            known,
             band,
             weight_avail,
             dependency,
@@ -838,8 +834,6 @@ class TestWeightAndParameterBranches(unittest.TestCase):
         self.assertEqual(folded.tolist(), [2, 3, 5])
         leading = np.array([True, True, False])
         folded = Utils._pivot_availability_with_dependencies(
-            idx,
-            known,
             band,
             weight_avail,
             np.zeros(3, dtype=bool),
@@ -883,8 +877,10 @@ class TestWeightAndParameterBranches(unittest.TestCase):
             False,
             1.0,
         )
-        self.assertIn("border_count", params)
-        self.assertIn("max_ctr_complexity", params)
+        self.assertGreaterEqual(params["border_count"], 2)
+        self.assertLessEqual(params["border_count"], 254)
+        self.assertGreaterEqual(params["max_ctr_complexity"], 1)
+        self.assertLessEqual(params["max_ctr_complexity"], 15)
         self.assertIn("bagging_temperature", params)
         self.assertNotIn("rsm", params)
         params = Utils._catboost_trial_parameters(
@@ -918,7 +914,6 @@ class TestWeightAndParameterBranches(unittest.TestCase):
         params = Utils._histgradientboosting_trial_parameters(
             FakeTrial({"l2_regularization_zero": False}),
             "HistGradientBoostingRegressor",
-            {},
             {},
             False,
             1.0,

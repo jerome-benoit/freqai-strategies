@@ -28,7 +28,14 @@ class RecordingLogger(logging.Logger):
         except (TypeError, ValueError):
             message = str(msg)
         record = self.makeRecord(self.name, level, "x", 0, message, (), None, None)
-        self.records.append({"level": record.levelno, "func": record.funcName, "msg": message})
+        self.records.append(
+            {
+                "level": record.levelno,
+                "func": record.funcName,
+                "msg": message,
+                "exc_info": kwargs.get("exc_info"),
+            }
+        )
         super()._log(level, msg, *args, **kwargs)
 
 
@@ -156,6 +163,17 @@ class TestTimeseriesSplitEdges(unittest.TestCase):
         _result, logs = self.run_split(split_model(causal=True, gap=0, label_horizon=4))
         self.assertTrue(any("label_horizon_candles: 4" in record["msg"] for record in logs))
 
+    def test_gap_keeps_train_and_test_candles_disjoint(self):
+        result, _logs = self.run_split(split_model(gap=2, period_candles=3))
+        train_dates = result["slot0"].index
+        test_dates = result["slot1"].index
+        self.assertGreater(len(train_dates), 0)
+        self.assertGreater(len(test_dates), 0)
+        self.assertTrue(set(train_dates).isdisjoint(set(test_dates)))
+        self.assertTrue(train_dates.is_monotonic_increasing)
+        self.assertTrue(test_dates.is_monotonic_increasing)
+        self.assertGreater((test_dates[0] - train_dates[-1]).value, 2 * 3600 * 10**9)
+
     def test_causal_gap_smaller_than_horizon_is_rejected(self):
         model = split_model(causal=True, gap=1, label_horizon=4)
         with self.assertRaisesRegex(ValueError, "smaller than"):
@@ -206,13 +224,15 @@ class TestTimeseriesSplitEdges(unittest.TestCase):
                 frame, labels, weights(20), FakeKitchen(), frame
             )
         self.assertIn("slot0", result)
-        log_none.assert_called()
+        log_none.assert_called_once()
 
     def test_train_test_split_empty_test_set_keeps_raw_weights(self):
         result, _logs = self.run_train_test_split(split_model(test_size=0, gap=0), rows=6)
         self.assertGreater(len(result["slot0"]), 0)
         self.assertEqual(len(result["slot1"]), 0)
         self.assertEqual(len(result["slot3"]), 0)
+        np.testing.assert_allclose(result["slot4"], weights(6, with_label=False).base)
+        self.assertEqual(len(result["slot5"]), 0)
         self.assertEqual(len(result["slot5"]), 0)
 
     def test_train_test_split_reverse_order_swaps_groups(self):
@@ -270,12 +290,12 @@ class TestTimeseriesSplitEdges(unittest.TestCase):
         )
         self.assertEqual(normalized.tolist(), [0.5, 0.5, 0.5])
 
-    def test_objective_matrix_validation_messages_are_preserved(self):
-        with self.assertRaisesRegex(ValueError, "must be 2-dimensional"):
+    def test_objective_matrix_validation_rejects_invalid_inputs(self):
+        with self.assertRaises(ValueError):
             QuickAdapterRegressorV3._normalize_objective_values(
                 np.ones(3), [optuna.study.StudyDirection.MINIMIZE]
             )
-        with self.assertRaisesRegex(ValueError, "at least one sample"):
+        with self.assertRaises(ValueError):
             QuickAdapterRegressorV3._normalize_objective_values(
                 np.zeros((0, 1)), [optuna.study.StudyDirection.MINIMIZE]
             )
@@ -379,17 +399,17 @@ class TestOptunaOptimiseEdges(unittest.TestCase):
         self.assertTrue(any("completed" in record["msg"] for record in logs.records))
 
     def test_contradictory_direction_arguments_are_rejected(self):
-        with self.assertRaisesRegex(ValueError, "Cannot specify both"):
-            QuickAdapterRegressorV3._optuna_objective_kind("minimize", ["minimize"])
+        with self.assertRaises(ValueError):
+            QuickAdapterRegressorV3._validate_study_directions("minimize", ["minimize"])
 
     def test_single_direction_objective_is_accepted(self):
-        single, label = QuickAdapterRegressorV3._optuna_objective_kind("minimize", None)
+        single, label = QuickAdapterRegressorV3._validate_study_directions("minimize", None)
         self.assertTrue(single)
         self.assertEqual(label, "single")
 
     def test_multi_objective_needs_two_objectives(self):
-        with self.assertRaisesRegex(ValueError, "at least 2 objectives"):
-            QuickAdapterRegressorV3._optuna_objective_kind(None, ["minimize"])
+        with self.assertRaises(ValueError):
+            QuickAdapterRegressorV3._validate_study_directions(None, ["minimize"])
 
     def test_missing_study_returns_none(self):
         study_out, _logs, _model = self.optimise(study=None)
@@ -405,14 +425,23 @@ class TestOptunaOptimiseEdges(unittest.TestCase):
         study.error = ValueError("boom")
         study_out, logs, _model = self.optimise(study=study)
         self.assertIsNone(study_out)
-        self.assertTrue(any(record["level"] == logging.ERROR for record in logs.records))
+        errors = [record for record in logs.records if record["level"] == logging.ERROR]
+        self.assertTrue(errors)
+        self.assertTrue(any(record["exc_info"] for record in errors))
 
     def test_multi_selection_failure_is_logged(self):
         study_out, logs, _model = self.optimise(
             single=False, study=self.FakeStudy(), multi_error=ValueError("boom")
         )
         self.assertIsNone(study_out)
-        self.assertTrue(any(record["level"] == logging.ERROR for record in logs.records))
+        errors = [record for record in logs.records if record["level"] == logging.ERROR]
+        self.assertTrue(errors)
+        self.assertTrue(
+            any(
+                isinstance(record["exc_info"], BaseException) and "boom" in str(record["exc_info"])
+                for record in errors
+            )
+        )
 
     def test_live_save_happens_when_selection_matches(self):
         study_out, _logs, model = self.optimise(

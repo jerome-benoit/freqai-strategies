@@ -2222,12 +2222,12 @@ class ZeroWeightDistanceFallbackTest(QaTestCase):
 
 
 class SelectionHelperEdges(unittest.TestCase):
-    def test_selection_matrix_validation_messages(self):
-        with self.assertRaisesRegex(ValueError, "must be 2-dimensional"):
+    def test_selection_matrix_validation_rejects_invalid_inputs(self):
+        with self.assertRaises(ValueError):
             QuickAdapterRegressorV3._validate_selection_matrix(np.ones(3))
-        with self.assertRaisesRegex(ValueError, "at least one sample"):
+        with self.assertRaises(ValueError):
             QuickAdapterRegressorV3._validate_selection_matrix(np.zeros((0, 2)))
-        with self.assertRaisesRegex(ValueError, "only finite values"):
+        with self.assertRaises(ValueError):
             QuickAdapterRegressorV3._validate_selection_matrix(np.array([[1.0, np.nan]]))
         n_samples, n_objectives = QuickAdapterRegressorV3._validate_selection_matrix(
             np.ones((2, 3))

@@ -2616,7 +2616,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                 return False
             cached = current.get_backtesting_prediction()
             prediction = windows[self.training_timerange.stopts]
-            return self._backtest_cached_matches_window(cached, prediction, windows, dates)
+            return self._backtest_cached_matches_window(cached, prediction, dates)
 
         @wraps(append)
         def appended(
@@ -2724,7 +2724,6 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         self,
         cached: pd.DataFrame,
         prediction: Any,
-        windows: dict,
         dates: pd.Series,
     ) -> bool:
         """Check a cached backtest prediction against the expected window."""
@@ -4641,7 +4640,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
 
         decision_time = self._calibration_decision_time(dk, pair, history)
         current_holdout_rmse = QuickAdapterRegressorV3._live_holdout_rmse(
-            self, dk, pair, history, decision_time
+            self, pair, history, decision_time
         )
         dk.data["extra_returns_per_train"]["holdout_rmse"] = (
             QuickAdapterRegressorV3._coerce_holdout_rmse(current_holdout_rmse)
@@ -4793,7 +4792,6 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
     @staticmethod
     def _live_holdout_rmse(
         model: "QuickAdapterRegressorV3",
-        dk: FreqaiDataKitchen,
         pair: str,
         history: pd.DataFrame,
         decision_time: Any,
@@ -6186,21 +6184,6 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
 
         return QuickAdapterRegressorV3._select_best_trial_by_distance(best_trials, trial_distances)
 
-    @staticmethod
-    def _optuna_objective_kind(
-        direction: optuna.study.StudyDirection | None,
-        directions: list[optuna.study.StudyDirection] | None,
-    ) -> tuple[bool, str]:
-        """Resolve the objective mode, rejecting contradictory arguments."""
-        if direction is not None and directions is not None:
-            raise ValueError(
-                "Cannot specify both 'direction' and 'directions'. Use one or the other"
-            )
-        is_study_single_objective = direction is not None and directions is None
-        if not is_study_single_objective and isinstance(directions, list) and len(directions) < 2:
-            raise ValueError("Multi-objective study must have at least 2 objectives specified")
-        return is_study_single_objective, "single" if is_study_single_objective else "multi"
-
     def _optuna_single_objective_results(
         self, pair: str, namespace: OptunaNamespace, study: optuna.study.Study
     ) -> dict[str, Any] | None:
@@ -6244,7 +6227,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         )
 
     def _optuna_selection_is_persistable(
-        self, pair: str, namespace: OptunaNamespace, study: optuna.study.Study
+        self, namespace: OptunaNamespace, study: optuna.study.Study
     ) -> bool:
         """True when the persisted study selection schema can be reused."""
         if namespace != _OPTUNA_NAMESPACES.label:
@@ -6259,8 +6242,10 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         direction: optuna.study.StudyDirection | None = None,
         directions: list[optuna.study.StudyDirection] | None = None,
     ) -> optuna.study.Study | None:
-        is_study_single_objective, objective_type = QuickAdapterRegressorV3._optuna_objective_kind(
-            direction, directions
+        is_study_single_objective, objective_type = (
+            QuickAdapterRegressorV3._validate_study_directions(
+                direction, directions, allow_none=True
+            )
         )
         study = self.optuna_create_study(
             pair=pair,
@@ -6323,7 +6308,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                 f"[{pair}] Optuna {namespace} {objective_type} objective hyperopt best params found has invalid optimization target value(s)"
             )
         if self.live:
-            if not self._optuna_selection_is_persistable(pair, namespace, study):
+            if not self._optuna_selection_is_persistable(namespace, study):
                 logger.warning(
                     f"[{pair}] Optuna {namespace} best params not persisted: "
                     "the preserved study selection schema is incompatible"
@@ -6556,17 +6541,23 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
     def _validate_study_directions(
         direction: optuna.study.StudyDirection | None,
         directions: list[optuna.study.StudyDirection] | None,
-    ) -> bool:
-        """Return whether a single-objective study was requested."""
+        *,
+        allow_none: bool = False,
+    ) -> tuple[bool, str]:
+        """Return the objective mode, rejecting contradictory or empty arguments."""
         if direction is not None and directions is not None:
             raise ValueError(
                 "Cannot specify both 'direction' and 'directions'. Use one or the other"
             )
-        if direction is not None:
-            return True
-        if directions is None or len(directions) < 2:
+        if direction is None and directions is None:
+            if allow_none:
+                return False, "multi"
             raise ValueError("Multi-objective study must have at least 2 objectives specified")
-        return False
+        if direction is not None:
+            return True, "single"
+        if len(directions) < 2:
+            raise ValueError("Multi-objective study must have at least 2 objectives specified")
+        return False, "multi"
 
     @staticmethod
     def _optuna_study_setup(
@@ -6666,7 +6657,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         direction: optuna.study.StudyDirection | None = None,
         directions: list[optuna.study.StudyDirection] | None = None,
     ) -> optuna.study.Study | None:
-        is_study_single_objective = QuickAdapterRegressorV3._validate_study_directions(
+        is_study_single_objective, _ = QuickAdapterRegressorV3._validate_study_directions(
             direction, directions
         )
 

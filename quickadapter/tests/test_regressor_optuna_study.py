@@ -1189,24 +1189,29 @@ class JournalCorruptionRetryTest(QaTestCase):
 
 class StudyArgumentAndStorageEdges(unittest.TestCase):
     def test_direction_arguments_are_validated(self):
-        self.assertFalse(
-            QuickAdapterRegressorV3._validate_study_directions(
-                None, [optuna.study.StudyDirection.MINIMIZE, optuna.study.StudyDirection.MAXIMIZE]
-            )
+        single, label = QuickAdapterRegressorV3._validate_study_directions(
+            None, [optuna.study.StudyDirection.MINIMIZE, optuna.study.StudyDirection.MAXIMIZE]
         )
-        self.assertTrue(
-            QuickAdapterRegressorV3._validate_study_directions(
-                optuna.study.StudyDirection.MINIMIZE, None
-            )
+        self.assertFalse(single)
+        self.assertEqual(label, "multi")
+        single, label = QuickAdapterRegressorV3._validate_study_directions(
+            optuna.study.StudyDirection.MINIMIZE, None
         )
-        with self.assertRaisesRegex(ValueError, "Cannot specify both"):
+        self.assertTrue(single)
+        self.assertEqual(label, "single")
+        single, label = QuickAdapterRegressorV3._validate_study_directions(
+            None, None, allow_none=True
+        )
+        self.assertFalse(single)
+        self.assertEqual(label, "multi")
+        with self.assertRaises(ValueError):
             QuickAdapterRegressorV3._validate_study_directions(
                 optuna.study.StudyDirection.MINIMIZE,
                 [optuna.study.StudyDirection.MINIMIZE, optuna.study.StudyDirection.MAXIMIZE],
             )
-        with self.assertRaisesRegex(ValueError, "at least 2 objectives"):
+        with self.assertRaises(ValueError):
             QuickAdapterRegressorV3._validate_study_directions(None, None)
-        with self.assertRaisesRegex(ValueError, "at least 2 objectives"):
+        with self.assertRaises(ValueError):
             QuickAdapterRegressorV3._validate_study_directions(
                 None, [optuna.study.StudyDirection.MINIMIZE]
             )

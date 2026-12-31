@@ -357,3 +357,32 @@ class ReversalConfirmationTest(QaTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReversalInputValidationTest(unittest.TestCase):
+    def test_negative_lookback_is_rejected(self):
+        self.assertIsNone(
+            QuickAdapterV3._reversal_validated_inputs(
+                frame([1.0, 2.0]), LONG, ENTRY, 2.0, -1, 0.1, 0.5
+            )
+        )
+
+    def test_zero_lookback_is_accepted(self):
+        self.assertEqual(
+            QuickAdapterV3._reversal_validated_inputs(
+                frame([1.0, 2.0]), LONG, ENTRY, 2.0, 0, 0.1, 0.5
+            ),
+            (LONG, 0),
+        )
+
+    def test_non_finite_rate_is_rejected(self):
+        self.assertIsNone(
+            QuickAdapterV3._reversal_validated_inputs(
+                frame([1.0, 2.0]), LONG, ENTRY, NAN, 0, 0.1, 0.5
+            )
+        )
+
+    def test_empty_frame_is_rejected(self):
+        self.assertIsNone(
+            QuickAdapterV3._reversal_validated_inputs(pd.DataFrame(), LONG, ENTRY, 2.0, 0, 0.1, 0.5)
+        )
