@@ -490,6 +490,7 @@ class RuntimeSizingTest(QaTestCase):
         for name in (
             "get_contract_size",
             "_contracts_to_amount",
+            "_get_min_order_cost",
             "_get_stake_amount_limit",
             "_get_stake_amount_considering_leverage",
             "get_min_pair_stake_amount",
