@@ -64,9 +64,9 @@ class UtilsIndicatorsTest(QaTestCase):
         def beta(value):
             return value * 2
 
-        self.assertEqual(
-            get_callable_sha256(beta), get_callable_sha256(beta)
-        )  # NOSONAR intentional self-comparison: determinism check for the same callable
+        first = get_callable_sha256(beta)
+        second = get_callable_sha256(beta)
+        self.assertEqual(first, second)
         self.assertNotEqual(get_callable_sha256(beta), digest)
 
     def test_different_bytecode_hashes_differently(self):
