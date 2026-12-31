@@ -4561,8 +4561,6 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         return eligible
 
     def fit_live_predictions(self, dk: FreqaiDataKitchen, pair: str) -> None:
-        warmed_up = True
-
         fit_live_predictions_candles = self._fit_live_predictions_candles
 
         if self._optuna_hyperopt:
@@ -4578,24 +4576,82 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
 
         if self.live and pair not in self._session_fitted_pairs:
             self._capture_model_metric(dk, pair)
-        history = _dedupe_historic_predictions_on_date_pred(
-            self.dd.historic_predictions[pair], pair
+
+        history, pred_df, warmed_up = QuickAdapterRegressorV3._live_calibration_history(
+            self, dk, pair, fit_live_predictions_candles
         )
-        calibration_history = self._calibration_history(
-            dk, pair, history, fit_live_predictions_candles
-        )
-        remaining = fit_live_predictions_candles - len(calibration_history)
-        warmed_up = remaining <= 0
         if not warmed_up:
             logger.debug(
                 "[%s] Fit live predictions not warmed up: %s produced observations "
                 "until warmup completion",
                 pair,
-                remaining,
+                fit_live_predictions_candles - len(history),
             )
-        pred_df = calibration_history.tail(fit_live_predictions_candles).reset_index(drop=True)
 
         di_values = pred_df.get("DI_values")
+        QuickAdapterRegressorV3._live_di_metrics(dk, di_values)
+
+        for label_col in dk.label_list:
+            warning = QuickAdapterRegressorV3._live_label_threshold(
+                self,
+                dk,
+                pair,
+                label_col,
+                pred_df,
+                di_values,
+                warmed_up,
+                fit_live_predictions_candles,
+            )
+            if warning is not None:
+                params, outlier_quantile = warning
+                logger.warning(
+                    "[%s] DI_values Weibull cutoff is invalid "
+                    "(params=%r, quantile=%r); using fallback %r",
+                    pair,
+                    params,
+                    outlier_quantile,
+                    QuickAdapterRegressorV3._DI_CUTOFF_DEFAULT,
+                )
+
+        QuickAdapterRegressorV3._live_label_moments(self, dk, pair, pred_df, warmed_up)
+
+        label_params = self.get_optuna_params(pair, _OPTUNA_NAMESPACES.label)
+        dk.data["extra_returns_per_train"]["label_period_candles"] = label_params.get(
+            "label_period_candles"
+        )
+        dk.data["extra_returns_per_train"]["label_natr_multiplier"] = label_params.get(
+            "label_natr_multiplier"
+        )
+
+        decision_time = self._calibration_decision_time(dk, pair, history)
+        current_holdout_rmse = QuickAdapterRegressorV3._live_holdout_rmse(
+            self, dk, pair, history, decision_time
+        )
+        dk.data["extra_returns_per_train"]["holdout_rmse"] = (
+            QuickAdapterRegressorV3._coerce_holdout_rmse(current_holdout_rmse)
+        )
+        if self.live:
+            self._ensure_history_schema(dk, pair)
+
+    @staticmethod
+    def _live_calibration_history(
+        model: "QuickAdapterRegressorV3",
+        dk: FreqaiDataKitchen,
+        pair: str,
+        candles: int,
+    ) -> tuple[pd.DataFrame, pd.DataFrame, bool]:
+        """Return calibration history, the prediction window and warmup state."""
+        history = _dedupe_historic_predictions_on_date_pred(
+            model.dd.historic_predictions[pair], pair
+        )
+        calibration_history = model._calibration_history(dk, pair, history, candles)
+        remaining = candles - len(calibration_history)
+        pred_df = calibration_history.tail(candles).reset_index(drop=True)
+        return history, pred_df, remaining <= 0
+
+    @staticmethod
+    def _live_di_metrics(dk: FreqaiDataKitchen, di_values: Any) -> None:
+        """Store the DI value mean/std or their neutral fallback."""
         if di_values is not None:
             dk.data["DI_value_mean"] = di_values.mean()
             dk.data["DI_value_std"] = di_values.std(ddof=1)
@@ -4603,69 +4659,93 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             dk.data["DI_value_mean"] = 0.0
             dk.data["DI_value_std"] = 0.0
 
-        label_prediction = self.label_prediction
-        for label_col in dk.label_list:
-            col_prediction_config = get_label_column_config(
-                label_col, label_prediction["default"], label_prediction["columns"]
-            )
-            method = col_prediction_config.get("method")
-            if method == PREDICTION_METHODS[0]:  # "none"
-                continue
-            elif method == PREDICTION_METHODS[1]:  # "thresholding"
-                if not warmed_up:
-                    min_pred, max_pred = -2.0, 2.0
-                    f = [0.0, 0.0, 0.0]
-                    cutoff = QuickAdapterRegressorV3._DI_CUTOFF_DEFAULT
-                else:
-                    min_pred, max_pred = self.min_max_pred(
-                        label_col,
-                        col_prediction_config,
-                        pred_df,
-                        fit_live_predictions_candles,
-                        self.get_optuna_params(pair, _OPTUNA_NAMESPACES.label).get(
-                            "label_period_candles"
-                        ),
-                    )
-                    di_sample = finite_sample(
-                        [] if di_values is None else pd.to_numeric(di_values, errors="coerce"),
-                        positive_only=True,
-                    )
-                    f = safe_distribution_fit(
-                        di_sample,
-                        sp.stats.weibull_min.fit,
-                        # Intentionally non-ppf-able; the ``weibull_min.ppf``
-                        # downstream returns NaN on degenerate scale and the
-                        # ``np.isfinite(cutoff)`` guard substitutes
-                        # ``_DI_CUTOFF_DEFAULT``.
-                        fallback=(0.0, 0.0, 0.0),
-                        context=f"[{pair}] di_values_weibull_fit",
-                        logger=logger,
-                        min_count=2,
-                        require_variance=True,
-                        floc=0,
-                    )
-                    outlier_quantile = col_prediction_config.get(
-                        "outlier_quantile",
-                        DEFAULTS_LABEL_PREDICTION["outlier_quantile"],
-                    )
-                    cutoff = sp.stats.weibull_min.ppf(outlier_quantile, *f)
-                    if not np.isfinite(cutoff):
-                        logger.warning(
-                            "[%s] DI_values Weibull cutoff is invalid "
-                            "(params=%r, quantile=%r); using fallback %r",
-                            pair,
-                            f,
-                            outlier_quantile,
-                            QuickAdapterRegressorV3._DI_CUTOFF_DEFAULT,
-                        )
-                        cutoff = QuickAdapterRegressorV3._DI_CUTOFF_DEFAULT
-                dk.data["extra_returns_per_train"][f"{label_col}_minima_threshold"] = min_pred
-                dk.data["extra_returns_per_train"][f"{label_col}_maxima_threshold"] = max_pred
-                dk.data["extra_returns_per_train"]["DI_value_param1"] = f[0]
-                dk.data["extra_returns_per_train"]["DI_value_param2"] = f[1]
-                dk.data["extra_returns_per_train"]["DI_value_param3"] = f[2]
-                dk.data["extra_returns_per_train"]["DI_cutoff"] = cutoff
+    def _live_label_threshold(
+        self,
+        dk: FreqaiDataKitchen,
+        pair: str,
+        label_col: str,
+        pred_df: pd.DataFrame,
+        di_values: Any,
+        warmed_up: bool,
+        candles: int,
+    ) -> tuple[Any, Any] | None:
+        """Store one label's thresholds; return invalid-cutoff warning data.
 
+        The caller emits the warning so its record keeps this method's name.
+        """
+        col_prediction_config = get_label_column_config(
+            label_col,
+            self.label_prediction["default"],
+            self.label_prediction["columns"],
+        )
+        method = col_prediction_config.get("method")
+        warning = None
+        if method == PREDICTION_METHODS[0]:  # "none"
+            return None
+        if method != PREDICTION_METHODS[1]:  # "thresholding"
+            return None
+        if not warmed_up:
+            min_pred, max_pred = -2.0, 2.0
+            f = [0.0, 0.0, 0.0]
+            cutoff = QuickAdapterRegressorV3._DI_CUTOFF_DEFAULT
+        else:
+            min_pred, max_pred = self.min_max_pred(
+                label_col,
+                col_prediction_config,
+                pred_df,
+                candles,
+                self.get_optuna_params(pair, _OPTUNA_NAMESPACES.label).get("label_period_candles"),
+            )
+            di_sample = finite_sample(
+                [] if di_values is None else pd.to_numeric(di_values, errors="coerce"),
+                positive_only=True,
+            )
+            f = safe_distribution_fit(
+                di_sample,
+                sp.stats.weibull_min.fit,
+                fallback=(0.0, 0.0, 0.0),
+                context=f"[{pair}] di_values_weibull_fit",
+                logger=logger,
+                min_count=2,
+                require_variance=True,
+                floc=0,
+            )
+            outlier_quantile = col_prediction_config.get(
+                "outlier_quantile",
+                DEFAULTS_LABEL_PREDICTION["outlier_quantile"],
+            )
+            cutoff = sp.stats.weibull_min.ppf(outlier_quantile, *f)
+            if not np.isfinite(cutoff):
+                cutoff = QuickAdapterRegressorV3._DI_CUTOFF_DEFAULT
+                warning = (f, outlier_quantile)
+        dk.data["extra_returns_per_train"][f"{label_col}_minima_threshold"] = min_pred
+        dk.data["extra_returns_per_train"][f"{label_col}_maxima_threshold"] = max_pred
+        dk.data["extra_returns_per_train"]["DI_value_param1"] = f[0]
+        dk.data["extra_returns_per_train"]["DI_value_param2"] = f[1]
+        dk.data["extra_returns_per_train"]["DI_value_param3"] = f[2]
+        dk.data["extra_returns_per_train"]["DI_cutoff"] = cutoff
+        return warning
+
+    @staticmethod
+    def _label_sample_fallback(sample: Any) -> tuple[float, float]:
+        """Neutral or finite mean/std fallback for a label norm fit."""
+        if sample.finite_count == 0:
+            return (0.0, 0.0)
+        sample_mean = float(np.mean(sample.values))
+        sample_std = float(np.std(sample.values, ddof=0))
+        return (
+            sample_mean if np.isfinite(sample_mean) else 0.0,
+            sample_std if np.isfinite(sample_std) else 0.0,
+        )
+
+    def _live_label_moments(
+        self,
+        dk: FreqaiDataKitchen,
+        pair: str,
+        pred_df: pd.DataFrame,
+        warmed_up: bool,
+    ) -> None:
+        """Fit label mean/std pairs, falling back to neutral values when needed."""
         dk.data["labels_mean"], dk.data["labels_std"] = {}, {}
         for label_col in dk.label_list + dk.unique_class_list:
             raw_label = pred_df.get(label_col)
@@ -4679,15 +4759,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                 f = [0.0, 0.0]
             else:
                 sample = finite_sample(pred_label)
-                if sample.finite_count == 0:
-                    fallback = (0.0, 0.0)
-                else:
-                    sample_mean = float(np.mean(sample.values))
-                    sample_std = float(np.std(sample.values, ddof=0))
-                    fallback = (
-                        sample_mean if np.isfinite(sample_mean) else 0.0,
-                        sample_std if np.isfinite(sample_std) else 0.0,
-                    )
+                fallback = QuickAdapterRegressorV3._label_sample_fallback(sample)
                 f = safe_distribution_fit(
                     sample,
                     sp.stats.norm.fit,
@@ -4702,22 +4774,22 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                 f[1],
             )
 
-        dk.data["extra_returns_per_train"]["label_period_candles"] = self.get_optuna_params(
-            pair, _OPTUNA_NAMESPACES.label
-        ).get("label_period_candles")
-        dk.data["extra_returns_per_train"]["label_natr_multiplier"] = self.get_optuna_params(
-            pair,
-            _OPTUNA_NAMESPACES.label,
-        ).get("label_natr_multiplier")
-
-        current_holdout_rmse = self._holdout_rmse.get(pair)
-        decision_time = self._calibration_decision_time(dk, pair, history)
-        if not self.live:
+    @staticmethod
+    def _live_holdout_rmse(
+        model: "QuickAdapterRegressorV3",
+        dk: FreqaiDataKitchen,
+        pair: str,
+        history: pd.DataFrame,
+        decision_time: Any,
+    ) -> Any:
+        """Resolve the current holdout RMSE for live, replay or session-fitted pairs."""
+        current_holdout_rmse = model._holdout_rmse.get(pair)
+        if not model.live:
             # The replay cursor supplies original per-candle metadata in constant time.
-            current_metrics = self._backtest_current_metrics.get(pair, {})
+            current_metrics = model._backtest_current_metrics.get(pair, {})
             current_holdout_rmse = current_metrics.get("holdout_rmse", np.inf)
-        elif pair not in self._session_fitted_pairs:
-            current_holdout_rmse = self._loaded_holdout_rmse.get(pair)
+        elif pair not in model._session_fitted_pairs:
+            current_holdout_rmse = model._loaded_holdout_rmse.get(pair)
             if (
                 current_holdout_rmse is None
                 and decision_time is not None
@@ -4730,11 +4802,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                 holdout_values = history.loc[produced, "holdout_rmse"]
                 if not holdout_values.empty:
                     current_holdout_rmse = holdout_values.iloc[-1]
-        dk.data["extra_returns_per_train"]["holdout_rmse"] = (
-            QuickAdapterRegressorV3._coerce_holdout_rmse(current_holdout_rmse)
-        )
-        if self.live:
-            self._ensure_history_schema(dk, pair)
+        return current_holdout_rmse
 
     def _label_hpo_dataframe_as_of_prediction_time(
         self,
