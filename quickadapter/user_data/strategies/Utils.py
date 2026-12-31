@@ -3759,8 +3759,6 @@ def _leading_stable_release(
 
 
 def _pivot_availability_with_dependencies(
-    idx: NDArray[np.int64],
-    known_at_positions: NDArray[np.int64],
     band_weight_availability: NDArray[np.int64],
     weight_availability: NDArray[np.int64],
     dependency_mask: NDArray[np.bool_],
@@ -3912,8 +3910,6 @@ def compute_label_weight_known_at_lookahead(
                 n,
             )
         avail_pivot = _pivot_availability_with_dependencies(
-            idx,
-            known_at_positions,
             band_weight_availability,
             weight_availability,
             dependency_mask,
@@ -6380,7 +6376,6 @@ def _xgboost_trial_parameters(
     trial: optuna.trial.Trial,
     regressor: Regressor,
     model_training_best_parameters: dict[str, Any],
-    model_training_parameters: dict[str, Any],
     space_reduction: bool,
     space_fraction: float,
 ) -> dict[str, Any]:
@@ -6507,9 +6502,7 @@ def _xgboost_trial_parameters(
 
 def _lightgbm_trial_parameters(
     trial: optuna.trial.Trial,
-    regressor: Regressor,
     model_training_best_parameters: dict[str, Any],
-    model_training_parameters: dict[str, Any],
     space_reduction: bool,
     space_fraction: float,
 ) -> dict[str, Any]:
@@ -6625,7 +6618,6 @@ def _histgradientboosting_trial_parameters(
     trial: optuna.trial.Trial,
     regressor: Regressor,
     model_training_best_parameters: dict[str, Any],
-    model_training_parameters: dict[str, Any],
     space_reduction: bool,
     space_fraction: float,
 ) -> dict[str, Any]:
@@ -6740,9 +6732,7 @@ def _histgradientboosting_trial_parameters(
 
 def _ngboost_trial_parameters(
     trial: optuna.trial.Trial,
-    regressor: Regressor,
     model_training_best_parameters: dict[str, Any],
-    model_training_parameters: dict[str, Any],
     space_reduction: bool,
     space_fraction: float,
 ) -> dict[str, Any]:
@@ -7009,16 +6999,13 @@ def get_optuna_study_model_parameters(
             trial,
             regressor,
             model_training_best_parameters,
-            model_training_parameters,
             space_reduction,
             space_fraction,
         )
     elif regressor == _REGRESSOR_SPECS.lightgbm.name:
         return _lightgbm_trial_parameters(
             trial,
-            regressor,
             model_training_best_parameters,
-            model_training_parameters,
             space_reduction,
             space_fraction,
         )
@@ -7027,16 +7014,13 @@ def get_optuna_study_model_parameters(
             trial,
             regressor,
             model_training_best_parameters,
-            model_training_parameters,
             space_reduction,
             space_fraction,
         )
     elif regressor == _REGRESSOR_SPECS.ngboost.name:
         return _ngboost_trial_parameters(
             trial,
-            regressor,
             model_training_best_parameters,
-            model_training_parameters,
             space_reduction,
             space_fraction,
         )

@@ -2735,6 +2735,8 @@ class QuickAdapterV3(IStrategy):
         """Return the trade direction and clamped lookback, or None when invalid."""
         if df.empty:
             return None
+        if lookback_period_candles < 0:
+            return None
         if side not in QuickAdapterV3._TRADE_DIRECTIONS_SET:
             return None
         if order not in QuickAdapterV3._ORDER_TYPES_SET:
