@@ -8,6 +8,7 @@ from unittest import mock
 import numpy as np
 import optuna
 import pandas as pd
+from qa_support import QaTestCase
 
 import quickadapter.user_data.freqaimodels.QuickAdapterRegressorV3 as MODULE
 from quickadapter.user_data.freqaimodels.QuickAdapterRegressorV3 import (
@@ -104,7 +105,7 @@ def split_data(rows=20):
     return frame, labels
 
 
-class TestTimeseriesSplitEdges(unittest.TestCase):
+class TestTimeseriesSplitEdges(QaTestCase):
     def run_split(self, model, rows=20, with_label=True, unfiltered=None):
         frame, labels = split_data(rows)
         logger = RecordingLogger("split")
@@ -208,10 +209,13 @@ class TestTimeseriesSplitEdges(unittest.TestCase):
         model = split_model(causal=True, gap=0, label_horizon=2)
         frame, _labels = split_data(rows=20)
         unfiltered = frame.copy()
-        unfiltered["candle_date"] = pd.to_datetime(unfiltered.index)
+        lookahead_col = MODULE.label_known_at_lookahead_column_name(MODULE.LABEL_COLUMNS[0])
+        unfiltered[lookahead_col] = 4
         result, _logs = self.run_split(model, unfiltered=unfiltered)
         self.assertIn("slot0", result)
-        self.assertLessEqual(len(result["slot0"]), 20)
+        first_test_position = unfiltered.index.get_loc(result["slot1"].index[0])
+        expected = unfiltered.index[: first_test_position - 4]
+        self.assertEqual(list(result["slot0"].index), list(expected))
 
     def test_causal_without_lookahead_logs_once(self):
         model = split_model(causal=True, gap=0, label_horizon=2)
@@ -232,7 +236,6 @@ class TestTimeseriesSplitEdges(unittest.TestCase):
         self.assertEqual(len(result["slot1"]), 0)
         self.assertEqual(len(result["slot3"]), 0)
         np.testing.assert_allclose(result["slot4"], weights(6, with_label=False).base)
-        self.assertEqual(len(result["slot5"]), 0)
         self.assertEqual(len(result["slot5"]), 0)
 
     def test_train_test_split_reverse_order_swaps_groups(self):

@@ -64,10 +64,13 @@ class UtilsIndicatorsTest(QaTestCase):
         def beta(value):
             return value * 2
 
+        def beta_copy(value):
+            return value * 2
+
         first = get_callable_sha256(beta)
-        second = get_callable_sha256(beta)
+        second = get_callable_sha256(beta_copy)
         self.assertEqual(first, second)
-        self.assertNotEqual(get_callable_sha256(beta), digest)
+        self.assertNotEqual(first, digest)
 
     def test_different_bytecode_hashes_differently(self):
         # Same-shaped but structurally different bodies: arity and the constant/opcode

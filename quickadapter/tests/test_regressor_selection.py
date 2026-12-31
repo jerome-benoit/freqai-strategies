@@ -2219,6 +2219,18 @@ class ZeroWeightDistanceFallbackTest(QaTestCase):
         self.assertEqual(distances.shape, (4,))
         self.assertTrue(np.all(np.isfinite(distances)))
         np.testing.assert_allclose(distances, expected, rtol=1e-12, atol=1e-12)
+        # Non-uniform weights must change the result: ignoring weights or
+        # returning constants would make every weighting identical.
+        with temporary_directory() as temp:
+            weighted_model = QuickAdapterRegressorV3(config=model_config(temp))
+            weighted_model.ft_params["label_weights"] = [1.0, 2.0, 1.0]
+            weighted = weighted_model._calculate_distances(
+                matrix,
+                "compromise_programming",
+                objective_indices=np.array([0, 1]),
+                original_n_objectives=3,
+            )
+        self.assertFalse(np.allclose(weighted, expected, rtol=1e-12, atol=1e-12))
 
 
 class SelectionHelperEdges(unittest.TestCase):
@@ -2249,29 +2261,36 @@ class SelectionHelperEdges(unittest.TestCase):
 
 
 class KMeansFitTest(unittest.TestCase):
+    def assert_pair_clusters(self, matrix, centers, labels):
+        """The two well-separated pairs must form two clusters with mean centers."""
+        self.assertEqual(centers.shape, (2, 2))
+        self.assertEqual(labels.shape, (4,))
+        self.assertEqual(labels[0], labels[2])
+        self.assertEqual(labels[1], labels[3])
+        self.assertNotEqual(labels[0], labels[1])
+        for cluster in (0, 1):
+            rows = matrix[labels == cluster]
+            np.testing.assert_allclose(centers[cluster], rows.mean(axis=0), rtol=1e-6, atol=1e-6)
+
     def test_kmeans_returns_fitted_centers_and_labels(self):
         matrix = np.array([[0.0, 1.0], [1.0, 0.0], [0.1, 1.1], [1.1, 0.1]])
         centers, labels = QuickAdapterRegressorV3._fit_kmeans_clusters(
             matrix, QuickAdapterRegressorV3._CLUSTER_KMEANS, 2
         )
-        self.assertEqual(centers.shape, (2, 2))
-        self.assertEqual(labels.shape, (4,))
-        self.assertTrue(np.all(np.isfinite(centers)))
-        self.assertTrue(np.all(np.isfinite(labels)))
+        self.assert_pair_clusters(matrix, centers, labels)
 
     def test_kmeans2_returns_fitted_centers_and_labels(self):
         matrix = np.array([[0.0, 1.0], [1.0, 0.0], [0.1, 1.1], [1.1, 0.1]])
         centers, labels = QuickAdapterRegressorV3._fit_kmeans_clusters(
             matrix, QuickAdapterRegressorV3._CLUSTER_KMEANS2, 2
         )
-        self.assertEqual(centers.shape, (2, 2))
-        self.assertEqual(labels.shape, (4,))
-        self.assertTrue(np.all(np.isfinite(centers)))
+        self.assert_pair_clusters(matrix, centers, labels)
 
 
 class SelectionHelperBranchTest(unittest.TestCase):
     def test_cluster_center_scores_supports_both_methods(self):
-        centers = np.array([[0.0, 1.0], [1.0, 0.0]])
+        centers = np.array([[0.0, 0.0], [3.0, 4.0], [1.0, 1.0]])
+        permutation = np.array([2, 0, 1])
         for method in (
             QuickAdapterRegressorV3._METHOD_TOPSIS,
             QuickAdapterRegressorV3._METHOD_COMPROMISE_PROGRAMMING,
@@ -2279,8 +2298,13 @@ class SelectionHelperBranchTest(unittest.TestCase):
             scores = QuickAdapterRegressorV3._cluster_center_scores(
                 centers, method, "euclidean", None, None, {}
             )
-            self.assertEqual(scores.shape, (2,))
+            self.assertEqual(scores.shape, (3,))
             self.assertTrue(np.all(np.isfinite(scores)))
+            self.assertFalse(np.allclose(scores, scores[0]))
+            permuted = QuickAdapterRegressorV3._cluster_center_scores(
+                centers[permutation], method, "euclidean", None, None, {}
+            )
+            np.testing.assert_allclose(permuted, scores[permutation], rtol=1e-12, atol=1e-12)
 
     def test_cluster_center_scores_rejects_unknown_method(self):
         with self.assertRaises(ValueError):
@@ -2300,17 +2324,18 @@ class SelectionHelperBranchTest(unittest.TestCase):
 
     def test_aggregation_routes_and_invalid_parameter(self):
         distances = np.array([[0.0, 1.0], [1.0, 0.0]])
-        for aggregation in (
-            QuickAdapterRegressorV3._DENSITY_AGG_POWER_MEAN,
-            QuickAdapterRegressorV3._DENSITY_AGG_QUANTILE,
-            QuickAdapterRegressorV3._DENSITY_AGG_MIN,
-            QuickAdapterRegressorV3._DENSITY_AGG_MAX,
-        ):
-            result = QuickAdapterRegressorV3._aggregate_neighbor_distances(
-                distances, aggregation, None
-            )
-            self.assertEqual(result.shape, (2,))
-            self.assertTrue(np.all(np.isfinite(result)))
+        cases = (
+            (QuickAdapterRegressorV3._DENSITY_AGG_POWER_MEAN, 2.0, np.sqrt(0.5)),
+            (QuickAdapterRegressorV3._DENSITY_AGG_QUANTILE, 0.25, 0.25),
+            (QuickAdapterRegressorV3._DENSITY_AGG_MIN, None, 0.0),
+            (QuickAdapterRegressorV3._DENSITY_AGG_MAX, None, 1.0),
+        )
+        for aggregation, param, expected in cases:
+            with self.subTest(aggregation=aggregation):
+                result = QuickAdapterRegressorV3._aggregate_neighbor_distances(
+                    distances, aggregation, param
+                )
+                np.testing.assert_allclose(result, np.full(2, expected), rtol=1e-12, atol=1e-12)
         with self.assertRaises(ValueError):
             QuickAdapterRegressorV3._aggregate_neighbor_distances(distances, "unknown", None)
         with self.assertRaises(ValueError):

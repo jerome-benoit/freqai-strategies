@@ -140,6 +140,9 @@ privileges and a Cobertura report for the coverage floor:
 
 ```shell
 coverage_dir="$(mktemp -d)"
+# The container user must be able to write the coverage mount.
+ci_uid="$(docker run --rm --entrypoint id freqai-strategies-quickadapter-qa -u)"
+setfacl -m "u:${ci_uid}:rwx" "$coverage_dir"
 docker run --rm \
   --network=none \
   --security-opt=no-new-privileges \

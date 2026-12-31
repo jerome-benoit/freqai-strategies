@@ -1315,13 +1315,13 @@ class TrainingObservationsTest(QaTestCase):
         model_stub = mock.MagicMock()
         model_stub.live = True
         model_stub.MODELCLASS = _ForeignPolicy
-        model_stub._DEPLOYMENT_COORDINATE_MARKER_KEY = "marker"
-        model_stub._DEPLOYMENT_COORDINATE_GENERATION = "generation"
         model_stub.dd.meta_data_dictionary.get.return_value = {
-            METADATA: {"marker": "generation"},
+            METADATA: {
+                ReforceXY._DEPLOYMENT_COORDINATE_MARKER_KEY: (
+                    ReforceXY._DEPLOYMENT_COORDINATE_GENERATION
+                )
+            },
             FEATURE_PIPELINE: mock.sentinel.pipeline,
         }
         with self.assertRaises(ValueError):
-            ReforceXY._load_persisted_artifacts(
-                model_stub, mock.MagicMock(), "BTC/USDC:USDT", {}, object()
-            )
+            ReforceXY._load_persisted_artifacts(model_stub, "BTC/USDC:USDT", {}, object())

@@ -191,14 +191,22 @@ class StepMetricUpdateCountTest(QaTestCase):
     """The snapshot and per-step records must share one finite update count."""
 
     def test_numpy_integer_updates_are_counted(self):
-        records = metrics._training_update_records(SimpleNamespace(n_updates=np.int64(5)))
-        self.assertEqual(records, [("train/n_updates", 5.0)])
+        self.assertEqual(metrics._model_update_count(SimpleNamespace(n_updates=np.int64(5))), 5)
 
     def test_boolean_updates_are_ignored(self):
-        self.assertEqual(metrics._training_update_records(SimpleNamespace(n_updates=True)), [])
+        self.assertIsNone(metrics._model_update_count(SimpleNamespace(n_updates=True)))
 
     def test_huge_integer_updates_are_ignored(self):
-        self.assertEqual(metrics._training_update_records(SimpleNamespace(n_updates=10**400)), [])
+        self.assertIsNone(metrics._model_update_count(SimpleNamespace(n_updates=10**400)))
+
+    def test_fractional_updates_are_not_truncated(self):
+        callback, records = _callback(
+            model=SimpleNamespace(n_updates=2.5, _total_timesteps=100),
+            num_timesteps=90,
+            training_env=_env({}),
+        )
+        _run(callback)
+        self.assertEqual(_values(records)["train/n_updates"], 2.5)
 
     def test_snapshot_and_step_share_the_count(self):
         callback, records = _callback(

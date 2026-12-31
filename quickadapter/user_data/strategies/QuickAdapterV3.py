@@ -2030,6 +2030,7 @@ class QuickAdapterV3(IStrategy):
         )
         return raw_trigger_candle_date, trigger_candle_date
 
+    @staticmethod
     def _normalize_final_take_profit_state(
         state: Any,
         *,
@@ -2636,11 +2637,8 @@ class QuickAdapterV3(IStrategy):
             return None
 
         trade_exit_stage = QuickAdapterV3.get_trade_exit_stage(trade)
-        stopped, stop_reason = QuickAdapterV3._exit_stage_gate(
-            trade, trade_exit_stage, has_valid_candle_date
-        )
-        if stopped:
-            return stop_reason
+        if QuickAdapterV3.is_partial_exit_stage(trade_exit_stage) or not has_valid_candle_date:
+            return None
 
         return self._final_take_profit_exit(
             pair,
@@ -2948,17 +2946,6 @@ class QuickAdapterV3(IStrategy):
             return "maxima_detected_long"
         return None
 
-    @staticmethod
-    def _exit_stage_gate(
-        trade: Trade, trade_exit_stage: int, has_valid_candle_date: bool
-    ) -> tuple[bool, str | None]:
-        """Report whether the exit pipeline must stop before the take-profit logic."""
-        if QuickAdapterV3.is_partial_exit_stage(trade_exit_stage):
-            return True, None
-        if not has_valid_candle_date:
-            return True, None
-        return False, None
-
     def _normalized_final_take_profit_state_for_candle(
         self,
         trade: Trade,
@@ -3197,7 +3184,6 @@ class QuickAdapterV3(IStrategy):
                 annotations.extend(
                     QuickAdapterV3._final_take_profit_trail_annotation(
                         final_take_profit_state,
-                        trade_annotation_line_start_date,
                         start_date,
                         end_date,
                     )
@@ -3267,7 +3253,6 @@ class QuickAdapterV3(IStrategy):
     @staticmethod
     def _final_take_profit_trail_annotation(
         final_take_profit_state: Any,
-        line_start_date: datetime.datetime,
         start_date: datetime.datetime,
         end_date: datetime.datetime,
     ) -> list[AnnotationType]:

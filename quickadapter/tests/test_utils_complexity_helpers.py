@@ -244,49 +244,42 @@ class TestOptunaRangeHelpers(unittest.TestCase):
             )
 
 
-def _suggest_with(
-    regressor: str,
-    best_parameters: dict,
-    space_reduction: bool,
-) -> tuple[dict, bool]:
-    """Suggest one trial's parameters; report whether the trial was pruned."""
-    study = optuna.create_study()
-    trial = study.ask()
-    try:
-        return (
-            Utils.get_optuna_study_model_parameters(
-                trial,
-                regressor,
-                best_parameters,
-                {},
-                space_reduction=space_reduction,
-                space_fraction=0.5,
-            ),
-            False,
-        )
-    except optuna.exceptions.TrialPruned:
-        # Some boosting layouts are legitimately pruned by the study.
-        return {}, True
-    finally:
-        study.tell(trial)
-
-
 class TestOptunaStudyParameters(unittest.TestCase):
     def test_every_regressor_suggests_a_parameter_set(self) -> None:
         for regressor in Utils.REGRESSORS:
             with self.subTest(regressor=regressor):
-                params: dict = {}
-                for _attempt in range(5):
-                    params, _pruned = _suggest_with(regressor, {}, False)
-                    if params:
-                        break
+                params = Utils.get_optuna_study_model_parameters(
+                    FakeTrial(),
+                    regressor,
+                    {},
+                    {},
+                    space_reduction=False,
+                    space_fraction=0.5,
+                )
                 self.assertGreater(len(params), 0)
 
+    def test_pruned_trial_is_propagated(self) -> None:
+        trial = mock.Mock()
+        for suggest in ("suggest_categorical", "suggest_float", "suggest_int"):
+            getattr(trial, suggest).side_effect = optuna.exceptions.TrialPruned()
+        with self.assertRaises(optuna.exceptions.TrialPruned):
+            Utils.get_optuna_study_model_parameters(
+                trial,
+                "xgboost",
+                {},
+                {},
+                space_reduction=False,
+                space_fraction=0.5,
+            )
+
     def test_space_reduction_uses_the_best_parameters(self) -> None:
-        params, _pruned = _suggest_with(
+        params = Utils.get_optuna_study_model_parameters(
+            FakeTrial(),
             "xgboost",
             {"n_estimators": 120, "learning_rate": 0.02, "max_depth": 4},
-            True,
+            {},
+            space_reduction=True,
+            space_fraction=0.5,
         )
         self.assertGreater(len(params), 5)
         self.assertIn("n_estimators", params)
@@ -663,7 +656,9 @@ class TestBestParamsLoadingPaths(unittest.TestCase):
             path.write_text("{not json", encoding="utf-8")
             self.assertIsNone(Utils.optuna_load_best_params(base, "pair", "label"))
             self.assertFalse(path.exists())
-            self.assertTrue(any(path.parent.iterdir()))
+            quarantined = list(path.parent.glob(f"{path.name}.*"))
+            self.assertEqual(len(quarantined), 1)
+            self.assertEqual(quarantined[0].read_text(encoding="utf-8"), "{not json")
 
     def test_decode_error_reraises_when_quarantine_unavailable(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

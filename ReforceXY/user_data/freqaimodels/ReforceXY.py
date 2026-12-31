@@ -298,19 +298,26 @@ def _align_historic_predictions(history: pd.DataFrame, dataframe: pd.DataFrame) 
     return aligned
 
 
-def _resolve_dedup_patch_targets(
-    names: tuple[str, ...],
-) -> tuple[tuple[str, ...], tuple[Any, ...], list[bool], Any | None]:
+def _resolve_dedup_patch_targets() -> tuple[
+    tuple[str, ...], tuple[Any, ...], list[bool], Any | None
+]:
     """Resolve the drawer methods to patch and whether each still needs patching.
 
-    An async drawer method would break the synchronous write path, so the
-    patch refuses it before touching the drawer class.
+    Owns the target names; an async drawer method would break the synchronous
+    write path, so the patch refuses it before touching the drawer class.
     """
-    # Freqtrade 2026.7 has no per-frame disk-repair hook.
+    names = (
+        "set_initial_return_values",
+        "append_model_predictions",
+        "attach_return_values_to_return_dataframe",
+    )
+    originals = [getattr(FreqaiDataDrawer, name) for name in names]
+    # Freqtrade 2026.7 has no per-frame disk-repair hook; reuse the lookup.
     original_repair = getattr(FreqaiDataDrawer, "_repair_historic_predictions", None)
     if original_repair is not None:
         names += ("_repair_historic_predictions",)
-    originals = tuple(getattr(FreqaiDataDrawer, name) for name in names)
+        originals.append(original_repair)
+    originals = tuple(originals)
     pending = []
     for original in originals:
         current = unwrap(
@@ -329,12 +336,7 @@ def _install_date_pred_dedup_patch() -> None:
     align the returned candles after writes. Both model copies of this global
     patch must have identical behavior regardless of import order.
     """
-    names = (
-        "set_initial_return_values",
-        "append_model_predictions",
-        "attach_return_values_to_return_dataframe",
-    )
-    names, originals, pending, original_repair = _resolve_dedup_patch_targets(names)
+    names, originals, pending, original_repair = _resolve_dedup_patch_targets()
     if not any(pending):
         return
     original_set_initial, original_append, original_attach = originals[:3]
@@ -625,10 +627,10 @@ def _is_finite_number(value: Any) -> bool:
 
 def _accumulate_step_infos(
     infos_list: list[Any],
-) -> tuple[dict[str, list[float]], dict[str, dict[Any, int]], int]:
-    """Split rollout info values into numeric accumulators and categorical counts."""
+) -> tuple[dict[str, list[float]], dict[str, set[Any]], int]:
+    """Split rollout info values into numeric accumulators and distinct categories."""
     numeric_acc: dict[str, list[float]] = defaultdict(list)
-    non_numeric_counts: dict[str, dict[Any, int]] = defaultdict(lambda: defaultdict(int))
+    non_numeric_values: dict[str, set[Any]] = defaultdict(set)
     filtered_values = 0
 
     for info_dict in infos_list:
@@ -642,9 +644,9 @@ def _accumulate_step_infos(
             elif _is_number(v):
                 filtered_values += 1
             else:
-                non_numeric_counts[k][v] += 1
+                non_numeric_values[k].add(v)
 
-    return numeric_acc, non_numeric_counts, filtered_values
+    return numeric_acc, non_numeric_values, filtered_values
 
 
 def _aggregate_numeric_step_info(
@@ -682,16 +684,20 @@ def _aggregate_numeric_step_info(
 
 
 def _aggregate_categorical_step_info(
-    non_numeric_counts: dict[str, dict[Any, int]],
+    non_numeric_values: dict[str, set[Any]],
 ) -> dict[str, Any]:
-    """Record rollout modes for non-numeric info values."""
+    """Record distinct non-numeric rollout values, not a statistical mode.
+
+    A single distinct value is reported as-is; disagreement between rollouts
+    is reported as ``"mixed"`` rather than picking a frequency-based mode.
+    """
     aggregated_info: dict[str, Any] = {}
-    for k, counts in non_numeric_counts.items():
-        if not counts:
+    for k, values in non_numeric_values.items():
+        if not values:
             continue
-        if len(counts) == 1:
+        if len(values) == 1:
             with suppress(Exception):
-                aggregated_info[f"{k}_mode"] = next(iter(counts.keys()))
+                aggregated_info[f"{k}_mode"] = next(iter(values))
         else:
             aggregated_info[f"{k}_mode"] = "mixed"
     return aggregated_info
@@ -701,9 +707,9 @@ def _aggregate_step_infos(
     infos_list: list[Any],
 ) -> tuple[dict[str, Any], int, int]:
     """Aggregate rollout infos; return qualified metrics, info count and filtered count."""
-    numeric_acc, non_numeric_counts, filtered_values = _accumulate_step_infos(infos_list)
+    numeric_acc, non_numeric_values, filtered_values = _accumulate_step_infos(infos_list)
     aggregated_info = _aggregate_numeric_step_info(numeric_acc)
-    aggregated_info.update(_aggregate_categorical_step_info(non_numeric_counts))
+    aggregated_info.update(_aggregate_categorical_step_info(non_numeric_values))
     qualified = {f"info/{key}": value for key, value in aggregated_info.items()}
     return qualified, len(infos_list), filtered_values
 
@@ -711,39 +717,30 @@ def _aggregate_step_infos(
 def _aggregate_tensorboard_metrics(
     tensorboard_metrics_list: Any,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, int]]]:
-    """Sum finite tensorboard metrics per category and count their contributions."""
-    per_category: dict[str, list[tuple[str, Any]]] = defaultdict(list)
+    """Stream each environment's metrics into per-category sums and counts.
+
+    The first non-finite value is kept until a finite contribution arrives;
+    later non-finite values never erase it.
+    """
+    aggregated_tensorboard_metrics: dict[str, dict[str, Any]] = defaultdict(dict)
+    aggregated_tensorboard_metric_counts: dict[str, dict[str, int]] = defaultdict(dict)
     for env_metrics in tensorboard_metrics_list or []:
         if not isinstance(env_metrics, dict):
             continue
         for category, metrics in env_metrics.items():
-            if isinstance(metrics, dict):
-                per_category[category].extend(metrics.items())
-
-    aggregated_tensorboard_metrics: dict[str, dict[str, Any]] = {}
-    aggregated_tensorboard_metric_counts: dict[str, dict[str, int]] = {}
-    for category, items in per_category.items():
-        aggregated_tensorboard_metrics[category], aggregated_tensorboard_metric_counts[category] = (
-            _sum_tensorboard_items(items)
-        )
-    return aggregated_tensorboard_metrics, aggregated_tensorboard_metric_counts
-
-
-def _sum_tensorboard_items(
-    items: list[tuple[str, Any]],
-) -> tuple[dict[str, Any], dict[str, int]]:
-    """Total every metric of one category and count the finite contributions."""
-    totals: dict[str, Any] = {}
-    counts: dict[str, int] = {}
-    for metric, value in items:
-        total, count = _sum_tensorboard_metric(totals.get(metric, 0.0), value)
-        if count == 0:
-            if counts.get(metric, 0) == 0:
-                totals[metric] = value
-            continue
-        totals[metric] = total
-        counts[metric] = counts.get(metric, 0) + count
-    return totals, counts
+            if not isinstance(metrics, dict):
+                continue
+            category_totals = aggregated_tensorboard_metrics[category]
+            category_counts = aggregated_tensorboard_metric_counts[category]
+            for metric, value in metrics.items():
+                total, count = _sum_tensorboard_metric(category_totals.get(metric, 0.0), value)
+                if count == 0:
+                    if category_counts.get(metric, 0) == 0:
+                        category_totals[metric] = value
+                    continue
+                category_totals[metric] = total
+                category_counts[metric] = category_counts.get(metric, 0) + count
+    return dict(aggregated_tensorboard_metrics), dict(aggregated_tensorboard_metric_counts)
 
 
 def _sum_tensorboard_metric(current: Any, value: Any) -> tuple[Any, int]:
@@ -815,12 +812,6 @@ def _model_update_count(model: Any) -> int | float | None:
         return n_updates
     except Exception:
         return None
-
-
-def _training_update_records(model: Any) -> list[tuple[str, float]]:
-    """Collect the model update count record when it is available."""
-    n_updates = _model_update_count(model)
-    return [] if n_updates is None else [("train/n_updates", float(n_updates))]
 
 
 def _training_progress(num_timesteps: int, total_timesteps: int | None) -> tuple[float, float]:
@@ -1696,6 +1687,21 @@ class ReforceXY(BaseReinforcementLearningModel):
                 model_params.pop("subsample_steps", None)
 
     @staticmethod
+    def _resolve_net_arch_preset(
+        model_type: str, net_arch: str, default: Any
+    ) -> list[int] | dict[str, list[int]]:
+        """Resolve a preset name, warning and returning the default when invalid."""
+        if net_arch in ReforceXY._NET_ARCH_SIZES:
+            return get_net_arch(model_type, cast("NetArchSize", net_arch))
+        logger.warning(
+            "Config [global]: net_arch=%r invalid; defaulting to %r. Valid: %s",
+            net_arch,
+            default,
+            ", ".join(ReforceXY._NET_ARCH_SIZES),
+        )
+        return default
+
+    @staticmethod
     def _resolve_ppo_net_arch(
         model_type: str,
         net_arch: list[int] | dict[str, list[int]] | NetArchSize,
@@ -1703,15 +1709,9 @@ class ReforceXY(BaseReinforcementLearningModel):
     ) -> list[int] | dict[str, list[int]]:
         """Resolve the PPO pi/vf network architecture, warning and defaulting on invalid input."""
         if isinstance(net_arch, str):
-            if net_arch in ReforceXY._NET_ARCH_SIZES:
-                return get_net_arch(model_type, cast("NetArchSize", net_arch))
-            logger.warning(
-                "Config [global]: net_arch=%r invalid; defaulting to %r. Valid: %s",
-                net_arch,
-                {"pi": default_net_arch, "vf": default_net_arch},
-                ", ".join(ReforceXY._NET_ARCH_SIZES),
+            return ReforceXY._resolve_net_arch_preset(
+                model_type, net_arch, {"pi": default_net_arch, "vf": default_net_arch}
             )
-            return {"pi": default_net_arch, "vf": default_net_arch}
         if isinstance(net_arch, list):
             return {"pi": net_arch, "vf": net_arch}
         if isinstance(net_arch, dict):
@@ -1737,15 +1737,7 @@ class ReforceXY(BaseReinforcementLearningModel):
     ) -> list[int] | dict[str, list[int]]:
         """Resolve a flat network architecture, warning and defaulting on invalid input."""
         if isinstance(net_arch, str):
-            if net_arch in ReforceXY._NET_ARCH_SIZES:
-                return get_net_arch(model_type, cast("NetArchSize", net_arch))
-            logger.warning(
-                "Config [global]: net_arch=%r invalid; defaulting to %r. Valid: %s",
-                net_arch,
-                default_net_arch,
-                ", ".join(ReforceXY._NET_ARCH_SIZES),
-            )
-            return default_net_arch
+            return ReforceXY._resolve_net_arch_preset(model_type, net_arch, default_net_arch)
         if isinstance(net_arch, list):
             return net_arch
         logger.warning(
@@ -1931,14 +1923,14 @@ class ReforceXY(BaseReinforcementLearningModel):
             callbacks.append(self.optuna_eval_callback)
         return callbacks
 
-    def _deployment_artifact_not_before_cutoff(
+    def _deployment_artifact_covers_cutoff(
         self, previous: Any, as_of_ts: int | None, pair: str
     ) -> bool:
-        """True when the persisted artifact cannot be bounded to the evaluation window cutoff."""
+        """True when the persisted metadata proves the artifact covers the cutoff."""
         # The drawer timestamp may advance without saving a new policy.
         # Bound the actual artifact before loading policy, pipeline or replay.
         name, separator, timestamp = previous.get("model_filename", "").rpartition("_")
-        return (
+        return not (
             as_of_ts is None
             or not previous.get("trained_timestamp")
             or not separator
@@ -1949,7 +1941,6 @@ class ReforceXY(BaseReinforcementLearningModel):
 
     def _load_persisted_artifacts(
         self,
-        dk: FreqaiDataKitchen,
         pair: str,
         previous: Any,
         model: Any,
@@ -1961,16 +1952,13 @@ class ReforceXY(BaseReinforcementLearningModel):
         prefix: Path | None = None
         if model is None or metadata is None or feature_pipeline is None:
             # The current kitchen points to the new window, not deployed files.
-            previous_dk = copy.copy(dk)
-            previous_dk.data_path = Path(previous["data_path"])
-            previous_dk.model_filename = previous["model_filename"]
-            prefix = previous_dk.data_path / previous_dk.model_filename
+            prefix = Path(previous["data_path"]) / previous["model_filename"]
             if metadata is None:
                 with Path(f"{prefix}_{METADATA}.json").open("r") as fp:
                     metadata = rapidjson.load(fp, number_mode=METADATA_NUMBER_MODE)
         if (
-            metadata.get(self._DEPLOYMENT_COORDINATE_MARKER_KEY)
-            != self._DEPLOYMENT_COORDINATE_GENERATION
+            metadata.get(ReforceXY._DEPLOYMENT_COORDINATE_MARKER_KEY)
+            != ReforceXY._DEPLOYMENT_COORDINATE_GENERATION
         ):
             raise ValueError(
                 "persisted deployment coordinate/reward generation is missing or incompatible"
@@ -2027,11 +2015,11 @@ class ReforceXY(BaseReinforcementLearningModel):
         previous = self.dd.pair_dict.get(pair, {})
         if model is None and not previous.get("model_filename"):
             return None
-        if not self.live and self._deployment_artifact_not_before_cutoff(previous, as_of_ts, pair):
+        if not self.live and not self._deployment_artifact_covers_cutoff(previous, as_of_ts, pair):
             return None
         try:
             model, metadata, feature_pipeline = self._load_persisted_artifacts(
-                dk, pair, previous, model
+                pair, previous, model
             )
             ReforceXY._resolve_discount_gamma({"gamma": getattr(model, "gamma", None)})
             for name, expected, actual in (
@@ -2198,7 +2186,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         total_days: float,
     ) -> None:
         """Log the computed training plan, evaluation budget and enabled flags."""
-        logger.info("Model [%s]: type=%s", dk.pair, self.model_type)
+        logger.info("Model [%s]: type=%s", dk.pair, self.model_type, stacklevel=2)
         logger.info(
             "Training [%s]: %s steps (%s days), %s cycles, %s env(s) -> total %s steps (%s days)",
             dk.pair,
@@ -2208,6 +2196,7 @@ class ReforceXY(BaseReinforcementLearningModel):
             self.n_envs,
             total_timesteps,
             total_days,
+            stacklevel=2,
         )
         logger.info(
             "Training [%s]: eval %s steps (%s days), %s episodes, %s env(s)",
@@ -2216,6 +2205,7 @@ class ReforceXY(BaseReinforcementLearningModel):
             eval_days,
             self.n_eval_episodes,
             self.n_eval_envs,
+            stacklevel=2,
         )
         logger.info(
             "Config [%s]: multiprocessing=%s, eval_multiprocessing=%s, "
@@ -2227,6 +2217,7 @@ class ReforceXY(BaseReinforcementLearningModel):
             self.action_masking,
             self.recurrent,
             self.hyperopt,
+            stacklevel=2,
         )
 
     def _evaluate_final_policy(self, model: Any) -> None:
@@ -2247,7 +2238,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         """Load the best checkpoint, preserving the resumed replay buffer when present."""
         current_best = np.isfinite(getattr(self.eval_callback, "best_mean_reward", np.nan))
         if current_best and model_filepath.is_file():
-            logger.info("Model [%s]: found best model at %s", pair, model_filepath)
+            logger.info("Model [%s]: found best model at %s", pair, model_filepath, stacklevel=2)
             try:
                 best_model = self.MODELCLASS.load(model_filepath)
                 # SB3 archives exclude replay buffers; preserve experience for continuation.
@@ -2263,6 +2254,7 @@ class ReforceXY(BaseReinforcementLearningModel):
                     "Model [%s]: failed to load best model: %r",
                     pair,
                     e,
+                    stacklevel=2,
                 )
         return None
 
@@ -2638,8 +2630,8 @@ class ReforceXY(BaseReinforcementLearningModel):
             action_mask_position,
         )
 
+    @staticmethod
     def _predict_recurrent(
-        self,
         run: _PredictionRun,
         observations: NDArray[np.float32],
         action_masks_param: dict[str, Any],
@@ -2664,8 +2656,8 @@ class ReforceXY(BaseReinforcementLearningModel):
         _log_predicted_action(run.dk.pair, action, stacklevel=3)
         return action
 
+    @staticmethod
     def _predict_feedforward(
-        self,
         run: _PredictionRun,
         observations: NDArray[np.float32],
         action_masks_param: dict[str, Any],
@@ -2746,9 +2738,9 @@ class ReforceXY(BaseReinforcementLearningModel):
             )
 
         if self.recurrent:
-            action = self._predict_recurrent(run, observations, action_masks_param)
+            action = ReforceXY._predict_recurrent(run, observations, action_masks_param)
         else:
-            action = self._predict_feedforward(run, observations, action_masks_param)
+            action = ReforceXY._predict_feedforward(run, observations, action_masks_param)
         run.produced[end_idx - 1] = True
         return action
 
@@ -3126,6 +3118,7 @@ class ReforceXY(BaseReinforcementLearningModel):
                 logger.info(
                     "Hyperopt [%s]: study deleted (continuous mode)",
                     study_name,
+                    stacklevel=2,
                 )
 
         if pair_purge_triggered:
@@ -3134,6 +3127,7 @@ class ReforceXY(BaseReinforcementLearningModel):
                 study_name,
                 pair_purge_count,
                 self.optuna_purge_period,
+                stacklevel=2,
             )
 
     def _reconcile_study_identity(
@@ -3155,6 +3149,7 @@ class ReforceXY(BaseReinforcementLearningModel):
                 study_name,
                 existing_identity,
                 ReforceXY._OPTUNA_OBJECTIVE_IDENTITY,
+                stacklevel=2,
             )
             ReforceXY.delete_study(study_name, storage)
             # Fail closed if deletion failed rather than reload incompatible trials.
@@ -3174,11 +3169,13 @@ class ReforceXY(BaseReinforcementLearningModel):
                 logger.info(
                     "Hyperopt [%s]: warm start enqueued previous best params",
                     study_name,
+                    stacklevel=2,
                 )
             else:
                 logger.info(
                     "Hyperopt [%s]: warm start found no previous best params",
                     study_name,
+                    stacklevel=2,
                 )
 
     @staticmethod
@@ -3204,6 +3201,7 @@ class ReforceXY(BaseReinforcementLearningModel):
                 "Hyperopt [%s]: no best trial found after %.2f secs",
                 study_name,
                 time_spent,
+                stacklevel=2,
             )
             hyperopt_failed = True
 
@@ -3213,6 +3211,7 @@ class ReforceXY(BaseReinforcementLearningModel):
                 logger.error(
                     "Hyperopt [%s]: no previously saved best params found",
                     study_name,
+                    stacklevel=2,
                 )
                 return None
         else:
@@ -3222,6 +3221,7 @@ class ReforceXY(BaseReinforcementLearningModel):
             "Hyperopt [%s]: completed in %.2f secs",
             study_name,
             time_spent,
+            stacklevel=2,
         )
         if study_has_best_trial:
             logger.info(
@@ -3229,6 +3229,7 @@ class ReforceXY(BaseReinforcementLearningModel):
                 study_name,
                 study.best_trial.number,
                 study.best_trial.value,
+                stacklevel=2,
             )
         if self.model_type == ReforceXY._MODEL_TYPES[1] and self.get_model_params().get(
             "policy_kwargs", {}
@@ -3551,9 +3552,8 @@ class ReforceXY(BaseReinforcementLearningModel):
     def _make_vec_env(
         env_fns: list[Callable[[], BaseEnvironment]],
         multiprocessing_enabled: bool,
-        n_envs: int,
     ) -> VecEnv:
-        if multiprocessing_enabled and n_envs > 1:
+        if multiprocessing_enabled and len(env_fns) > 1:
             return SubprocVecEnv(env_fns, start_method="spawn")
         return _make_dummy_vec_env(env_fns)
 
@@ -3622,12 +3622,10 @@ class ReforceXY(BaseReinforcementLearningModel):
 
         train_env = eval_env = None
         try:
-            train_env = ReforceXY._make_vec_env(train_fns, self.multiprocessing, self.n_envs)
+            train_env = ReforceXY._make_vec_env(train_fns, self.multiprocessing)
             eval_env = None
             if eval_fns:
-                eval_env = ReforceXY._make_vec_env(
-                    eval_fns, self.eval_multiprocessing, self.n_eval_envs
-                )
+                eval_env = ReforceXY._make_vec_env(eval_fns, self.eval_multiprocessing)
 
             train_env, eval_env = self._stack_and_monitor_envs(train_env, eval_env)
 
@@ -3767,6 +3765,7 @@ class ReforceXY(BaseReinforcementLearningModel):
                     ReforceXY._trial_error_category(e),
                     e,
                     exc_info=True,
+                    stacklevel=2,
                 )
                 nan_encountered = True
             else:
@@ -5930,8 +5929,9 @@ class InfoMetricsCallback(TensorboardCallback):
         except Exception:
             progress_remaining = 1.0
 
-        for key, value in _training_update_records(self.model):
-            self._safe_logger_record(key, value, exclude=logger_exclude)
+        n_updates = _model_update_count(self.model)
+        if n_updates is not None:
+            self._safe_logger_record("train/n_updates", float(n_updates), exclude=logger_exclude)
 
         for key, value in _training_hyperparameter_records(self, progress_remaining):
             self._safe_logger_record(key, value, exclude=logger_exclude)
@@ -6308,9 +6308,6 @@ def get_optimizer_class(
 def convert_optuna_params_to_model_params(
     model_type: str, optuna_params: dict[str, Any]
 ) -> dict[str, Any]:
-    model_params: dict[str, Any] = {}
-    policy_kwargs: dict[str, Any] = {}
-
     lr = optuna_params.get("learning_rate")
     if lr is None:
         raise ValueError(f"Hyperopt [{model_type}]: missing 'learning_rate' in params")
@@ -6319,17 +6316,13 @@ def convert_optuna_params_to_model_params(
     )  # default: "constant"
 
     if ReforceXY._MODEL_TYPES[0] in model_type:  # "PPO"
-        ppo_params, ppo_policy_kwargs = ReforceXY._convert_ppo_optuna_params(
+        model_params, policy_kwargs = ReforceXY._convert_ppo_optuna_params(
             optuna_params, model_type, lr
         )
-        model_params.update(ppo_params)
-        policy_kwargs.update(ppo_policy_kwargs)
     elif ReforceXY._MODEL_TYPES[3] in model_type:  # "DQN"
-        dqn_params, dqn_policy_kwargs = ReforceXY._convert_dqn_optuna_params(
+        model_params, policy_kwargs = ReforceXY._convert_dqn_optuna_params(
             optuna_params, model_type, lr
         )
-        model_params.update(dqn_params)
-        policy_kwargs.update(dqn_policy_kwargs)
     else:
         raise ValueError(f"Hyperopt [global]: model type '{model_type}' not supported")
 

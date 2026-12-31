@@ -102,16 +102,23 @@ class TestMigrateConfigEdges(QaTestCase):
         migrate_config(config, mock_logger())
         self.assertEqual(config, {"unrelated": {"value": 1}})
 
-    def test_predicate_rows_do_not_move_values(self):
+    def test_predicate_rows_warn_only_on_match_without_moving_values(self):
+        sentinel = object()
         for old_path, _new_path, predicate, _guidance in (
             row for row in CONFIG_DEPRECATIONS if row[2] is not None
         ):
-            for value in (0, 1, "", "x", None):
+            candidates = (0, 1, False, True, "", "x", None, 2.5)
+            matching = next((value for value in candidates if predicate(value)), sentinel)
+            nonmatching = next((value for value in candidates if not predicate(value)), sentinel)
+            for value, expect_warning in ((matching, True), (nonmatching, False)):
+                if value is sentinel:
+                    continue
                 with self.subTest(old_path=old_path, value=value):
                     config = config_with(old_path, value)
-                    migrate_config(config, mock_logger())
-                    self.assertTrue(predicate(value) is True or predicate(value) is False)
+                    logger = mock_logger()
+                    migrate_config(config, logger)
                     self.assertEqual(value_at(config, old_path), value)
+                    self.assertEqual(logger.warning.called, expect_warning)
 
 
 class TestOptunaBestParamsEdges(unittest.TestCase):

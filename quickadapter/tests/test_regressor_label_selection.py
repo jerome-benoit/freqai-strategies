@@ -72,25 +72,26 @@ class TestLabelWeightsValidation(unittest.TestCase):
 
 
 class TestLabelMethodConfigDispatch(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.by_category: dict[str, str] = {}
-        for method in QuickAdapterRegressorV3._SELECTION_METHODS:
-            category = QuickAdapterRegressorV3._get_selection_category(method)
-            cls.by_category.setdefault(category, method)
+    _CASES = (
+        ("compromise_programming", "distance"),
+        ("topsis", "distance"),
+        ("kmeans", "cluster"),
+        ("kmeans2", "cluster"),
+        ("kmedoids", "cluster"),
+        ("knn", "density"),
+        ("medoid", "density"),
+    )
 
     def test_every_category_returns_its_method(self) -> None:
-        for category, method in self.by_category.items():
-            with self.subTest(category=category):
+        for method, category in self._CASES:
+            with self.subTest(category=category, method=method):
                 config = _stub(label_method=method)._resolve_label_method_config(method)
                 self.assertEqual(config["category"], category)
                 self.assertEqual(config["method"], method)
+                self.assertGreater(len(config), 2)
 
     def test_density_aggregation_params(self) -> None:
-        density = self.by_category.get(QuickAdapterRegressorV3._CATEGORY_DENSITY)
-        if density is None:
-            self.skipTest("no density label method in this build")
-        knn = QuickAdapterRegressorV3._DENSITY_KNN
+        density = "knn"
         for aggregation, param in (
             (QuickAdapterRegressorV3._DENSITY_AGG_QUANTILE, 0.25),
             (QuickAdapterRegressorV3._DENSITY_AGG_POWER_MEAN, 2.0),
@@ -105,12 +106,9 @@ class TestLabelMethodConfigDispatch(unittest.TestCase):
                 self.assertEqual(config["aggregation"], aggregation)
                 self.assertEqual(config["n_neighbors"], 4)
                 self.assertEqual(config["aggregation_param"], param)
-        self.assertEqual(knn, QuickAdapterRegressorV3._DENSITY_KNN)
 
     def test_invalid_density_inputs(self) -> None:
-        density = self.by_category.get(QuickAdapterRegressorV3._CATEGORY_DENSITY)
-        if density is None:
-            self.skipTest("no density label method in this build")
+        density = "knn"
         with self.assertRaisesRegex(ValueError, "label_density_n_neighbors"):
             _stub(
                 label_method=density,

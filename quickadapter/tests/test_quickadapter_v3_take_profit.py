@@ -80,9 +80,14 @@ class TestTakeProfitHistoryEdges(unittest.TestCase):
             (2, -1.0),
         ):
             with self.subTest(entry=entry):
-                trade = FakeTrade({"history": {"take_profit_price": [entry, "sentinel"]}})
+                valid = (1, 90.0)
+                trade = FakeTrade({"history": {"take_profit_price": [valid, entry]}})
                 QuickAdapterV3.safe_append_trade_take_profit_price(trade_model(), trade, 100.0, 2)
-                self.assertEqual(trade.custom["history"]["take_profit_price"][-1], (2, 100.0))
+                # The malformed last entry is rejected as the previous entry, so the
+                # new stage/price pair is appended after the untouched history.
+                self.assertEqual(
+                    trade.custom["history"]["take_profit_price"], [valid, entry, (2, 100.0)]
+                )
 
     def test_history_is_truncated_to_configured_size(self):
         trade = FakeTrade({"history": {"take_profit_price": [(2, 100.0), (2, 101.0), (2, 102.0)]}})
@@ -163,7 +168,8 @@ class TestFinalTakeProfitStateEdges(unittest.TestCase):
             )
         )
         self.assertIsNotNone(state)
-        self.assertEqual(changed, state["version"] != 1)
+        self.assertTrue(changed)
+        self.assertEqual(state["version"], QuickAdapterV3._FINAL_TAKE_PROFIT_STATE_VERSION)
         self.assertEqual(state["boundary_candle_date"], "2026-12-30T08:00:00+00:00")
 
     def test_stale_last_candle_date_is_rejected(self):
