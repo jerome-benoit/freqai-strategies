@@ -5573,7 +5573,8 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         """Fit kmeans or kmeans2 and return the centers and cluster labels."""
         if cluster_method == QuickAdapterRegressorV3._CLUSTER_KMEANS:
             kmeans = sklearn.cluster.KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
-            return kmeans.cluster_centers_, kmeans.fit_predict(normalized_matrix)
+            cluster_labels = kmeans.fit_predict(normalized_matrix)
+            return kmeans.cluster_centers_, cluster_labels
         return sp.cluster.vq.kmeans2(normalized_matrix, n_clusters, rng=42, minit="++")
 
     @staticmethod

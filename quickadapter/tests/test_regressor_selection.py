@@ -2250,3 +2250,24 @@ class SelectionHelperEdges(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KMeansFitTest(unittest.TestCase):
+    def test_kmeans_returns_fitted_centers_and_labels(self):
+        matrix = np.array([[0.0, 1.0], [1.0, 0.0], [0.1, 1.1], [1.1, 0.1]])
+        centers, labels = QuickAdapterRegressorV3._fit_kmeans_clusters(
+            matrix, QuickAdapterRegressorV3._CLUSTER_KMEANS, 2
+        )
+        self.assertEqual(centers.shape, (2, 2))
+        self.assertEqual(labels.shape, (4,))
+        self.assertTrue(np.all(np.isfinite(centers)))
+        self.assertTrue(np.all(np.isfinite(labels)))
+
+    def test_kmeans2_returns_fitted_centers_and_labels(self):
+        matrix = np.array([[0.0, 1.0], [1.0, 0.0], [0.1, 1.1], [1.1, 0.1]])
+        centers, labels = QuickAdapterRegressorV3._fit_kmeans_clusters(
+            matrix, QuickAdapterRegressorV3._CLUSTER_KMEANS2, 2
+        )
+        self.assertEqual(centers.shape, (2, 2))
+        self.assertEqual(labels.shape, (4,))
+        self.assertTrue(np.all(np.isfinite(centers)))
