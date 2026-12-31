@@ -2883,7 +2883,7 @@ class QuickAdapterV3(IStrategy):
                 f"[{pair}] {trade.trade_direction} final exit | "
                 f"Take-profit target: {format_number(trade_take_profit_price)}, rate: {format_number(current_rate)}"
             )
-            return None, None, None, message
+            return None, None, message, None
 
         state = QuickAdapterV3._build_final_take_profit_state(
             exit_stage=trade_exit_stage,
