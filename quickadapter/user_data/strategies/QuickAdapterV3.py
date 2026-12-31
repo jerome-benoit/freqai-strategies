@@ -1152,83 +1152,161 @@ class QuickAdapterV3(IStrategy):
                 )
 
             label_weight_col = label_weight_column_name(label_col)
-            if is_weighting_active:
-                dataframe[label_weight_col] = compute_label_weights(
-                    n_values=len(label_data.series),
-                    indices=label_data.indices,
-                    metrics=label_data.metrics,
-                    weighting_config=col_weighting_config,
-                    finite_gaussian_support=finite_gaussian_support,
-                    logger=logger,
-                    known_at_lookahead=(label_data.known_at_lookahead if causal_mode else None),
-                )
-                if label_data.known_at_lookahead is not None:
-                    if causal_mode:
-                        imputation_masks = compute_label_weight_imputation_dependency_mask(
-                            len(label_data.indices),
-                            label_data.metrics,
-                            col_weighting_config,
-                        )
-                        imputation_dependency_mask = imputation_masks.dependency_mask
-                        imputation_leading_stable_mask = imputation_masks.leading_stable_mask
-                        imputation_stable_release_index = imputation_masks.stable_release_index
-                    else:
-                        imputation_dependency_mask = None
-                        imputation_leading_stable_mask = None
-                        imputation_stable_release_index = -1
-                    dataframe[label_weight_known_at_lookahead_column_name(label_col)] = (
-                        compute_label_weight_known_at_lookahead(
-                            known_at_lookahead=label_data.known_at_lookahead,
-                            indices=label_data.indices,
-                            fill_radius=weight_fill_radius(col_weighting_config),
-                            weighting_config=col_weighting_config,
-                            imputation_dependency_mask=imputation_dependency_mask,
-                            imputation_leading_stable_mask=imputation_leading_stable_mask,
-                            imputation_stable_release_index=imputation_stable_release_index,
-                        )
-                    )
+            QuickAdapterV3._set_label_weight_column(
+                dataframe,
+                label_col,
+                label_weight_col,
+                label_data,
+                col_weighting_config,
+                causal_mode,
+                finite_gaussian_support,
+                is_weighting_active,
+            )
 
-            if label_col == EXTREMA_COLUMN:
-                dataframe[EXTREMA_DIRECTION_COLUMN] = dataframe[label_col]
-                if is_weighting_active:
-                    dataframe[EXTREMA_WEIGHT_COLUMN] = dataframe[label_weight_col]
+            QuickAdapterV3._mirror_extrema_columns(
+                dataframe,
+                label_col,
+                is_weighting_active,
+                EXTREMA_DIRECTION_COLUMN,
+                EXTREMA_WEIGHT_COLUMN,
+                label_weight_col,
+            )
 
             col_smoothing_config = get_label_column_config(
                 label_col, label_smoothing["default"], label_smoothing["columns"]
             )
 
-            dataframe[label_col] = smooth(dataframe[label_col], **col_smoothing_config)
-            if is_weighting_active:
-                smoothed_label_weights = smooth(dataframe[label_weight_col], **col_smoothing_config)
-                dataframe[label_weight_col] = smoothed_label_weights.where(
-                    np.isfinite(smoothed_label_weights) & smoothed_label_weights.gt(0),
-                    0.0,
-                )
-
-            # Zero-phase smoothing reads future candles within the kernel
-            # half-width; extend the per-row lookahead so causal split guards
-            # account for the smoothing lookahead.
-            kernel_half_width = get_smoothing_kernel_half_width(
-                col_smoothing_config, series_length=series_length
+            QuickAdapterV3._smooth_label_columns(
+                dataframe,
+                label_col,
+                label_weight_col,
+                is_weighting_active,
+                col_smoothing_config,
             )
-            for lookahead_column in (
-                label_known_at_lookahead_column_name(label_col),
-                label_weight_known_at_lookahead_column_name(label_col),
-            ):
-                if lookahead_column in dataframe.columns:
-                    dataframe[lookahead_column] = compose_label_lookahead(
-                        dataframe[lookahead_column],
-                        kernel_half_width,
-                        method=col_smoothing_config["method"],
-                        mode=col_smoothing_config["mode"],
-                    )
+            QuickAdapterV3._compose_label_lookahead_columns(
+                dataframe, label_col, col_smoothing_config, series_length
+            )
 
-            if label_col == EXTREMA_COLUMN:
-                dataframe[EXTREMA_DIRECTION_SMOOTHED_COLUMN] = dataframe[label_col]
-                if is_weighting_active:
-                    dataframe[EXTREMA_WEIGHT_SMOOTHED_COLUMN] = dataframe[label_weight_col]
+            QuickAdapterV3._mirror_extrema_columns(
+                dataframe,
+                label_col,
+                is_weighting_active,
+                EXTREMA_DIRECTION_SMOOTHED_COLUMN,
+                EXTREMA_WEIGHT_SMOOTHED_COLUMN,
+                label_weight_col,
+            )
 
         return dataframe
+
+    @staticmethod
+    def _mirror_extrema_columns(
+        dataframe: DataFrame,
+        label_col: str,
+        is_weighting_active: bool,
+        direction_column: str,
+        weight_column: str,
+        label_weight_col: str,
+    ) -> None:
+        """Mirror extrema labels and weights into their direction/weight columns."""
+        if label_col != EXTREMA_COLUMN:
+            return
+        dataframe[direction_column] = dataframe[label_col]
+        if is_weighting_active:
+            dataframe[weight_column] = dataframe[label_weight_col]
+
+    @staticmethod
+    def _set_label_weight_column(
+        dataframe: DataFrame,
+        label_col: str,
+        label_weight_col: str,
+        label_data: Any,
+        col_weighting_config: dict[str, Any],
+        causal_mode: bool,
+        finite_gaussian_support: bool,
+        is_weighting_active: bool,
+    ) -> None:
+        """Fill the label weight and its known-at-lookahead column when active."""
+        if not is_weighting_active:
+            return
+        dataframe[label_weight_col] = compute_label_weights(
+            n_values=len(label_data.series),
+            indices=label_data.indices,
+            metrics=label_data.metrics,
+            weighting_config=col_weighting_config,
+            finite_gaussian_support=finite_gaussian_support,
+            logger=logger,
+            known_at_lookahead=(label_data.known_at_lookahead if causal_mode else None),
+        )
+        if label_data.known_at_lookahead is None:
+            return
+        if causal_mode:
+            imputation_masks = compute_label_weight_imputation_dependency_mask(
+                len(label_data.indices),
+                label_data.metrics,
+                col_weighting_config,
+            )
+            imputation_dependency_mask = imputation_masks.dependency_mask
+            imputation_leading_stable_mask = imputation_masks.leading_stable_mask
+            imputation_stable_release_index = imputation_masks.stable_release_index
+        else:
+            imputation_dependency_mask = None
+            imputation_leading_stable_mask = None
+            imputation_stable_release_index = -1
+        dataframe[label_weight_known_at_lookahead_column_name(label_col)] = (
+            compute_label_weight_known_at_lookahead(
+                known_at_lookahead=label_data.known_at_lookahead,
+                indices=label_data.indices,
+                fill_radius=weight_fill_radius(col_weighting_config),
+                weighting_config=col_weighting_config,
+                imputation_dependency_mask=imputation_dependency_mask,
+                imputation_leading_stable_mask=imputation_leading_stable_mask,
+                imputation_stable_release_index=imputation_stable_release_index,
+            )
+        )
+
+    @staticmethod
+    def _smooth_label_columns(
+        dataframe: DataFrame,
+        label_col: str,
+        label_weight_col: str,
+        is_weighting_active: bool,
+        col_smoothing_config: dict[str, Any],
+    ) -> None:
+        """Smooth the label and, when active, its weight column."""
+        dataframe[label_col] = smooth(dataframe[label_col], **col_smoothing_config)
+        if not is_weighting_active:
+            return
+        smoothed_label_weights = smooth(dataframe[label_weight_col], **col_smoothing_config)
+        dataframe[label_weight_col] = smoothed_label_weights.where(
+            np.isfinite(smoothed_label_weights) & smoothed_label_weights.gt(0),
+            0.0,
+        )
+
+    @staticmethod
+    def _compose_label_lookahead_columns(
+        dataframe: DataFrame,
+        label_col: str,
+        col_smoothing_config: dict[str, Any],
+        series_length: int,
+    ) -> None:
+        """Extend per-row lookahead by the smoothing kernel half-width."""
+        # Zero-phase smoothing reads future candles within the kernel
+        # half-width; extend the per-row lookahead so causal split guards
+        # account for the smoothing lookahead.
+        kernel_half_width = get_smoothing_kernel_half_width(
+            col_smoothing_config, series_length=series_length
+        )
+        for lookahead_column in (
+            label_known_at_lookahead_column_name(label_col),
+            label_weight_known_at_lookahead_column_name(label_col),
+        ):
+            if lookahead_column in dataframe.columns:
+                dataframe[lookahead_column] = compose_label_lookahead(
+                    dataframe[lookahead_column],
+                    kernel_half_width,
+                    method=col_smoothing_config["method"],
+                    mode=col_smoothing_config["mode"],
+                )
 
     def populate_indicators(self, dataframe: DataFrame, metadata: dict[str, Any]) -> DataFrame:
         dataframe = self.freqai.start(dataframe, metadata, self)
@@ -2112,81 +2190,101 @@ class QuickAdapterV3(IStrategy):
                 ),
             )
         if trade_partial_exit:
-            remaining_stages = len(QuickAdapterV3.exit_stages) - trade_exit_stage
-            tag = (
-                f"{QuickAdapterV3._TAKE_PROFIT_ORDER_TAG_PREFIX}"
-                f"{trade.trade_direction}_{trade_exit_stage}"
-            )
-            exchange = self.dp._exchange
-            if exchange is None:
-                return -trade.stake_amount, tag
-            exit_minimum = exchange.get_min_pair_stake_amount(
-                pair, current_exit_rate, 0.0, trade.leverage
-            )
-            remaining_minimum = exchange.get_min_pair_stake_amount(
-                pair, current_exit_rate, self.stoploss, trade.leverage
-            )
-            exit_minimum_value = (exit_minimum or 0.0) * trade.leverage
-            remaining_minimum_value = (remaining_minimum or 0.0) * trade.leverage
-            if not self.is_trade_runmode:
-                # Preserve the native backtest remainder guard across SDK minimum conventions.
-                remaining_minimum_value = max(remaining_minimum_value, min_stake or 0.0)
-            remaining_minimum_value *= 1.0 + QuickAdapterV3._PARTIAL_EXIT_MIN_STAKE_MARGIN
-            current_position_value = trade.amount * current_exit_rate
-            if current_position_value <= remaining_minimum_value:
-                return -trade.stake_amount, tag
-            raw_exit_amount = min(
-                float(FtPrecise(trade.amount) / FtPrecise(remaining_stages)),
-                trade.amount - remaining_minimum_value / current_exit_rate,
-            )
-            exit_amount = exchange.amount_to_contract_precision(pair, raw_exit_amount)
-            if (
-                exit_amount <= 0
-                or exit_amount * current_exit_rate < exit_minimum_value
-                or (trade.amount - exit_amount) * current_exit_rate < remaining_minimum_value
-            ):
-                return -trade.stake_amount, tag
-            # Use a native-domain antecedent; exchange quantization need not be idempotent.
-            native_raw_exit_amount = FtPrecise(raw_exit_amount) / FtPrecise(1)
-            native_raw_exit_quantity = float(native_raw_exit_amount)
-            if (
-                native_raw_exit_quantity != raw_exit_amount
-                and exchange.amount_to_contract_precision(pair, native_raw_exit_quantity)
-                != exit_amount
-            ):
-                native_raw_exit_quantity = float(native_raw_exit_amount + FtPrecise("1e-18"))
-                if (
-                    exchange.amount_to_contract_precision(pair, native_raw_exit_quantity)
-                    != exit_amount
-                ):
-                    return -trade.stake_amount, tag
-            trade_partial_stake_amount = (
-                native_raw_exit_quantity / trade.amount * trade.stake_amount
-            )
-            rounding_up = None
-            while 0.0 < trade_partial_stake_amount < trade.stake_amount:
-                roundtrip_amount = exchange.amount_to_contract_precision(
-                    pair,
-                    abs(
-                        float(
-                            FtPrecise(trade_partial_stake_amount)
-                            * FtPrecise(trade.amount)
-                            / FtPrecise(trade.stake_amount)
-                        )
-                    ),
-                )
-                if roundtrip_amount == exit_amount:
-                    return -trade_partial_stake_amount, tag
-                if rounding_up is None:
-                    rounding_up = roundtrip_amount < exit_amount
-                elif (roundtrip_amount < exit_amount) != rounding_up:
-                    # Adjacent callback floats straddle the lot: no exact request exists.
-                    break
-                trade_partial_stake_amount = math.nextafter(
-                    trade_partial_stake_amount, math.inf if rounding_up else 0.0
-                )
-            return -trade.stake_amount, tag
+            return self._partial_exit_trade_amount(trade, pair, current_exit_rate, min_stake)
 
+        return None
+
+    def _partial_exit_trade_amount(
+        self, trade: Trade, pair: str, current_exit_rate: float, min_stake: float | None
+    ) -> float | tuple[float | None, str | None]:
+        """Size a partial exit, falling back to the full stake on any guard."""
+        trade_exit_stage = QuickAdapterV3.get_trade_exit_stage(trade)
+        remaining_stages = len(QuickAdapterV3.exit_stages) - trade_exit_stage
+        tag = (
+            f"{QuickAdapterV3._TAKE_PROFIT_ORDER_TAG_PREFIX}"
+            f"{trade.trade_direction}_{trade_exit_stage}"
+        )
+        exchange = self.dp._exchange
+        if exchange is None:
+            return -trade.stake_amount, tag
+        exit_minimum = exchange.get_min_pair_stake_amount(
+            pair, current_exit_rate, 0.0, trade.leverage
+        )
+        remaining_minimum = exchange.get_min_pair_stake_amount(
+            pair, current_exit_rate, self.stoploss, trade.leverage
+        )
+        exit_minimum_value = (exit_minimum or 0.0) * trade.leverage
+        remaining_minimum_value = (remaining_minimum or 0.0) * trade.leverage
+        if not self.is_trade_runmode:
+            # Preserve the native backtest remainder guard across SDK minimum conventions.
+            remaining_minimum_value = max(remaining_minimum_value, min_stake or 0.0)
+        remaining_minimum_value *= 1.0 + QuickAdapterV3._PARTIAL_EXIT_MIN_STAKE_MARGIN
+        current_position_value = trade.amount * current_exit_rate
+        if current_position_value <= remaining_minimum_value:
+            return -trade.stake_amount, tag
+        raw_exit_amount = min(
+            float(FtPrecise(trade.amount) / FtPrecise(remaining_stages)),
+            trade.amount - remaining_minimum_value / current_exit_rate,
+        )
+        exit_amount = exchange.amount_to_contract_precision(pair, raw_exit_amount)
+        if (
+            exit_amount <= 0
+            or exit_amount * current_exit_rate < exit_minimum_value
+            or (trade.amount - exit_amount) * current_exit_rate < remaining_minimum_value
+        ):
+            return -trade.stake_amount, tag
+        # Use a native-domain antecedent; exchange quantization need not be idempotent.
+        native_raw_exit_quantity = QuickAdapterV3._native_raw_exit_quantity(
+            exchange, pair, raw_exit_amount, exit_amount
+        )
+        if native_raw_exit_quantity is None:
+            return -trade.stake_amount, tag
+        trade_partial_stake_amount = native_raw_exit_quantity / trade.amount * trade.stake_amount
+        rounded_stake = self._roundtrip_partial_stake(
+            exchange, pair, trade, exit_amount, trade_partial_stake_amount
+        )
+        if rounded_stake is not None:
+            return -rounded_stake, tag
+        return -trade.stake_amount, tag
+
+    @staticmethod
+    def _native_raw_exit_quantity(
+        exchange: Any, pair: str, raw_exit_amount: float, exit_amount: float
+    ) -> float | None:
+        """Return the native-domain exit quantity, or None when quantization disagrees."""
+        native_raw_exit_amount = FtPrecise(raw_exit_amount) / FtPrecise(1)
+        native_raw_exit_quantity = float(native_raw_exit_amount)
+        if (
+            native_raw_exit_quantity != raw_exit_amount
+            and exchange.amount_to_contract_precision(pair, native_raw_exit_quantity) != exit_amount
+        ):
+            native_raw_exit_quantity = float(native_raw_exit_amount + FtPrecise("1e-18"))
+            if exchange.amount_to_contract_precision(pair, native_raw_exit_quantity) != exit_amount:
+                return None
+        return native_raw_exit_quantity
+
+    def _roundtrip_partial_stake(
+        self, exchange: Any, pair: str, trade: Trade, exit_amount: float, stake: float
+    ) -> float | None:
+        """Search adjacent stake floats that round-trip to the requested exit amount."""
+        rounding_up = None
+        while 0.0 < stake < trade.stake_amount:
+            roundtrip_amount = exchange.amount_to_contract_precision(
+                pair,
+                abs(
+                    float(
+                        FtPrecise(stake) * FtPrecise(trade.amount) / FtPrecise(trade.stake_amount)
+                    )
+                ),
+            )
+            if roundtrip_amount == exit_amount:
+                return stake
+            if rounding_up is None:
+                rounding_up = roundtrip_amount < exit_amount
+            elif (roundtrip_amount < exit_amount) != rounding_up:
+                # Adjacent callback floats straddle the lot: no exact request exists.
+                return None
+            stake = math.nextafter(stake, math.inf if rounding_up else 0.0)
         return None
 
     @staticmethod
