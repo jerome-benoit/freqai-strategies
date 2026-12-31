@@ -723,25 +723,24 @@ def _aggregate_tensorboard_metrics(
             cat_dict = aggregated_tensorboard_metrics.setdefault(category, {})
             cnt_dict = aggregated_tensorboard_metric_counts.setdefault(category, {})
             for metric, value in metrics.items():
-                _accumulate_tensorboard_metric(cat_dict, cnt_dict, metric, value)
+                total, count = _sum_tensorboard_metric(cat_dict.get(metric, 0.0), value)
+                if count == 0:
+                    if cnt_dict.get(metric, 0) == 0:
+                        cat_dict[metric] = value
+                    continue
+                cat_dict[metric] = total
+                cnt_dict[metric] = cnt_dict.get(metric, 0) + count
     return aggregated_tensorboard_metrics, aggregated_tensorboard_metric_counts
 
 
-def _accumulate_tensorboard_metric(
-    cat_dict: dict[str, Any], cnt_dict: dict[str, int], metric: str, value: Any
-) -> None:
-    """Add one metric value to its category sums and finite-value counts."""
+def _sum_tensorboard_metric(current: Any, value: Any) -> tuple[Any, int]:
+    """Return the next sum and the number of finite contributions."""
     if not _is_finite_number(value):
-        if cnt_dict.get(metric, 0) == 0:
-            cat_dict[metric] = value
-        return
-    v = float(value)
+        return current, 0
     try:
-        base = float(cat_dict.get(metric, 0.0))
+        return float(current) + float(value), 1
     except (ValueError, TypeError):
-        base = 0.0
-    cat_dict[metric] = base + v
-    cnt_dict[metric] = cnt_dict.get(metric, 0) + 1
+        return float(value), 1
 
 
 def _category_count_records(infos_list: list[Any]) -> list[tuple[str, Any]]:
@@ -784,32 +783,39 @@ def _tensorboard_metric_records(
     return records
 
 
-def _tensorboard_metrics_list(callback: Any) -> list[Any]:
+def _tensorboard_metrics_list(environment: Any) -> list[Any]:
     """Read the environment tensorboard metrics, tolerating read failures."""
     try:
-        return callback.training_env.get_attr("tensorboard_metrics")
+        return environment.get_attr("tensorboard_metrics")
     except Exception:
         return []
 
 
-def _training_update_records(callback: Any) -> list[tuple[str, float]]:
-    """Collect the model update count record when it is available."""
+def _model_update_count(model: Any) -> int | None:
+    """Return the model update count when it is a finite numeric scalar."""
     try:
-        n_updates = getattr(callback.model, "n_updates", None)
+        n_updates = getattr(model, "n_updates", None)
         if n_updates is None:
-            n_updates = getattr(callback.model, "_n_updates", None)
-        if _is_finite_number(n_updates):
-            return [("train/n_updates", float(n_updates))]
+            n_updates = getattr(model, "_n_updates", None)
+        if not _is_finite_number(n_updates):
+            return None
+        return int(n_updates)
     except Exception:
-        pass
-    return []
+        return None
 
 
-def _training_progress(callback: Any) -> tuple[float, float]:
+def _training_update_records(model: Any) -> list[tuple[str, float]]:
+    """Collect the model update count record when it is available."""
+    n_updates = _model_update_count(model)
+    return [] if n_updates is None else [("train/n_updates", float(n_updates))]
+
+
+def _training_progress(
+    model: Any, num_timesteps: int, total_timesteps: int | None
+) -> tuple[float, float]:
     """Return training progress done and remaining fractions."""
-    total_timesteps = getattr(callback.model, "_total_timesteps", None)
     if total_timesteps is not None and not np.isclose(total_timesteps, 0.0):
-        progress_done = float(callback.num_timesteps) / float(total_timesteps)
+        progress_done = float(num_timesteps) / float(total_timesteps)
         progress_done = np.clip(progress_done, 0.0, 1.0)
     else:
         progress_done = 0.0
@@ -5615,15 +5621,8 @@ class InfoMetricsCallback(TensorboardCallback):
 
     def _model_n_updates(self) -> dict[str, Any]:
         """Report the model update count when it is a finite number."""
-        try:
-            n_updates = getattr(self.model, "n_updates", None)
-            if n_updates is None:
-                n_updates = getattr(self.model, "_n_updates", None)
-            if isinstance(n_updates, (int, float)) and np.isfinite(n_updates):
-                return {"n_updates": int(n_updates)}
-        except Exception:
-            pass
-        return {}
+        n_updates = _model_update_count(self.model)
+        return {} if n_updates is None else {"n_updates": n_updates}
 
     def _ppo_hparams(self) -> dict[str, Any]:
         """Collect PPO and RecurrentPPO hyperparameters for the snapshot."""
@@ -5764,7 +5763,7 @@ class InfoMetricsCallback(TensorboardCallback):
         if self.training_env is None:
             return True
 
-        tensorboard_metrics_list = _tensorboard_metrics_list(self)
+        tensorboard_metrics_list = _tensorboard_metrics_list(self.training_env)
 
         aggregated_tensorboard_metrics, aggregated_tensorboard_metric_counts = (
             _aggregate_tensorboard_metrics(tensorboard_metrics_list)
@@ -5783,7 +5782,9 @@ class InfoMetricsCallback(TensorboardCallback):
             self._safe_logger_record(key, value, exclude=logger_exclude)
 
         try:
-            progress_done, progress_remaining = _training_progress(self)
+            progress_done, progress_remaining = _training_progress(
+                self.model, self.num_timesteps, getattr(self.model, "_total_timesteps", None)
+            )
             self._safe_logger_record("train/progress_done", progress_done, exclude=logger_exclude)
             self._safe_logger_record(
                 "train/progress_remaining", progress_remaining, exclude=logger_exclude
@@ -5791,7 +5792,7 @@ class InfoMetricsCallback(TensorboardCallback):
         except Exception:
             progress_remaining = 1.0
 
-        for key, value in _training_update_records(self):
+        for key, value in _training_update_records(self.model):
             self._safe_logger_record(key, value, exclude=logger_exclude)
 
         for key, value in _training_hyperparameter_records(self, progress_remaining):
