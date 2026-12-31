@@ -1827,20 +1827,14 @@ class QuickAdapterV3(IStrategy):
         timeframe: str,
     ) -> _FinalTakeProfitState | None:
         normalized_candle_date = QuickAdapterV3._as_utc_candle_date(candle_date)
-        if (
-            type(exit_stage) is not int
-            or exit_stage < 0
-            or not isinstance(trade_direction, str)
-            or trade_direction not in QuickAdapterV3._TRADE_DIRECTIONS_SET
-            or not is_finite_number(current_rate)
-            or current_rate <= 0
-            or not is_finite_number(take_profit_distance)
-            or take_profit_distance <= 0
-            or not is_finite_number(retracement_fraction)
-            or not 0 < retracement_fraction <= 1
-            or not QuickAdapterV3._is_candle_date_aligned(normalized_candle_date, timeframe)
-            or not isinstance(timeframe, str)
-            or not timeframe
+        if not QuickAdapterV3._final_take_profit_state_inputs_are_valid(
+            exit_stage=exit_stage,
+            trade_direction=trade_direction,
+            current_rate=current_rate,
+            take_profit_distance=take_profit_distance,
+            retracement_fraction=retracement_fraction,
+            normalized_candle_date=normalized_candle_date,
+            timeframe=timeframe,
         ):
             return None
         retracement_distance = take_profit_distance * retracement_fraction
@@ -1969,6 +1963,73 @@ class QuickAdapterV3(IStrategy):
             and trigger_candle_date == last_candle_date
         )
 
+    @staticmethod
+    def _final_take_profit_state_inputs_are_valid(
+        *,
+        exit_stage: int,
+        trade_direction: LongShort,
+        current_rate: float,
+        take_profit_distance: float,
+        retracement_fraction: float,
+        normalized_candle_date: datetime.datetime | None,
+        timeframe: str,
+    ) -> bool:
+        """True when every field needed to build a final take-profit state is usable."""
+        if type(exit_stage) is not int:
+            return False
+        if exit_stage < 0:
+            return False
+        if not isinstance(trade_direction, str):
+            return False
+        if trade_direction not in QuickAdapterV3._TRADE_DIRECTIONS_SET:
+            return False
+        if not is_finite_number(current_rate) or current_rate <= 0:
+            return False
+        if not is_finite_number(take_profit_distance) or take_profit_distance <= 0:
+            return False
+        if not is_finite_number(retracement_fraction):
+            return False
+        if not 0 < retracement_fraction <= 1:
+            return False
+        if not QuickAdapterV3._is_candle_date_aligned(normalized_candle_date, timeframe):
+            return False
+        return isinstance(timeframe, str) and bool(timeframe)
+
+    @staticmethod
+    def _final_take_profit_rates_are_valid(
+        best_rate: float,
+        retracement_distance: float,
+        open_rate: float,
+        trade_direction: LongShort,
+    ) -> bool:
+        """True when the stored rates can produce a valid trailing boundary."""
+        if trade_direction == QuickAdapterV3._TRADE_SHORT:
+            rates_valid = best_rate < open_rate
+        else:
+            rates_valid = best_rate > open_rate
+        return bool(
+            np.isfinite(best_rate)
+            and best_rate > 0
+            and rates_valid
+            and np.isfinite(retracement_distance)
+            and retracement_distance > 0
+        )
+
+    @staticmethod
+    def _final_take_profit_trigger_dates(state: Any, state_version: int) -> tuple[Any, Any]:
+        """Return the raw and normalized trigger candle dates for the state version."""
+        raw_trigger_candle_date = (
+            state.get("trigger_candle_date")
+            if state_version == QuickAdapterV3._FINAL_TAKE_PROFIT_STATE_VERSION
+            else None
+        )
+        trigger_candle_date = (
+            QuickAdapterV3._as_utc_candle_date(raw_trigger_candle_date)
+            if raw_trigger_candle_date is not None
+            else None
+        )
+        return raw_trigger_candle_date, trigger_candle_date
+
     def _normalize_final_take_profit_state(
         state: Any,
         *,
@@ -2008,15 +2069,8 @@ class QuickAdapterV3(IStrategy):
         if dates is None:
             return None, True
         boundary_candle_date, last_candle_date = dates
-        raw_trigger_candle_date = (
-            state.get("trigger_candle_date")
-            if state_version == QuickAdapterV3._FINAL_TAKE_PROFIT_STATE_VERSION
-            else None
-        )
-        trigger_candle_date = (
-            QuickAdapterV3._as_utc_candle_date(raw_trigger_candle_date)
-            if raw_trigger_candle_date is not None
-            else None
+        raw_trigger_candle_date, trigger_candle_date = (
+            QuickAdapterV3._final_take_profit_trigger_dates(state, state_version)
         )
         if not QuickAdapterV3._final_take_profit_trigger_is_valid(
             raw_trigger_candle_date,
@@ -2032,16 +2086,8 @@ class QuickAdapterV3(IStrategy):
             retracement_distance = float(state["retracement_distance"])
         except (OverflowError, TypeError, ValueError):
             return None, True
-        if (
-            not np.isfinite(best_rate)
-            or best_rate <= 0
-            or (
-                best_rate >= open_rate
-                if trade_direction == QuickAdapterV3._TRADE_SHORT
-                else best_rate <= open_rate
-            )
-            or not np.isfinite(retracement_distance)
-            or retracement_distance <= 0
+        if not QuickAdapterV3._final_take_profit_rates_are_valid(
+            best_rate, retracement_distance, open_rate, trade_direction
         ):
             return None, True
         retracement_distance = QuickAdapterV3._normalize_final_take_profit_retracement_distance(
