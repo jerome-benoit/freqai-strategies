@@ -1500,74 +1500,71 @@ def _pbrs_breakdown(
     breakdown: RewardBreakdown, base_reward: float, transition: _PbrsTransition
 ) -> RewardBreakdown:
     """PBRS shaping and additives for one transition."""
-    current_pnl = transition.current_pnl
-    current_duration_ratio = transition.current_duration_ratio
-    next_pnl = transition.next_pnl
-    next_duration_ratio = transition.next_duration_ratio
-    next_position = transition.next_position
-    is_entry = transition.is_entry
-    is_exit = transition.is_exit
-    is_neutral = transition.is_neutral
-    pnl_target = transition.pnl_target
-    params = transition.params
-    risk_reward_ratio = transition.risk_reward_ratio
-    base_factor = transition.base_factor
-    prev_potential = transition.prev_potential
-    terminated = transition.terminated
     # Resolve effective PBRS and additive enablement for every transition.
     exit_mode = _resolve_exit_potential_mode(
-        params.get("exit_potential_mode", DEFAULT_MODEL_REWARD_PARAMETERS["exit_potential_mode"]),
+        transition.params.get(
+            "exit_potential_mode", DEFAULT_MODEL_REWARD_PARAMETERS["exit_potential_mode"]
+        ),
         warn_invalid=True,
         stacklevel=3,
     )
-    hold_potential_enabled = _get_bool_param(params, "hold_potential_enabled")
+    hold_potential_enabled = _get_bool_param(transition.params, "hold_potential_enabled")
     entry_additive_enabled, exit_additive_enabled, _ = _resolve_additive_enablement(
         exit_mode,
-        _get_bool_param(params, "entry_additive_enabled"),
-        _get_bool_param(params, "exit_additive_enabled"),
+        _get_bool_param(transition.params, "entry_additive_enabled"),
+        _get_bool_param(transition.params, "exit_additive_enabled"),
     )
-    prev_potential = float(prev_potential) if np.isfinite(prev_potential) else 0.0
+    prev_potential = (
+        float(transition.prev_potential) if np.isfinite(transition.prev_potential) else 0.0
+    )
     if not (hold_potential_enabled or entry_additive_enabled or exit_additive_enabled):
         breakdown.prev_potential = prev_potential
-        breakdown.next_potential = 0.0 if terminated else prev_potential
+        breakdown.next_potential = 0.0 if transition.terminated else prev_potential
         breakdown.total = base_reward
         return breakdown
     # Stored potential carried across steps.
-    if is_neutral:
+    if transition.is_neutral:
         # Neutral self-loops retain potential except at the terminal boundary.
         breakdown.prev_potential = prev_potential
-        breakdown.next_potential = 0.0 if terminated else prev_potential
+        breakdown.next_potential = 0.0 if transition.terminated else prev_potential
         breakdown.reward_shaping = (
-            _get_potential_gamma(params) * breakdown.next_potential - prev_potential
+            _get_potential_gamma(transition.params) * breakdown.next_potential - prev_potential
         )
         breakdown.pbrs_delta = breakdown.reward_shaping
         breakdown.total = base_reward + breakdown.reward_shaping
         return breakdown
     reward_shaping, next_potential, pbrs_delta, entry_additive, exit_additive = (
         compute_pbrs_components(
-            current_pnl=current_pnl,
-            pnl_target=pnl_target,
-            current_duration_ratio=current_duration_ratio,
-            next_pnl=next_pnl,
-            next_duration_ratio=next_duration_ratio,
-            is_exit=is_exit,
-            is_entry=is_entry,
+            current_pnl=transition.current_pnl,
+            pnl_target=transition.pnl_target,
+            current_duration_ratio=transition.current_duration_ratio,
+            next_pnl=transition.next_pnl,
+            next_duration_ratio=transition.next_duration_ratio,
+            is_exit=transition.is_exit,
+            is_entry=transition.is_entry,
             prev_potential=prev_potential,
-            params=params,
-            risk_reward_ratio=risk_reward_ratio,
-            base_factor=base_factor,
+            params=transition.params,
+            risk_reward_ratio=transition.risk_reward_ratio,
+            base_factor=transition.base_factor,
             entry_pnl=_compute_unrealized_pnl_estimate(
-                next_position, entry_open=1.0, current_open=1.0, params=params
+                transition.next_position,
+                entry_open=1.0,
+                current_open=1.0,
+                params=transition.params,
             )
-            if is_entry
+            if transition.is_entry
             else 0.0,
         )
     )
     if breakdown.terminal_liquidation and exit_additive_enabled:
         exit_additive += _compute_exit_additive(
-            next_pnl, pnl_target, next_duration_ratio, params, base_factor
+            transition.next_pnl,
+            transition.pnl_target,
+            transition.next_duration_ratio,
+            transition.params,
+            transition.base_factor,
         )
-    if terminated:
+    if transition.terminated:
         next_potential = 0.0
         reward_shaping = -prev_potential
         pbrs_delta = reward_shaping
@@ -2777,8 +2774,13 @@ def _compute_partial_deps(
 
 
 def _feature_analysis_fallback_result(
-    *, usable_features, dropped_features, n_train, n_test, top_feature_override=None
-):
+    *,
+    usable_features: list[str],
+    dropped_features: list[str],
+    n_train: int,
+    n_test: int,
+    top_feature_override: str | None = None,
+) -> tuple[pd.DataFrame, dict[str, Any], dict[str, pd.DataFrame], RandomForestRegressorType | None]:
     """NaN importance stub for unusable feature matrices or failed fits."""
     importance_df = pd.DataFrame(
         {
@@ -2803,7 +2805,9 @@ def _feature_analysis_fallback_result(
     return importance_df, analysis_stats, {}, None
 
 
-def _empty_feature_analysis_result():
+def _empty_feature_analysis_result() -> tuple[
+    pd.DataFrame, dict[str, Any], dict[str, pd.DataFrame], RandomForestRegressorType | None
+]:
     """Empty result when inputs lack a reward column or usable features."""
     return (
         pd.DataFrame(columns=["feature", "importance_mean", "importance_std"]),

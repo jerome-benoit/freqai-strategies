@@ -80,8 +80,7 @@ def assert_diagnostic_warning(
     """
     category = warning_category if warning_category is not None else RewardDiagnosticsWarning
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", category)
+    with capture_warnings(category) as caught:
         yield caught
 
     # Filter to only warnings of the expected category
