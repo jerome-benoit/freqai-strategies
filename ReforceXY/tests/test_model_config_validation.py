@@ -25,8 +25,8 @@ class UnsetUnsupportedTest(QaTestCase):
             owner.n_eval_envs = "many"
             with self.assertLogs(level="WARNING") as caught:
                 owner.unset_unsupported()
-            self.assertEqual(owner.n_envs, ReforceXY.DEFAULT_N_ENVS)
-            self.assertEqual(owner.n_eval_envs, ReforceXY.DEFAULT_N_EVAL_ENVS)
+            self.assertEqual(owner.n_envs, 1)
+            self.assertEqual(owner.n_eval_envs, 1)
             self.assertTrue(any("n_envs=" in message for message in caught.output))
             self.assertTrue(any("n_eval_envs=" in message for message in caught.output))
 
@@ -80,7 +80,7 @@ class UnsetUnsupportedTest(QaTestCase):
             owner = self._owner(temp)
             owner.frame_stacking = -1
             owner.unset_unsupported()
-            self.assertEqual(owner.frame_stacking, ReforceXY.DEFAULT_FRAME_STACKING)
+            self.assertEqual(owner.frame_stacking, 0)
             owner.frame_stacking = 1
             with self.assertLogs(level="WARNING") as caught:
                 owner.unset_unsupported()
@@ -94,9 +94,9 @@ class UnsetUnsupportedTest(QaTestCase):
             owner.n_eval_episodes = -1
             owner.optuna_purge_period = -2
             owner.unset_unsupported()
-            self.assertEqual(owner.n_eval_steps, ReforceXY.DEFAULT_N_EVAL_STEPS)
-            self.assertEqual(owner.n_eval_episodes, ReforceXY.DEFAULT_N_EVAL_EPISODES)
-            self.assertEqual(owner.optuna_purge_period, ReforceXY.DEFAULT_OPTUNA_PURGE_PERIOD)
+            self.assertEqual(owner.n_eval_steps, 10_000)
+            self.assertEqual(owner.n_eval_episodes, 5)
+            self.assertEqual(owner.optuna_purge_period, 0)
 
     def test_continuous_hyperopt_disables_purge_period(self):
         with tempfile.TemporaryDirectory() as temp:

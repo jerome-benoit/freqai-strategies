@@ -246,6 +246,78 @@ class TestOptunaRangeHelpers(unittest.TestCase):
 
 class TestOptunaStudyParameters(unittest.TestCase):
     def test_every_regressor_suggests_a_parameter_set(self) -> None:
+        expected = {
+            "xgboost": {
+                "booster": "gbtree",
+                "n_estimators": 50,
+                "learning_rate": 0.005,
+                "grow_policy": "depthwise",
+                "max_depth": 3,
+                "min_child_weight": 1.0,
+                "subsample": 0.5,
+                "colsample_bytree": 0.5,
+                "colsample_bylevel": 0.5,
+                "colsample_bynode": 0.5,
+                "reg_alpha": 1e-8,
+                "reg_lambda": 1e-8,
+                "gamma": 1e-8,
+                "max_bin": 63,
+            },
+            "lightgbm": {
+                "boosting_type": "gbdt",
+                "n_estimators": 50,
+                "learning_rate": 0.005,
+                "num_leaves": 8,
+                "min_child_weight": 1e-5,
+                "min_child_samples": 1,
+                "min_split_gain": 1e-8,
+                "subsample": 0.4,
+                "subsample_freq": 1,
+                "colsample_bytree": 0.4,
+                "reg_alpha": 1e-8,
+                "reg_lambda": 1e-8,
+                "max_bin": 63,
+            },
+            "histgradientboostingregressor": {
+                "max_iter": 100,
+                "learning_rate": 0.01,
+                "max_depth": None,
+                "max_leaf_nodes": 15,
+                "min_samples_leaf": 5,
+                "max_features": 0.5,
+                "l2_regularization": 1e-8,
+                "max_bins": 63,
+                "n_iter_no_change": 5,
+                "tol": 1e-7,
+            },
+            "ngboost": {
+                "n_estimators": 200,
+                "learning_rate": 0.001,
+                "max_depth": 2,
+                "min_samples_split": 2,
+                "min_samples_leaf": 1,
+                "ccp_alpha": 0.0,
+                "minibatch_frac": 0.6,
+                "col_sample": 0.4,
+                "tol": 1e-5,
+                "dist": "normal",
+            },
+            "catboost": {
+                "boosting_type": "Plain",
+                "iterations": 100,
+                "learning_rate": 0.001,
+                "depth": 4,
+                "min_data_in_leaf": 1,
+                "grow_policy": "SymmetricTree",
+                "l2_leaf_reg": 1.0,
+                "model_size_reg": 0.0,
+                "bootstrap_type": "Bayesian",
+                "leaf_estimation_method": "Newton",
+                "random_strength": 1.0,
+                "rsm": 0.5,
+                "bagging_temperature": 0.0,
+            },
+        }
         for regressor in Utils.REGRESSORS:
             with self.subTest(regressor=regressor):
                 params = Utils.get_optuna_study_model_parameters(
@@ -256,7 +328,7 @@ class TestOptunaStudyParameters(unittest.TestCase):
                     space_reduction=False,
                     space_fraction=0.5,
                 )
-                self.assertGreater(len(params), 0)
+                self.assertEqual(params, expected[regressor])
 
     def test_pruned_trial_is_propagated(self) -> None:
         trial = mock.Mock()
@@ -273,16 +345,26 @@ class TestOptunaStudyParameters(unittest.TestCase):
             )
 
     def test_space_reduction_uses_the_best_parameters(self) -> None:
+        trial = FakeTrial()
         params = Utils.get_optuna_study_model_parameters(
-            FakeTrial(),
+            trial,
             "xgboost",
             {"n_estimators": 120, "learning_rate": 0.02, "max_depth": 4},
             {},
             space_reduction=True,
             space_fraction=0.5,
         )
-        self.assertGreater(len(params), 5)
-        self.assertIn("n_estimators", params)
+        factor = 60**0.25
+        self.assertEqual(
+            trial.ranges["n_estimators"],
+            (max(50, math.ceil(120 / factor)), math.floor(120 * factor)),
+        )
+        self.assertEqual(
+            trial.ranges["learning_rate"],
+            (0.02 / factor, 0.02 * factor),
+        )
+        self.assertEqual(trial.ranges["max_depth"], (3, 5))
+        self.assertEqual(params["n_estimators"], max(50, math.ceil(120 / factor)))
 
     def test_reduction_short_circuits_and_skips_inverted_ranges(self) -> None:
         defaults = {"depth": (3.0, 10.0)}
@@ -648,6 +730,35 @@ class TestBestParamsLoadingPaths(unittest.TestCase):
             self.assertEqual(returned, legacy)
             self.assertEqual(decoded, payload)
 
+    def test_repair_decoded_null_is_marked_for_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            path = Utils._optuna_best_params_path(base, "pair", "label")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("null", encoding="utf-8")
+            repaired = Utils._repair_optuna_best_params(path, "pair", "label", None)
+            self.assertIs(repaired, Utils._OPTUNA_DECODED_NULL)
+
+    def test_repair_decoded_null_reaches_label_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            path = Utils._optuna_best_params_path(base, "pair", "label")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{not json", encoding="utf-8")
+            logger = RecordingLogger()
+            calls = {"count": 0}
+
+            def flaky_load(fp, *args, **kwargs):
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    raise json.JSONDecodeError("bad", "{not json", 0)
+                return None
+
+            with mock.patch.object(Utils.json, "load", side_effect=flaky_load):
+                result = Utils.optuna_load_best_params(base, "pair", "label", logger)
+            self.assertIsNone(result)
+            self.assertTrue(any("not a dict" in warning for warning in logger.warnings))
+
     def test_corrupt_payload_is_quarantined(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             base = Path(raw)
@@ -721,14 +832,17 @@ class TestBestParamsLoadingPaths(unittest.TestCase):
 class FakeTrial:
     def __init__(self, values=None):
         self.values = values or {}
+        self.ranges = {}
 
     def suggest_categorical(self, name, choices):
         return self.values.get(name, choices[0])
 
     def suggest_float(self, name, low, high, log=False):
+        self.ranges[name] = (low, high)
         return float(self.values.get(name, low))
 
     def suggest_int(self, name, low, high, log=False):
+        self.ranges[name] = (low, high)
         return int(self.values.get(name, low))
 
 
@@ -853,23 +967,29 @@ class TestWeightAndParameterBranches(unittest.TestCase):
         self.assertEqual(base.tolist(), [0, 0, 0, 0, 0, 0])
 
     def test_catboost_gpu_parameters_extend_ranges(self) -> None:
-        params = Utils._catboost_trial_parameters(
-            FakeTrial(),
-            "catboost",
+        gpu_trial = FakeTrial()
+        gpu_params = Utils._catboost_trial_parameters(
+            gpu_trial,
             {},
-            {"task_type": "GPU", "loss_function": "RMSE", "gpu_vram_gb": 4},
+            {"task_type": "GPU", "loss_function": "RMSE", "gpu_vram_gb": 100},
             False,
             1.0,
         )
-        self.assertGreaterEqual(params["border_count"], 2)
-        self.assertLessEqual(params["border_count"], 254)
-        self.assertGreaterEqual(params["max_ctr_complexity"], 1)
-        self.assertLessEqual(params["max_ctr_complexity"], 15)
-        self.assertIn("bagging_temperature", params)
-        self.assertNotIn("rsm", params)
+        cpu_trial = FakeTrial()
+        Utils._catboost_trial_parameters(cpu_trial, {}, {}, False, 1.0)
+        self.assertEqual(gpu_trial.ranges["depth"], (4, 12))
+        self.assertEqual(cpu_trial.ranges["depth"], (4, 10))
+        self.assertGreater(gpu_trial.ranges["depth"][1], cpu_trial.ranges["depth"][1])
+        self.assertEqual(gpu_trial.ranges["border_count"], (32, 255))
+        self.assertEqual(gpu_trial.ranges["max_ctr_complexity"], (1, 6))
+        self.assertNotIn("border_count", cpu_trial.ranges)
+        self.assertNotIn("max_ctr_complexity", cpu_trial.ranges)
+        self.assertEqual(gpu_params["border_count"], 32)
+        self.assertEqual(gpu_params["max_ctr_complexity"], 1)
+        self.assertIn("bagging_temperature", gpu_params)
+        self.assertNotIn("rsm", gpu_params)
         params = Utils._catboost_trial_parameters(
             FakeTrial({"bootstrap_type": "Bernoulli"}),
-            "catboost",
             {},
             {"task_type": "GPU", "loss_function": "PairLogitPairwise", "gpu_vram_gb": 100},
             True,
@@ -881,7 +1001,6 @@ class TestWeightAndParameterBranches(unittest.TestCase):
     def test_catboost_cpu_sampling_and_pruning(self) -> None:
         params = Utils._catboost_trial_parameters(
             FakeTrial({"bootstrap_type": "Bernoulli"}),
-            "catboost",
             {},
             {"task_type": "CPU", "loss_function": "RMSE"},
             False,
@@ -892,7 +1011,7 @@ class TestWeightAndParameterBranches(unittest.TestCase):
         self.assertNotIn("border_count", params)
         ordered = FakeTrial({"boosting_type": "Ordered", "grow_policy": "Lossguide"})
         with self.assertRaises(optuna.TrialPruned):
-            Utils._catboost_trial_parameters(ordered, "catboost", {}, {}, False, 1.0)
+            Utils._catboost_trial_parameters(ordered, {}, {}, False, 1.0)
 
     def test_histogram_gradient_boosting_suggests_l2_when_nonzero(self) -> None:
         params = Utils._histgradientboosting_trial_parameters(
@@ -902,7 +1021,8 @@ class TestWeightAndParameterBranches(unittest.TestCase):
             False,
             1.0,
         )
-        self.assertIn("l2_regularization", params)
+        self.assertEqual(params["l2_regularization"], 1e-8)
+        self.assertGreater(params["l2_regularization"], 0.0)
 
 
 if __name__ == "__main__":

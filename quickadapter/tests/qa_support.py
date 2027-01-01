@@ -121,10 +121,10 @@ class RecordingLogger:
         self.warnings: list[str] = []
         self.debugs: list[str] = []
 
-    def warning(self, template: str, *args: object) -> None:
+    def warning(self, template: str, *args: object, **kwargs: object) -> None:
         self.warnings.append(template % args if args else template)
 
-    def debug(self, template: str, *args: object) -> None:
+    def debug(self, template: str, *args: object, **kwargs: object) -> None:
         self.debugs.append(template % args if args else template)
 
 

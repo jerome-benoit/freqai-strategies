@@ -76,6 +76,40 @@ class TestValidationSplitEdges(unittest.TestCase):
         expected = np.arange(10) < 9 - 2
         np.testing.assert_array_equal(keep, expected)
 
+    def test_causal_keep_mask_callable_horizon_resolved_on_fallback(self):
+        index = pd.date_range("2024-01-01", periods=10, freq="1h", tz="UTC")
+        train_features = pd.DataFrame({"f0": np.arange(10)}, index=index)
+        validation_features = pd.DataFrame({"f0": [9.0]}, index=index[9:10])
+        row_positions = pd.Series(np.arange(10), index=index)
+        calls = []
+
+        def horizon():
+            calls.append(1)
+            return 2
+
+        keep = QuickAdapterRegressorV3._causal_validation_keep_mask(
+            train_features, validation_features, row_positions, None, horizon
+        )
+        expected = np.arange(10) < 9 - 2
+        np.testing.assert_array_equal(keep, expected)
+        self.assertEqual(len(calls), 1)
+
+    def test_causal_keep_mask_lookahead_skips_horizon_resolution(self):
+        index = pd.date_range("2024-01-01", periods=10, freq="1h", tz="UTC")
+        train_features = pd.DataFrame({"f0": np.arange(10)}, index=index)
+        validation_features = pd.DataFrame({"f0": [9.0]}, index=index[9:10])
+        row_positions = pd.Series(np.arange(10), index=index)
+        known = pd.Series([0, 1, 2, 3, 4, 4, 4, 7, 8, 9], index=index)
+
+        def horizon():
+            raise AssertionError("horizon must not be resolved when lookahead is present")
+
+        keep = QuickAdapterRegressorV3._causal_validation_keep_mask(
+            train_features, validation_features, row_positions, known, horizon
+        )
+        expected = known.to_numpy() < (9 - row_positions.to_numpy())
+        np.testing.assert_array_equal(keep, expected)
+
     def test_causal_keep_mask_with_lookahead_uses_positions(self):
         index = pd.date_range("2024-01-01", periods=10, freq="1h", tz="UTC")
         train_features = pd.DataFrame({"f0": np.arange(10)}, index=index)

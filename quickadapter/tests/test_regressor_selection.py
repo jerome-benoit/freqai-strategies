@@ -2354,10 +2354,11 @@ class SelectionHelperBranchTest(unittest.TestCase):
             ),
             0.25,
         )
-        self.assertIsNotNone(
+        self.assertEqual(
             QuickAdapterRegressorV3._aggregation_parameter(
                 None, QuickAdapterRegressorV3._DENSITY_AGG_QUANTILE
-            )
+            ),
+            0.5,
         )
 
 

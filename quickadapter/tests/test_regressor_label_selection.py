@@ -148,8 +148,8 @@ class TestOptunaLabelCandleCycle(unittest.TestCase):
             model.set_optuna_label_candle("ETH/USDT")
         self.assertTrue(any("candle pool is empty" in row for row in logger.warnings))
         self.assertTrue(logger.debugs)
-        self.assertIn("ETH/USDT", model._optuna_label_candle)
-        self.assertNotIn(model._optuna_label_candle["ETH/USDT"], model._optuna_label_candle_pool)
+        self.assertEqual(model._optuna_label_candle["ETH/USDT"], 9)
+        self.assertEqual(sorted(model._optuna_label_candle_pool), [3, 4, 5, 6, 7, 8])
 
     def test_other_pairs_release_leftovers(self) -> None:
         model = self._model()
@@ -159,10 +159,8 @@ class TestOptunaLabelCandleCycle(unittest.TestCase):
         model._optuna_label_candles["BTC/USDT"] = 0.0
         model._optuna_label_incremented_pairs = {"ETH/USDT"}
         model.set_optuna_label_candle("XRP/USDT")
-        full = set(model._optuna_label_candle_pool_full)
-        self.assertTrue(set(model._optuna_label_candle_pool) <= full)
-        self.assertIn("XRP/USDT", model._optuna_label_candle)
-        self.assertNotIn(model._optuna_label_candle["XRP/USDT"], model._optuna_label_candle_pool)
+        self.assertEqual(model._optuna_label_candle["XRP/USDT"], 9)
+        self.assertEqual(sorted(model._optuna_label_candle_pool), [3, 4, 5, 6, 7, 8])
 
     def test_current_pair_keeps_its_leftovers(self) -> None:
         model = self._model()
@@ -172,10 +170,8 @@ class TestOptunaLabelCandleCycle(unittest.TestCase):
         model._optuna_label_candles["BTC/USDT"] = 0.0
         model.set_optuna_label_candle("ETH/USDT")
         self.assertEqual(model._optuna_label_candles["ETH/USDT"], 1.0)
-        full = set(model._optuna_label_candle_pool_full)
-        self.assertTrue(set(model._optuna_label_candle_pool) <= full)
-        self.assertIn("ETH/USDT", model._optuna_label_candle)
-        self.assertNotIn(model._optuna_label_candle["ETH/USDT"], model._optuna_label_candle_pool)
+        self.assertEqual(model._optuna_label_candle["ETH/USDT"], 9)
+        self.assertEqual(sorted(model._optuna_label_candle_pool), [3, 4, 5, 6, 7, 8])
 
 
 if __name__ == "__main__":

@@ -2293,7 +2293,7 @@ class QuickAdapterV3(IStrategy):
         if native_raw_exit_quantity is None:
             return -trade.stake_amount, tag
         trade_partial_stake_amount = native_raw_exit_quantity / trade.amount * trade.stake_amount
-        rounded_stake = self._roundtrip_partial_stake(
+        rounded_stake = QuickAdapterV3._roundtrip_partial_stake(
             exchange, pair, trade, exit_amount, trade_partial_stake_amount
         )
         if rounded_stake is not None:
@@ -2316,8 +2316,9 @@ class QuickAdapterV3(IStrategy):
                 return None
         return native_raw_exit_quantity
 
+    @staticmethod
     def _roundtrip_partial_stake(
-        self, exchange: Any, pair: str, trade: Trade, exit_amount: float, stake: float
+        exchange: Any, pair: str, trade: Trade, exit_amount: float, stake: float
     ) -> float | None:
         """Search adjacent stake floats that round-trip to the requested exit amount."""
         rounding_up = None
@@ -2577,7 +2578,6 @@ class QuickAdapterV3(IStrategy):
             side,
             trade_direction,
             order,
-            current_ok,
             lookback_period_candles,
             min_natr_multiplier_fraction,
             max_natr_multiplier_fraction,
@@ -2714,7 +2714,7 @@ class QuickAdapterV3(IStrategy):
         current_time: datetime.datetime,
     ) -> str | None:
         """Apply an armed final take-profit state and return its exit reason."""
-        exit_reason, state_to_store, info_message = self._final_take_profit_state_exit(
+        exit_reason, state_to_store, info_message = QuickAdapterV3._final_take_profit_state_exit(
             pair,
             trade,
             final_take_profit_state,
@@ -2749,7 +2749,6 @@ class QuickAdapterV3(IStrategy):
         """Arm a final take-profit exit, reporting unmeasurable or pending targets."""
         arm_state, target_price, unmeasurable = self._final_take_profit_arm(
             df,
-            pair,
             trade,
             trade_exit_stage,
             current_rate,
@@ -2782,7 +2781,8 @@ class QuickAdapterV3(IStrategy):
             logger.info(
                 f"[{pair}] {trade.trade_direction} final exit | "
                 f"Take-profit armed at rate={format_number(current_rate)}, "
-                f"retracement_distance={format_number(arm_state['retracement_distance'])}"
+                f"retracement_distance={format_number(arm_state['retracement_distance'])}",
+                stacklevel=2,
             )
 
     @staticmethod
@@ -2833,14 +2833,13 @@ class QuickAdapterV3(IStrategy):
         side: LongShort,
         trade_direction: str,
         order: EntryExit,
-        current_ok: bool,
         lookback_period_candles: int,
         min_natr_multiplier_fraction: float,
         max_natr_multiplier_fraction: float,
         decay_fraction: float,
     ) -> tuple[bool, str | None]:
         """Check the lookback chain; return the result and an optional debug message."""
-        unmeasurable_history_ok = order == QuickAdapterV3._ORDER_EXIT and current_ok
+        unmeasurable_history_ok = order == QuickAdapterV3._ORDER_EXIT
         for k in range(1, lookback_period_candles + 1):
             close_k = df.iloc[-k].get("close")
             if close_k is None or not is_finite_number(close_k):
@@ -2964,8 +2963,8 @@ class QuickAdapterV3(IStrategy):
             current_candle_date=last_candle_date,
         )
 
+    @staticmethod
     def _final_take_profit_state_exit(
-        self,
         pair: str,
         trade: Trade,
         final_take_profit_state: Any,
@@ -2999,7 +2998,6 @@ class QuickAdapterV3(IStrategy):
     def _final_take_profit_arm(
         self,
         df: DataFrame,
-        pair: str,
         trade: Trade,
         trade_exit_stage: int,
         current_rate: float,

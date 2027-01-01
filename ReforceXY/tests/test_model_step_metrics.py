@@ -199,25 +199,27 @@ class StepMetricUpdateCountTest(QaTestCase):
     def test_huge_integer_updates_are_ignored(self):
         self.assertIsNone(metrics._model_update_count(SimpleNamespace(n_updates=10**400)))
 
-    def test_fractional_updates_are_not_truncated(self):
+    def test_fractional_updates_are_truncated_in_snapshot(self):
+        model = SimpleNamespace(n_updates=2.5, _total_timesteps=100)
         callback, records = _callback(
-            model=SimpleNamespace(n_updates=2.5, _total_timesteps=100),
+            model=model,
             num_timesteps=90,
             training_env=_env({}),
         )
         _run(callback)
         self.assertEqual(_values(records)["train/n_updates"], 2.5)
+        self.assertEqual(callback._model_n_updates(), {"n_updates": 2})
 
     def test_snapshot_and_step_share_the_count(self):
+        model = SimpleNamespace(n_updates=np.int64(9), _total_timesteps=100)
         callback, records = _callback(
-            model=SimpleNamespace(n_updates=np.int64(9), _total_timesteps=100),
+            model=model,
             num_timesteps=90,
             training_env=_env({}),
         )
         _run(callback)
         self.assertEqual(_values(records)["train/n_updates"], 9.0)
-        callback.model = SimpleNamespace(n_updates=4)
-        self.assertEqual(callback._model_n_updates(), {"n_updates": 4})
+        self.assertEqual(callback._model_n_updates(), {"n_updates": 9})
 
 
 class NumericScalarEdgeTest(QaTestCase):

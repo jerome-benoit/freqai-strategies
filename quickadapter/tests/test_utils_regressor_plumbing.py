@@ -513,30 +513,64 @@ class UtilsRegressorEvaluationTest(QaTestCase):
         cases = (
             (13, "xgboost", {"n_estimators": 5, "early_stopping_rounds": 3, "verbose": -1}),
             (17, "lightgbm", {"n_estimators": 5, "early_stopping_rounds": 3, "verbose": -1}),
+            (
+                23,
+                "histgradientboostingregressor",
+                {"max_iter": 5, "early_stopping_rounds": 3, "verbose": 0},
+            ),
+            (29, "ngboost", {"n_estimators": 5, "early_stopping_rounds": 3}),
+            (
+                31,
+                "catboost",
+                {"iterations": 5, "early_stopping_rounds": 3, "verbose": False},
+            ),
         )
+        self.assertEqual({regressor for _, regressor, _ in cases}, set(REGRESSORS))
+
         for seed, regressor, parameters in cases:
             with self.subTest(regressor=regressor):
-                X, y, X_val, y_val = random_evaluation_frames(seed)
-                model = fit_regressor(
-                    regressor,
-                    X,
-                    y,
-                    np.ones(30),
-                    [(X_val, y_val)],
-                    [np.ones(10)],
-                    parameters,
-                )
+                X, y, X_val, y_val = constant_evaluation_frames(seed)
+                # Flat validation loss forces early stopping; NGBoost and CatBoost
+                # require non-constant training targets.
+                if regressor in {"xgboost", "lightgbm", "histgradientboostingregressor"}:
+                    y = pd.DataFrame({"y": np.zeros(30)})
+                with tempfile.TemporaryDirectory() as directory:
+                    model = fit_regressor(
+                        regressor,
+                        X,
+                        y,
+                        np.ones(30),
+                        [(X_val, y_val)],
+                        [np.ones(10)],
+                        parameters,
+                        model_path=Path(directory),
+                    )
                 self.assertEqual(model.predict(X).shape, (30,))
                 if regressor == "xgboost":
                     boosted = model.get_booster().num_boosted_rounds()
                     self.assertGreaterEqual(boosted, 1)
-                    self.assertLessEqual(boosted, 5)
+                    self.assertLess(boosted, 5)
                     self.assertIsInstance(model.best_iteration, int)
                     self.assertGreaterEqual(model.best_iteration, 0)
                     self.assertLess(model.best_iteration, 5)
-                else:
+                elif regressor == "lightgbm":
                     self.assertGreaterEqual(model.best_iteration_, 1)
-                    self.assertLessEqual(model.best_iteration_, 5)
+                    self.assertLess(model.best_iteration_, 5)
+                    self.assertGreaterEqual(model.booster_.current_iteration(), 1)
+                    self.assertLess(model.booster_.current_iteration(), 5)
+                elif regressor == "histgradientboostingregressor":
+                    self.assertGreaterEqual(model.n_iter_, 1)
+                    self.assertLess(model.n_iter_, 5)
+                elif regressor == "ngboost":
+                    self.assertGreaterEqual(model.best_val_loss_itr, 0)
+                    self.assertLess(model.best_val_loss_itr, 5)
+                    self.assertGreaterEqual(len(model.base_models), 1)
+                    self.assertLess(len(model.base_models), 5)
+                else:
+                    self.assertGreaterEqual(model.best_iteration_, 0)
+                    self.assertLess(model.best_iteration_, 5)
+                    self.assertGreaterEqual(model.tree_count_, 1)
+                    self.assertLess(model.tree_count_, 5)
 
     def test_evaluation_split_reaches_the_histgradientboosting_fit(self):
         from sklearn.ensemble import HistGradientBoostingRegressor
