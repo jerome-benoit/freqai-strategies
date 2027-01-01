@@ -211,6 +211,6 @@ jobs:
             -Dsonar.sources=.
             -Dsonar.tests=tests,test_reward_space_analysis_cli.py
             "-Dsonar.python.coverage.reportPaths=${{ steps.coverage.outputs.xml_path }}"
-            -Dsonar.exclusions=**/.venv/**,**/__pycache__/**,**/.pytest_cache/**
+            -Dsonar.exclusions=**/.venv/**,**/__pycache__/**,**/.pytest_cache/**,tests/**,test_reward_space_analysis_cli.py
             -Dsonar.qualitygate.wait=true
             -Dsonar.qualitygate.wait.timeout=300

@@ -2135,7 +2135,7 @@ class QuickAdapterV3(IStrategy):
         if not np.isfinite(best_rate) or not np.isfinite(boundary):
             return False
         return (
-            0 < boundary and boundary > best_rate
+            boundary > 0 and boundary > best_rate
             if state["trade_direction"] == QuickAdapterV3._TRADE_SHORT
             else 0 < boundary < best_rate
         )
