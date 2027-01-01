@@ -56,7 +56,7 @@ def strategy():
 
 def plot(model, trades, dataframe=None):
     with (
-        mock.patch.object(strategy_module.Trade, "get_trades_proxy", lambda pair, is_open: trades),
+        mock.patch.object(strategy_module.Trade, "get_trades_proxy", return_value=trades),
         mock.patch.object(QuickAdapterV3, "get_trade_exit_stage", return_value=0),
     ):
         return model.plot_annotations(
