@@ -2954,9 +2954,7 @@ class ReforceXY(BaseReinforcementLearningModel):
             journal_path.touch()
         try:
             return build_storage(journal_path)
-        except (
-            ReforceXY._JOURNAL_RECOVERABLE_ERRORS
-        ) as exc:  # NOSONAR(S5708) Exception-subclass tuple
+        except ReforceXY._JOURNAL_RECOVERABLE_ERRORS as exc:  # NOSONAR(S5708) exception tuple
             quarantined_path = ReforceXY._quarantine_journal(journal_path, exc)
             if quarantined_path is None:
                 raise

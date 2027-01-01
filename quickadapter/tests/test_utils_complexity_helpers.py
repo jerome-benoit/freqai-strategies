@@ -730,6 +730,35 @@ class TestBestParamsLoadingPaths(unittest.TestCase):
             self.assertEqual(returned, legacy)
             self.assertEqual(decoded, payload)
 
+    def test_repair_decoded_null_is_marked_for_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            path = Utils._optuna_best_params_path(base, "pair", "label")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("null", encoding="utf-8")
+            repaired = Utils._repair_optuna_best_params(path, "pair", "label", None)
+            self.assertIs(repaired, Utils._OPTUNA_DECODED_NULL)
+
+    def test_repair_decoded_null_reaches_label_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            path = Utils._optuna_best_params_path(base, "pair", "label")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{not json", encoding="utf-8")
+            logger = RecordingLogger()
+            calls = {"count": 0}
+
+            def flaky_load(fp, *args, **kwargs):
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    raise json.JSONDecodeError("bad", "{not json", 0)
+                return None
+
+            with mock.patch.object(Utils.json, "load", side_effect=flaky_load):
+                result = Utils.optuna_load_best_params(base, "pair", "label", logger)
+            self.assertIsNone(result)
+            self.assertTrue(any("not a dict" in warning for warning in logger.warnings))
+
     def test_corrupt_payload_is_quarantined(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             base = Path(raw)

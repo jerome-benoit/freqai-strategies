@@ -1149,6 +1149,44 @@ class TestModelConfigurationLogContract(QaTestCase):
             ],
         )
 
+    def test_optuna_label_detail_log_lines_cover_all_branches(self):
+        with temporary_directory() as temp:
+            model = QuickAdapterRegressorV3(config=model_config(temp))
+            base_context = {
+                "label_config": {"distance_metric": "minkowski"},
+                "formatted_label_weights": None,
+                "label_p_order": None,
+            }
+            messages = [
+                message
+                for _, message in QuickAdapterRegressorV3._optuna_label_detail_log_lines(
+                    model, base_context
+                )
+            ]
+            self.assertTrue(any("label_weights: [1.0, ...]" in message for message in messages))
+            self.assertTrue(
+                any("label_p_order:" in message and "default" in message for message in messages)
+            )
+
+            context = dict(base_context, formatted_label_weights=["0.25"], label_p_order=3)
+            messages = [
+                message
+                for _, message in QuickAdapterRegressorV3._optuna_label_detail_log_lines(
+                    model, context
+                )
+            ]
+            self.assertIn("  label_weights: [0.25]", messages)
+            self.assertIn("  label_p_order: 3", messages)
+
+            context = dict(base_context, label_config={"distance_metric": "euclidean"})
+            messages = [
+                message
+                for _, message in QuickAdapterRegressorV3._optuna_label_detail_log_lines(
+                    model, context
+                )
+            ]
+            self.assertFalse(any("label_p_order" in message for message in messages))
+
     def test_label_parameter_lines_emit_warnings_in_pair_order(self):
         with temporary_directory() as temp:
             model = QuickAdapterRegressorV3(config=model_config(temp))
