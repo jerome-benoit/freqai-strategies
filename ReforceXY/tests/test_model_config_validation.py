@@ -1,26 +1,25 @@
 """Unit tests for ReforceXY configuration validation in unset_unsupported."""
 
 import logging
-import tempfile
 import unittest
 from pathlib import Path
 
-from qa_support import QaTestCase, model_config
+from qa_support import QaTestCase, model_config, temporary_directory
 
 from ReforceXY.user_data.freqaimodels.ReforceXY import ReforceXY
 
 
 class UnsetUnsupportedTest(QaTestCase):
-    def _owner(self, temp: str) -> ReforceXY:
-        owner = ReforceXY(config=model_config(Path(temp)))
+    def _owner(self, path: Path) -> ReforceXY:
+        owner = ReforceXY(config=model_config(path))
         self.addCleanup(owner.close_envs)
         owner.recurrent = False
         owner.continual_learning = False
         return owner
 
     def test_invalid_environment_counts_default_to_safe_values(self):
-        with tempfile.TemporaryDirectory() as temp:
-            owner = self._owner(temp)
+        with temporary_directory() as path:
+            owner = self._owner(path)
             owner.n_envs = 0
             owner.n_eval_envs = "many"
             with self.assertLogs(level="WARNING") as caught:
@@ -31,8 +30,8 @@ class UnsetUnsupportedTest(QaTestCase):
             self.assertTrue(any("n_eval_envs=" in message for message in caught.output))
 
     def test_valid_values_are_left_untouched(self):
-        with tempfile.TemporaryDirectory() as temp:
-            owner = self._owner(temp)
+        with temporary_directory() as path:
+            owner = self._owner(path)
             owner.n_envs = 2
             owner.n_eval_envs = 2
             owner.multiprocessing = True
@@ -54,8 +53,8 @@ class UnsetUnsupportedTest(QaTestCase):
             self.assertEqual(owner.rl_config["tensorboard_throttle"], 4)
 
     def test_parallelism_requires_more_than_one_environment(self):
-        with tempfile.TemporaryDirectory() as temp:
-            owner = self._owner(temp)
+        with temporary_directory() as path:
+            owner = self._owner(path)
             owner.n_envs = 1
             owner.multiprocessing = True
             owner.n_eval_envs = 1
@@ -65,8 +64,8 @@ class UnsetUnsupportedTest(QaTestCase):
             self.assertFalse(owner.eval_multiprocessing)
 
     def test_plot_new_best_is_incompatible_with_multiprocessing(self):
-        with tempfile.TemporaryDirectory() as temp:
-            owner = self._owner(temp)
+        with temporary_directory() as path:
+            owner = self._owner(path)
             owner.n_envs = 2
             owner.multiprocessing = True
             owner.plot_new_best = True
@@ -76,8 +75,8 @@ class UnsetUnsupportedTest(QaTestCase):
             self.assertTrue(any("plot_new_best" in message for message in caught.output))
 
     def test_frame_stacking_repairs_invalid_and_redundant_values(self):
-        with tempfile.TemporaryDirectory() as temp:
-            owner = self._owner(temp)
+        with temporary_directory() as path:
+            owner = self._owner(path)
             owner.frame_stacking = -1
             owner.unset_unsupported()
             self.assertEqual(owner.frame_stacking, 0)
@@ -88,8 +87,8 @@ class UnsetUnsupportedTest(QaTestCase):
             self.assertTrue(any("frame_stacking=1" in message for message in caught.output))
 
     def test_invalid_trial_budgets_default_to_safe_values(self):
-        with tempfile.TemporaryDirectory() as temp:
-            owner = self._owner(temp)
+        with temporary_directory() as path:
+            owner = self._owner(path)
             owner.n_eval_steps = 0
             owner.n_eval_episodes = -1
             owner.optuna_purge_period = -2
@@ -99,8 +98,8 @@ class UnsetUnsupportedTest(QaTestCase):
             self.assertEqual(owner.optuna_purge_period, 0)
 
     def test_continuous_hyperopt_disables_purge_period(self):
-        with tempfile.TemporaryDirectory() as temp:
-            owner = self._owner(temp)
+        with temporary_directory() as path:
+            owner = self._owner(path)
             owner.rl_config_optuna = {"continuous": True}
             owner.optuna_purge_period = 4
             with self.assertLogs(level="WARNING") as caught:
@@ -109,15 +108,15 @@ class UnsetUnsupportedTest(QaTestCase):
             self.assertTrue(any("purge_period" in message for message in caught.output))
 
     def test_hold_potential_enables_state_info(self):
-        with tempfile.TemporaryDirectory() as temp:
-            owner = self._owner(temp)
+        with temporary_directory() as path:
+            owner = self._owner(path)
             owner.rl_config["model_reward_parameters"] = {"hold_potential_enabled": True}
             owner.unset_unsupported()
             self.assertTrue(owner.rl_config["add_state_info"])
 
     def test_throttle_is_normalized(self):
-        with tempfile.TemporaryDirectory() as temp:
-            owner = self._owner(temp)
+        with temporary_directory() as path:
+            owner = self._owner(path)
             owner.rl_config["tensorboard_throttle"] = 0
             owner.unset_unsupported()
             self.assertEqual(owner.rl_config["tensorboard_throttle"], 1)
@@ -126,8 +125,8 @@ class UnsetUnsupportedTest(QaTestCase):
             self.assertEqual(owner.rl_config["tensorboard_throttle"], 3)
 
     def test_stacking_conflicts_keep_their_values(self):
-        with tempfile.TemporaryDirectory() as temp:
-            owner = self._owner(temp)
+        with temporary_directory() as path:
+            owner = self._owner(path)
             owner.continual_learning = True
             owner.frame_stacking = 2
             owner.recurrent = True
@@ -147,8 +146,8 @@ class UnsetUnsupportedTest(QaTestCase):
         self.assertEqual(sanitized["seed"], 7)
 
     def test_warnings_attribute_to_the_public_entry_point(self):
-        with tempfile.TemporaryDirectory() as temp:
-            owner = self._owner(temp)
+        with temporary_directory() as path:
+            owner = self._owner(path)
             owner.n_envs = 0
             owner.n_eval_episodes = 0
             owner.multiprocessing = True

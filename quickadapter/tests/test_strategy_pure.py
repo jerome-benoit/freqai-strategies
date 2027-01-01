@@ -206,6 +206,36 @@ class BoundaryTest(QaTestCase):
             QuickAdapterV3._is_valid_final_take_profit_boundary(state(best_rate=np.nan))
         )
 
+    def test_a_short_boundary_must_be_positive(self):
+        short = state(trade_direction=SHORT, best_rate=-5.0, retracement_distance=1.0)
+        self.assertFalse(QuickAdapterV3._is_valid_final_take_profit_boundary(short))
+
+    def test_rates_are_valid_for_known_directions_only(self):
+        self.assertFalse(
+            QuickAdapterV3._final_take_profit_rates_are_valid(
+                best_rate=101.0,
+                retracement_distance=5.0,
+                open_rate=100.0,
+                trade_direction="sideways",
+            )
+        )
+        self.assertTrue(
+            QuickAdapterV3._final_take_profit_rates_are_valid(
+                best_rate=101.0,
+                retracement_distance=5.0,
+                open_rate=100.0,
+                trade_direction=LONG,
+            )
+        )
+        self.assertTrue(
+            QuickAdapterV3._final_take_profit_rates_are_valid(
+                best_rate=99.0,
+                retracement_distance=5.0,
+                open_rate=100.0,
+                trade_direction=SHORT,
+            )
+        )
+
 
 class AdvanceStateTest(QaTestCase):
     def test_a_long_best_rate_ratchets_upwards_only(self):

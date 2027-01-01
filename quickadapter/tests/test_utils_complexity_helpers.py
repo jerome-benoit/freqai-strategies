@@ -6,18 +6,16 @@ covered without leaning on the higher-level integration paths.
 
 import json
 import math
-import tempfile
 import unittest
-from pathlib import Path
 from unittest import mock
 
 import numpy as np
 import optuna
 import Utils
-from qa_support import RecordingLogger
+from qa_support import QaTestCase, RecordingLogger, temporary_directory
 
 
-class TestDistributionGuards(unittest.TestCase):
+class DistributionGuardsTest(QaTestCase):
     def test_insufficient_and_constant_samples_use_the_fallback(self) -> None:
         small = Utils.finite_sample(np.array([1.0]), positive_only=False)
         self.assertEqual(
@@ -81,7 +79,7 @@ class TestDistributionGuards(unittest.TestCase):
         self.assertTrue(any("Dropped 1/5" in message for message in logger.debugs))
 
 
-class TestRangeHelpers(unittest.TestCase):
+class RangeHelpersTest(QaTestCase):
     def test_default_validation_rejects_bad_intervals(self) -> None:
         cases = [
             ("a", 1.0, False, None, "defaults must be numeric"),
@@ -157,7 +155,7 @@ class TestRangeHelpers(unittest.TestCase):
         self.assertTrue(Utils._NumericValidator(max_value=1)(1))
 
 
-class TestWeightHelpers(unittest.TestCase):
+class WeightHelpersTest(QaTestCase):
     def test_drop_mask_validation(self) -> None:
         safe = np.array([1.0, 2.0])
         self.assertIs(Utils._apply_drop_mask(safe, None, safe.shape, "ctx"), safe)
@@ -185,7 +183,7 @@ class TestWeightHelpers(unittest.TestCase):
         np.testing.assert_array_equal(full, np.ones(2))
 
 
-class TestOptunaRangeHelpers(unittest.TestCase):
+class OptunaRangeHelpersTest(QaTestCase):
     def test_center_value_falls_back_to_the_midpoint(self) -> None:
         self.assertEqual(Utils._range_center_value("lr", 0.0, 1.0, set(), {"lr": None}), 0.5)
         self.assertEqual(Utils._range_center_value("lr", 0.01, 1.0, {"lr"}, {"lr": None}), 0.1)
@@ -244,7 +242,7 @@ class TestOptunaRangeHelpers(unittest.TestCase):
             )
 
 
-class TestOptunaStudyParameters(unittest.TestCase):
+class OptunaStudyParametersTest(QaTestCase):
     def test_every_regressor_suggests_a_parameter_set(self) -> None:
         expected = {
             "xgboost": {
@@ -390,7 +388,7 @@ class TestOptunaStudyParameters(unittest.TestCase):
         )
 
 
-class TestCollapseLogging(unittest.TestCase):
+class CollapseLoggingTest(QaTestCase):
     def test_non_finite_rescale_factor_reports_and_falls_back(self) -> None:
         logger = RecordingLogger()
         result = Utils.sanitize_and_renormalize(
@@ -437,7 +435,7 @@ def _label_payload(
     }
 
 
-class TestLabelBestParamsRejections(unittest.TestCase):
+class LabelBestParamsRejectionsTest(QaTestCase):
     def test_top_level_rejections(self) -> None:
         logger = RecordingLogger()
         cases = [
@@ -593,7 +591,7 @@ def _validate_label_params(params: object, logger: object, context: str) -> dict
     return out
 
 
-class TestLabelConfigHelpers(unittest.TestCase):
+class LabelConfigHelpersTest(QaTestCase):
     def test_invalid_default_falls_back_to_empty(self) -> None:
         logger = RecordingLogger()
         self.assertEqual(
@@ -696,10 +694,10 @@ class TestLabelConfigHelpers(unittest.TestCase):
             )
 
 
-class TestBestParamsLoadingPaths(unittest.TestCase):
+class BestParamsLoadingPathsTest(QaTestCase):
     def test_missing_directory_and_valid_round_trip(self) -> None:
-        with tempfile.TemporaryDirectory() as raw:
-            base = Path(raw)
+        with temporary_directory() as path:
+            base = path
             self.assertIsNone(Utils.optuna_load_best_params(base, "pair", "label"))
             path = Utils._optuna_best_params_path(base, "pair", "label")
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -711,14 +709,14 @@ class TestBestParamsLoadingPaths(unittest.TestCase):
             )
 
     def test_load_missing_file_returns_none(self) -> None:
-        with tempfile.TemporaryDirectory() as raw:
-            base = Path(raw)
+        with temporary_directory() as path:
+            base = path
             base.mkdir(parents=True, exist_ok=True)
             self.assertIsNone(Utils.optuna_load_best_params(base, "pair", "label"))
 
     def test_read_falls_back_to_legacy_file(self) -> None:
-        with tempfile.TemporaryDirectory() as raw:
-            base = Path(raw)
+        with temporary_directory() as path:
+            base = path
             path = Utils._optuna_best_params_path(base, "BTC/USDT", "label")
             legacy = base / "optuna-label-best-params-BTC.json"
             payload = _label_payload()
@@ -731,8 +729,8 @@ class TestBestParamsLoadingPaths(unittest.TestCase):
             self.assertEqual(decoded, payload)
 
     def test_repair_decoded_null_is_marked_for_validation(self) -> None:
-        with tempfile.TemporaryDirectory() as raw:
-            base = Path(raw)
+        with temporary_directory() as path:
+            base = path
             path = Utils._optuna_best_params_path(base, "pair", "label")
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("null", encoding="utf-8")
@@ -740,8 +738,8 @@ class TestBestParamsLoadingPaths(unittest.TestCase):
             self.assertIs(repaired, Utils._OPTUNA_DECODED_NULL)
 
     def test_repair_decoded_null_reaches_label_validation(self) -> None:
-        with tempfile.TemporaryDirectory() as raw:
-            base = Path(raw)
+        with temporary_directory() as path:
+            base = path
             path = Utils._optuna_best_params_path(base, "pair", "label")
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("{not json", encoding="utf-8")
@@ -760,8 +758,8 @@ class TestBestParamsLoadingPaths(unittest.TestCase):
             self.assertTrue(any("not a dict" in warning for warning in logger.warnings))
 
     def test_corrupt_payload_is_quarantined(self) -> None:
-        with tempfile.TemporaryDirectory() as raw:
-            base = Path(raw)
+        with temporary_directory() as path:
+            base = path
             path = Utils._optuna_best_params_path(base, "pair", "label")
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("{not json", encoding="utf-8")
@@ -772,8 +770,8 @@ class TestBestParamsLoadingPaths(unittest.TestCase):
             self.assertEqual(quarantined[0].read_text(encoding="utf-8"), "{not json")
 
     def test_decode_error_reraises_when_quarantine_unavailable(self) -> None:
-        with tempfile.TemporaryDirectory() as raw:
-            base = Path(raw)
+        with temporary_directory() as path:
+            base = path
             path = Utils._optuna_best_params_path(base, "pair", "label")
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("{not json", encoding="utf-8")
@@ -786,8 +784,8 @@ class TestBestParamsLoadingPaths(unittest.TestCase):
                 Utils.optuna_load_best_params(base, "pair", "label")
 
     def test_objective_identity_mismatch_and_match(self) -> None:
-        with tempfile.TemporaryDirectory() as raw:
-            base = Path(raw)
+        with temporary_directory() as path:
+            base = path
             path = Utils._optuna_best_params_path(base, "pair", "hp")
             path.parent.mkdir(parents=True, exist_ok=True)
             payload = {"objective_identity": "abc", "params": {"learning_rate": 0.1}}
@@ -807,8 +805,8 @@ class TestBestParamsLoadingPaths(unittest.TestCase):
             )
 
     def test_read_and_repair_helpers_report_status(self) -> None:
-        with tempfile.TemporaryDirectory() as raw:
-            base = Path(raw)
+        with temporary_directory() as path:
+            base = path
             path = Utils._optuna_best_params_path(base, "pair", "label")
             _, payload, status = Utils._read_optuna_best_params(
                 base, "pair", "label", path, None, None
@@ -846,7 +844,7 @@ class FakeTrial:
         return int(self.values.get(name, low))
 
 
-class TestLabelWeightAvailabilityHelpers(unittest.TestCase):
+class LabelWeightAvailabilityHelpersTest(QaTestCase):
     def test_weight_availability_uses_next_pivot_and_terminal_n(self) -> None:
         idx = np.array([0, 2, 3])
         known_at_positions = np.array([1, 5, 2, 9], dtype=np.int64)
@@ -893,7 +891,7 @@ class TestLabelWeightAvailabilityHelpers(unittest.TestCase):
         self.assertFalse(adaptive_knn)
 
 
-class TestWeightAndParameterBranches(unittest.TestCase):
+class WeightAndParameterBranchesTest(QaTestCase):
     def test_rolling_pivot_base_widens_availability(self) -> None:
         known = np.array([1, 5, 2, 4, 3], dtype=np.int64)
         self.assertEqual(Utils._rolling_pivot_base(known, 0, 5).tolist(), known.tolist())

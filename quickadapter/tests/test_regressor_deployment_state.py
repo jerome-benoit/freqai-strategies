@@ -1,9 +1,10 @@
 """Edge-case tests for the deployment-state helpers of QuickAdapterRegressorV3."""
 
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+
+from qa_support import QaTestCase, temporary_directory
 
 import quickadapter.user_data.freqaimodels.QuickAdapterRegressorV3 as MODULE
 from quickadapter.user_data.freqaimodels.QuickAdapterRegressorV3 import (
@@ -92,7 +93,7 @@ def cached_metadata(*, features=None, labels=None):
     }
 
 
-class TestDeploymentRegressorClass(unittest.TestCase):
+class TestDeploymentRegressorClass(QaTestCase):
     def test_supported_regressors_resolve(self):
         from catboost import CatBoostRegressor
         from lightgbm import LGBMRegressor
@@ -117,7 +118,7 @@ class TestDeploymentRegressorClass(unittest.TestCase):
         self.assertIsNone(instance._deployment_regressor_class())
 
 
-class TestDeploymentArtifactStaleness(unittest.TestCase):
+class TestDeploymentArtifactStaleness(QaTestCase):
     def test_each_guard_returns_stale(self):
         previous = {
             "model_filename": "cb_btc_1700000000",
@@ -160,12 +161,12 @@ class TestDeploymentArtifactStaleness(unittest.TestCase):
         )
 
 
-class TestDeploymentLoadingAndValidation(unittest.TestCase):
+class TestDeploymentLoadingAndValidation(QaTestCase):
     def test_cached_entry_is_used_when_available(self):
-        with tempfile.TemporaryDirectory() as root:
+        with temporary_directory() as path:
             model = XGBRegressor() if XGBRegressor else DummyRegressor()
             instance, dk = deployment_model(
-                live=True, model=model, cached=cached_metadata(), root=root
+                live=True, model=model, cached=cached_metadata(), root=path
             )
             with mock.patch.object(MODULE, "logger", mock.Mock(), create=True):
                 state = instance._resolve_deployment_state(dk, PAIR)
@@ -174,13 +175,13 @@ class TestDeploymentLoadingAndValidation(unittest.TestCase):
             self.assertIsNot(state[2], dk.label_pipeline)
 
     def test_coordinate_generation_mismatch_is_rejected(self):
-        with tempfile.TemporaryDirectory() as root:
+        with temporary_directory() as path:
             model = XGBRegressor() if XGBRegressor else DummyRegressor()
             cached = cached_metadata()
             cached[MODULE.METADATA][QuickAdapterRegressorV3._DEPLOYMENT_COORDINATE_MARKER_KEY] = (
                 "stale"
             )
-            instance, dk = deployment_model(live=True, model=model, cached=cached, root=root)
+            instance, dk = deployment_model(live=True, model=model, cached=cached, root=path)
             with (
                 mock.patch.object(MODULE, "logger", mock.Mock(), create=True),
                 self.assertRaises(Exception) as raised,
@@ -189,12 +190,12 @@ class TestDeploymentLoadingAndValidation(unittest.TestCase):
             self.assertIn("persisted deployment coordinate generation", str(raised.exception))
 
     def test_regressor_type_mismatch_is_rejected(self):
-        with tempfile.TemporaryDirectory() as root:
+        with temporary_directory() as path:
             instance, dk = deployment_model(
                 live=True,
                 model=DummyRegressor(),
                 cached=cached_metadata(),
-                root=root,
+                root=path,
             )
             with (
                 mock.patch.object(MODULE, "logger", mock.Mock(), create=True),
@@ -204,13 +205,13 @@ class TestDeploymentLoadingAndValidation(unittest.TestCase):
             self.assertIn("persisted regressor type differs", str(raised.exception))
 
     def test_feature_mismatch_is_rejected(self):
-        with tempfile.TemporaryDirectory() as root:
+        with temporary_directory() as path:
             model = XGBRegressor() if XGBRegressor else DummyRegressor()
             instance, dk = deployment_model(
                 live=True,
                 model=model,
                 cached=cached_metadata(features=["other"]),
-                root=root,
+                root=path,
             )
             with (
                 mock.patch.object(MODULE, "logger", mock.Mock(), create=True),
@@ -220,13 +221,13 @@ class TestDeploymentLoadingAndValidation(unittest.TestCase):
             self.assertIn("persisted features differ", str(raised.exception))
 
     def test_label_mismatch_is_rejected(self):
-        with tempfile.TemporaryDirectory() as root:
+        with temporary_directory() as path:
             model = XGBRegressor() if XGBRegressor else DummyRegressor()
             instance, dk = deployment_model(
                 live=True,
                 model=model,
                 cached=cached_metadata(labels=["other"]),
-                root=root,
+                root=path,
             )
             with (
                 mock.patch.object(MODULE, "logger", mock.Mock(), create=True),
@@ -236,10 +237,10 @@ class TestDeploymentLoadingAndValidation(unittest.TestCase):
             self.assertIn("persisted labels differ", str(raised.exception))
 
     def test_feature_pipeline_input_mismatch_is_rejected(self):
-        with tempfile.TemporaryDirectory() as root:
+        with temporary_directory() as path:
             model = XGBRegressor() if XGBRegressor else DummyRegressor()
             instance, dk = deployment_model(
-                live=True, model=model, cached=cached_metadata(), root=root
+                live=True, model=model, cached=cached_metadata(), root=path
             )
             instance.dd.meta_data_dictionary[PAIR][MODULE.FEATURE_PIPELINE].features_in = ["other"]
             with (
@@ -250,19 +251,19 @@ class TestDeploymentLoadingAndValidation(unittest.TestCase):
             self.assertIn("feature pipeline inputs", str(raised.exception))
 
     def test_disabled_continual_learning_returns_none(self):
-        with tempfile.TemporaryDirectory() as root:
-            instance, dk = deployment_model(continual=False, root=root)
+        with temporary_directory() as path:
+            instance, dk = deployment_model(continual=False, root=path)
             self.assertIsNone(instance._resolve_deployment_state(dk, PAIR))
 
     def test_backtest_context_with_foreign_path_returns_none(self):
-        with tempfile.TemporaryDirectory() as root:
+        with temporary_directory() as path:
             previous = {
                 "model_filename": "cb_btc_1700000000",
                 "trained_timestamp": 1700000000,
                 "data_path": "/outside",
             }
             instance, dk = deployment_model(
-                context={"window": 1}, pair_dict={PAIR: previous}, root=root
+                context={"window": 1}, pair_dict={PAIR: previous}, root=path
             )
             with mock.patch.object(QuickAdapterRegressorV3, "_load_deployment_artifacts") as loader:
                 result = instance._resolve_deployment_state(dk, PAIR, as_of_ts=1700000001)
@@ -270,27 +271,27 @@ class TestDeploymentLoadingAndValidation(unittest.TestCase):
             loader.assert_not_called()
 
     def test_missing_model_filename_returns_none(self):
-        with tempfile.TemporaryDirectory() as root:
-            instance, dk = deployment_model(root=root)
+        with temporary_directory() as path:
+            instance, dk = deployment_model(root=path)
             self.assertIsNone(instance._resolve_deployment_state(dk, PAIR))
 
     def test_missing_cutoff_returns_none(self):
-        with tempfile.TemporaryDirectory() as root:
+        with temporary_directory() as path:
             previous = {
                 "model_filename": "cb_btc_1700000000",
                 "trained_timestamp": 1700000000,
             }
-            instance, dk = deployment_model(pair_dict={PAIR: previous}, root=root)
+            instance, dk = deployment_model(pair_dict={PAIR: previous}, root=path)
             self.assertIsNone(instance._resolve_deployment_state(dk, PAIR))
 
     def test_backtest_load_failure_is_wrapped(self):
-        with tempfile.TemporaryDirectory() as root:
+        with temporary_directory() as path:
             previous = {
                 "model_filename": "cb_btc_1700000000",
                 "trained_timestamp": 1700000000,
                 "data_path": ".",
             }
-            instance, dk = deployment_model(pair_dict={PAIR: previous}, root=root)
+            instance, dk = deployment_model(pair_dict={PAIR: previous}, root=path)
             with (
                 mock.patch.object(MODULE, "logger", mock.Mock(), create=True),
                 self.assertRaises(Exception) as raised,
@@ -299,7 +300,7 @@ class TestDeploymentLoadingAndValidation(unittest.TestCase):
             self.assertIn("Cannot continue training", str(raised.exception))
 
 
-class TestDeploymentPipelineVerification(unittest.TestCase):
+class TestDeploymentPipelineVerification(QaTestCase):
     def test_pipeline_verification_accepts_matching_columns(self):
         dk = FakeDataKitchen(".")
         result = QuickAdapterRegressorV3._verify_deployment_pipelines(

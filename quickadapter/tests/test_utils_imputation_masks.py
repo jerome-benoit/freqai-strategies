@@ -9,6 +9,7 @@ import unittest
 
 import numpy as np
 import Utils
+from qa_support import QaTestCase
 
 NAN = float("nan")
 COEFFICIENTS = {"m1": 1.0, "m2": -1.0}
@@ -36,7 +37,7 @@ def _combined_metrics(**overrides: list[float]) -> dict[str, list[float]]:
     return metrics
 
 
-class TestSingleMetricImputationMasks(unittest.TestCase):
+class TestSingleMetricImputationMasks(QaTestCase):
     def test_empty_and_invalid_metric_shapes(self) -> None:
         empty = _masks("zscore", {"zscore": []})
         np.testing.assert_array_equal(empty.dependency_mask, np.zeros(3, dtype=bool))
@@ -82,7 +83,7 @@ class TestSingleMetricImputationMasks(unittest.TestCase):
         self.assertEqual(single.stable_release_index, 2)
 
 
-class TestCombinedImputationMasks(unittest.TestCase):
+class TestCombinedImputationMasks(QaTestCase):
     def test_leading_non_finite_components_release_together(self) -> None:
         masks = _masks("combined", _combined_metrics(m1=[NAN, NAN, 3.0], m2=[NAN, NAN, 3.0]))
         np.testing.assert_array_equal(masks.dependency_mask, np.array([True, True, False]))
@@ -120,7 +121,7 @@ class TestCombinedImputationMasks(unittest.TestCase):
         self.assertEqual(masks.stable_release_index, -1)
 
 
-class TestMaskHelperObjects(unittest.TestCase):
+class TestMaskHelperObjects(QaTestCase):
     def test_empty_masks_use_independent_arrays(self) -> None:
         masks = Utils._empty_imputation_masks(2)
         np.testing.assert_array_equal(masks.dependency_mask, np.zeros(2, dtype=bool))
