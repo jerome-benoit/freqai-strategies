@@ -148,16 +148,67 @@ jobs:
     name: Reward space analysis
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # Sonar scans only run for the upstream repository, never for
+      # dependabot or fork PRs. Reward space analysis is scanned only
+      # for pushes to main and PRs targeting main.
+      RUN_SONAR_SCAN: >-
+        ${{
+          github.repository == 'jerome-benoit/freqai-strategies'
+          && github.actor != 'dependabot[bot]'
+          && ((github.event_name == 'push' && github.ref == 'refs/heads/main')
+              || (github.event_name == 'pull_request'
+                  && github.event.pull_request.head.repo.full_name == github.repository
+                  && github.event.pull_request.base.ref == 'main'
+                  && github.event.pull_request.user.login != 'dependabot[bot]'))
+        }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: ReforceXY/reward_space_analysis/uv.lock
-      - name: Run analysis regressions
+      - name: Run analysis regressions with coverage
+        id: coverage
         working-directory: ReforceXY/reward_space_analysis
-        run: uv run --locked --extra dev pytest
+        run: |
+          coverage_dir="$(mktemp -d)"
+          uv run --locked --extra dev pytest \
+            --cov-report=term-missing \
+            --cov-report="xml:${coverage_dir}/coverage.xml"
+          printf 'xml_path=%s\n' "${coverage_dir}/coverage.xml" >> "$GITHUB_OUTPUT"
+      - name: Determine Sonar project version
+        id: sonar-version
+        if: env.RUN_SONAR_SCAN == 'true'
+        run: |
+          # The full history checkout makes the PR base revision reachable
+          # together with every sonar-baseline-* tag.
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            revision="${{ github.event.pull_request.base.sha }}"
+          else
+            revision="HEAD"
+          fi
+          version="$(git describe --tags --abbrev=0 --match 'sonar-baseline-*' "$revision")"
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: SonarQube Scan
+        if: env.RUN_SONAR_SCAN == 'true'
+        uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          args: >-
+            -Dsonar.projectKey=freqai-strategies-reward-space-analysis
+            "-Dsonar.projectVersion=${{ steps.sonar-version.outputs.version }}"
+            -Dsonar.organization=jerome-benoit
+            "-Dsonar.projectName=Reward Space Analysis"
+            -Dsonar.projectBaseDir=ReforceXY/reward_space_analysis
+            -Dsonar.sources=.
+            -Dsonar.tests=tests,test_reward_space_analysis_cli.py
+            "-Dsonar.python.coverage.reportPaths=${{ steps.coverage.outputs.xml_path }}"
+            -Dsonar.exclusions=**/.venv/**,**/__pycache__/**,**/.pytest_cache/**,tests/**,test_reward_space_analysis_cli.py
+            -Dsonar.qualitygate.wait=false
