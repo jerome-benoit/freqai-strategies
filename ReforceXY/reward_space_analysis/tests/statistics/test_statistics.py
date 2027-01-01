@@ -723,34 +723,28 @@ class TestStatistics(RewardSpaceTestBase):
         self.assertLess(hw_large, hw_small * 0.55)
 
     def test_stats_bootstrap_constant_distribution_exact_bounds(self):
-        """Constants retain their exact degenerate interval in both diagnostic modes."""
+        """Constant distributions retain their exact degenerate interval."""
         df = pd.DataFrame({"reward": np.full(40, 2.5)})
-        for strict in (False, True):
-            with self.subTest(strict_diagnostics=strict):
-                res = bootstrap_confidence_intervals(
-                    df,
-                    ["reward"],
-                    n_bootstrap=SCENARIOS.BOOTSTRAP_EXTENDED_ITERATIONS,
-                    strict_diagnostics=strict,
-                    independent_observations=True,
-                )
-                self.assertEqual(res, {"reward": (2.5, 2.5, 2.5)})
+        res = bootstrap_confidence_intervals(
+            df,
+            ["reward"],
+            n_bootstrap=SCENARIOS.BOOTSTRAP_EXTENDED_ITERATIONS,
+            independent_observations=True,
+        )
+        self.assertEqual(res, {"reward": (2.5, 2.5, 2.5)})
 
     def test_stats_bootstrap_percentiles_need_not_contain_mean(self):
         """A single resample yields its own mean, not a widened interval around the estimate."""
         df = pd.DataFrame({"reward": np.arange(10, dtype=float)})
-        for strict in (False, True):
-            with self.subTest(strict_diagnostics=strict):
-                with self.assertWarns(RewardDiagnosticsWarning):
-                    res = bootstrap_confidence_intervals(
-                        df,
-                        ["reward"],
-                        n_bootstrap=1,
-                        seed=SEEDS.BASE,
-                        strict_diagnostics=strict,
-                        independent_observations=True,
-                    )
-                self.assertEqual(res["reward"], (4.5, 3.7, 3.7))
+        with self.assertWarns(RewardDiagnosticsWarning):
+            res = bootstrap_confidence_intervals(
+                df,
+                ["reward"],
+                n_bootstrap=1,
+                seed=SEEDS.BASE,
+                independent_observations=True,
+            )
+        self.assertEqual(res["reward"], (4.5, 3.7, 3.7))
 
     def test_inference_helpers_require_independent_observations(self):
         """Inferential helpers reject dependent trajectory observations."""
