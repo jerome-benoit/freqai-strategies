@@ -3709,6 +3709,7 @@ def bootstrap_confidence_intervals(
     seed: int = 42,
     *,
     independent_observations: bool,
+    **_legacy_kwargs: Any,
 ) -> dict[str, tuple[float, float, float]]:
     """Compute bootstrap confidence intervals for metric means.
 
@@ -3716,7 +3717,15 @@ def bootstrap_confidence_intervals(
     Bounds are raw finite percentile estimates ordered low<=high and are not
     forced to contain the point estimate; constant metrics retain their exact
     degenerate interval in both strict and relaxed modes.
+
+    ``strict_diagnostics`` remains accepted for calling compatibility; it no
+    longer affects the calculation.
     """
+    if set(_legacy_kwargs) - {"strict_diagnostics"}:
+        raise TypeError(
+            "bootstrap_confidence_intervals() got unexpected keyword argument(s): "
+            f"{', '.join(sorted(set(_legacy_kwargs) - {'strict_diagnostics'}))}"
+        )
     if independent_observations is not True:
         raise ValueError("Stats: bootstrap intervals require independent_observations=True")
     if n_bootstrap < 1:
@@ -4965,13 +4974,6 @@ def _write_run_configuration(f: Any, ctx: _ReportContext) -> None:
         f.write(f"| bootstrap_resamples | {ctx.bootstrap_resamples} |\n")
         f.write(f"| pvalue_adjust_method | {ctx.adjust_method} |\n")
     f.write("|  |  |\n")
-    overrides_pairs = _render_override_pairs(ctx.reward_params)
-    if overrides_pairs:
-        f.write(f"| Overrides | {', '.join(sorted(overrides_pairs))} |\n")
-    else:
-        f.write("| Overrides | (none) |\n")
-    f.write("\n")
-    f.write(_MD_SEPARATOR)
 
 
 def _render_override_pairs(reward_params: RewardParams) -> list[str]:
