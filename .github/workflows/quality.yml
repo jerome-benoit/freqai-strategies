@@ -125,7 +125,7 @@ jobs:
           else
             revision="HEAD"
           fi
-          version="$(git describe --tags --abbrev=0 --match 'sonar-baseline-*' "$revision")"
+          version="$(git describe --tags --abbrev=0 --match 'sonar-baseline-*' "$revision" 2>/dev/null || git describe --tags --abbrev=0 --match 'sonar-baseline-*' HEAD 2>/dev/null || echo unknown)"
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
       - name: SonarQube Scan
         if: env.RUN_SONAR_SCAN == 'true'
@@ -143,6 +143,7 @@ jobs:
             "-Dsonar.python.coverage.reportPaths=${{ steps.coverage.outputs.xml_path }}"
             -Dsonar.exclusions=**/__pycache__/**,**/*.pyc
             -Dsonar.qualitygate.wait=true
+            -Dsonar.qualitygate.wait.timeout=300
 
   reward-space-analysis:
     name: Reward space analysis
@@ -177,7 +178,7 @@ jobs:
         id: coverage
         working-directory: ReforceXY/reward_space_analysis
         run: |
-          coverage_dir="$(mktemp -d)"
+          coverage_dir="$(mktemp -d "${RUNNER_TEMP}/coverage.XXXXXX")"
           uv run --locked --extra dev pytest \
             --cov-report=term-missing \
             --cov-report="xml:${coverage_dir}/coverage.xml"
@@ -193,7 +194,7 @@ jobs:
           else
             revision="HEAD"
           fi
-          version="$(git describe --tags --abbrev=0 --match 'sonar-baseline-*' "$revision")"
+          version="$(git describe --tags --abbrev=0 --match 'sonar-baseline-*' "$revision" 2>/dev/null || git describe --tags --abbrev=0 --match 'sonar-baseline-*' HEAD 2>/dev/null || echo unknown)"
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
       - name: SonarQube Scan
         if: env.RUN_SONAR_SCAN == 'true'
@@ -210,5 +211,6 @@ jobs:
             -Dsonar.sources=.
             -Dsonar.tests=tests,test_reward_space_analysis_cli.py
             "-Dsonar.python.coverage.reportPaths=${{ steps.coverage.outputs.xml_path }}"
-            -Dsonar.exclusions=**/.venv/**,**/__pycache__/**,**/.pytest_cache/**,tests/**,test_reward_space_analysis_cli.py
+            -Dsonar.exclusions=**/.venv/**,**/__pycache__/**,**/.pytest_cache/**
             -Dsonar.qualitygate.wait=true
+            -Dsonar.qualitygate.wait.timeout=300

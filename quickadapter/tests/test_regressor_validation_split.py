@@ -4,6 +4,7 @@ import unittest
 
 import numpy as np
 import pandas as pd
+from qa_support import QaTestCase
 
 import quickadapter.user_data.freqaimodels.QuickAdapterRegressorV3 as MODULE
 from quickadapter.user_data.freqaimodels.QuickAdapterRegressorV3 import (
@@ -50,7 +51,7 @@ def split_data(rows=20):
     }
 
 
-class TestValidationSplitEdges(unittest.TestCase):
+class TestValidationSplitEdges(QaTestCase):
     def test_missing_sample_weight_rows_are_reported(self):
         model = split_model(test_size=5)
         dictionary = split_data(rows=20)

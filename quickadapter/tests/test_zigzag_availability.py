@@ -9,9 +9,10 @@ import unittest
 
 import numpy as np
 import Utils
+from qa_support import QaTestCase
 
 
-class TestLargestRadiusBelowCap(unittest.TestCase):
+class TestLargestRadiusBelowCap(QaTestCase):
     def test_strict_and_non_strict_boundaries(self) -> None:
         self.assertEqual(Utils._largest_radius_below_cap(0.5, 10.0, 100, strict=True), 19)
         self.assertEqual(Utils._largest_radius_below_cap(0.5, 10.0, 100, strict=False), 20)
@@ -20,8 +21,9 @@ class TestLargestRadiusBelowCap(unittest.TestCase):
         self.assertEqual(Utils._largest_radius_below_cap(0.5, 100.0, 10, strict=True), 9)
 
 
-class TestPivotRadiusWindow(unittest.TestCase):
+class TestPivotRadiusWindow(QaTestCase):
     def setUp(self) -> None:
+        super().setUp()
         self.positions = np.array([0, 5, 20, 40], dtype=np.int64)
 
     def test_capped_sigma_uses_the_strict_radius(self) -> None:
@@ -48,8 +50,9 @@ class TestPivotRadiusWindow(unittest.TestCase):
         self.assertEqual(window.future_within_end, 15)
 
 
-class TestAvailabilityGoldenCases(unittest.TestCase):
+class TestAvailabilityGoldenCases(QaTestCase):
     def setUp(self) -> None:
+        super().setUp()
         self.pivots = np.array([0, 2, 16, 19, 27, 28, 30], dtype=np.int64)
         self.known = np.arange(36, dtype=np.int64)
 

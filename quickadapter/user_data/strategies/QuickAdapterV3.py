@@ -2003,6 +2003,8 @@ class QuickAdapterV3(IStrategy):
         trade_direction: LongShort,
     ) -> bool:
         """True when the stored rates can produce a valid trailing boundary."""
+        if trade_direction not in QuickAdapterV3._TRADE_DIRECTIONS_SET:
+            return False
         if trade_direction == QuickAdapterV3._TRADE_SHORT:
             rates_valid = best_rate < open_rate
         else:
@@ -2133,7 +2135,7 @@ class QuickAdapterV3(IStrategy):
         if not np.isfinite(best_rate) or not np.isfinite(boundary):
             return False
         return (
-            boundary > best_rate
+            0 < boundary and boundary > best_rate
             if state["trade_direction"] == QuickAdapterV3._TRADE_SHORT
             else 0 < boundary < best_rate
         )

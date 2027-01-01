@@ -2233,7 +2233,7 @@ class ZeroWeightDistanceFallbackTest(QaTestCase):
         self.assertFalse(np.allclose(weighted, expected, rtol=1e-12, atol=1e-12))
 
 
-class SelectionHelperEdges(unittest.TestCase):
+class SelectionHelperEdges(QaTestCase):
     def test_selection_matrix_validation_rejects_invalid_inputs(self):
         with self.assertRaises(ValueError):
             QuickAdapterRegressorV3._validate_selection_matrix(np.ones(3))
@@ -2260,7 +2260,7 @@ class SelectionHelperEdges(unittest.TestCase):
         self.assertEqual(same_weights.tolist(), [1.0, 2.0])
 
 
-class KMeansFitTest(unittest.TestCase):
+class KMeansFitTest(QaTestCase):
     def assert_pair_clusters(self, matrix, centers, labels):
         """The two well-separated pairs must form two clusters with mean centers."""
         self.assertEqual(centers.shape, (2, 2))
@@ -2287,7 +2287,7 @@ class KMeansFitTest(unittest.TestCase):
         self.assert_pair_clusters(matrix, centers, labels)
 
 
-class SelectionHelperBranchTest(unittest.TestCase):
+class SelectionHelperBranchTest(QaTestCase):
     def test_cluster_center_scores_supports_both_methods(self):
         centers = np.array([[0.0, 0.0], [3.0, 4.0], [1.0, 1.0]])
         permutation = np.array([2, 0, 1])

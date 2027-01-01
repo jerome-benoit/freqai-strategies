@@ -2,8 +2,6 @@
 
 import copy
 import json
-import tempfile
-from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -16,15 +14,22 @@ from freqtrade.exchange import timeframe_to_seconds
 from freqtrade.freqai.data_drawer import FEATURE_PIPELINE, METADATA, FreqaiDataDrawer
 from freqtrade.freqai.data_kitchen import FreqaiDataKitchen
 from optuna import TrialPruned, create_study
-from qa_support import PAIR, PROJECT_ROOT, QaTestCase, RecordingPolicy, model_config
+from qa_support import (
+    PAIR,
+    PROJECT_ROOT,
+    QaTestCase,
+    RecordingPolicy,
+    model_config,
+    temporary_directory,
+)
 
 from ReforceXY.user_data.freqaimodels.ReforceXY import Actions, MyRLEnv, ReforceXY
 
 
 class TrainingObservationsTest(QaTestCase):
     def test_pairlist_free_training_costs_follow_each_pair_and_explicit_fee(self):
-        with tempfile.TemporaryDirectory() as temp:
-            config = model_config(temp)
+        with temporary_directory() as path:
+            config = model_config(path)
             model = ReforceXY(config=config)
             model.live = True
             model.can_short = True
@@ -60,8 +65,8 @@ class TrainingObservationsTest(QaTestCase):
                         self.assertAlmostEqual(env.get_unrealized_profit(), expected)
 
     def test_missing_exchange_requires_costs_and_preserves_exchange_errors(self):
-        with tempfile.TemporaryDirectory() as temp:
-            config = model_config(temp)
+        with temporary_directory() as path:
+            config = model_config(path)
             model = ReforceXY(config=config)
             model.live = True
             model.can_short = False
@@ -92,8 +97,8 @@ class TrainingObservationsTest(QaTestCase):
 
     def test_dqn_eligibility_restart_and_chronology(self):
         for algorithm in ("DQN", "QRDQN"):
-            with self.subTest(algorithm=algorithm), tempfile.TemporaryDirectory() as temp:
-                config = model_config(temp)
+            with self.subTest(algorithm=algorithm), temporary_directory() as path:
+                config = model_config(path)
                 info = config["freqai"]
                 info["continual_learning"] = True
                 info["feature_parameters"]["shuffle_after_split"] = True
@@ -121,7 +126,7 @@ class TrainingObservationsTest(QaTestCase):
                 for column in ("open", "high", "low", "close"):
                     frame[f"%-raw_{column}"] = 100 + np.arange(64) * 0.1
                 dk = FreqaiDataKitchen(config, live=True, pair=PAIR)
-                dk.data_path = Path(temp) / "initial"
+                dk.data_path = path / "initial"
                 dk.model_filename = "cb_btc_initial"
                 dk.label_list = ["&-action"]
                 dk.training_features_list = [c for c in frame if c.startswith("%")]
@@ -154,7 +159,7 @@ class TrainingObservationsTest(QaTestCase):
                 compatible, pipeline = model._resolve_deployment_state(dk, dk.pair)
                 previous_updates = compatible._n_updates
                 continued_dk = FreqaiDataKitchen(config, live=True, pair=dk.pair)
-                continued_dk.data_path = Path(temp) / "continued"
+                continued_dk.data_path = path / "continued"
                 continued_dk.data_path.mkdir()
                 model.fit(
                     dk.data_dictionary,
@@ -233,8 +238,8 @@ class TrainingObservationsTest(QaTestCase):
                 self.assertTrue(np.isfinite(score))
 
     def test_backtest_rejects_future_archive_but_continues_from_earlier_saved_window(self):
-        with tempfile.TemporaryDirectory() as temp:
-            config = model_config(temp)
+        with temporary_directory() as path:
+            config = model_config(path)
             info = config["freqai"]
             info["continual_learning"] = True
             info["rl_config"]["model_type"] = "DQN"
@@ -344,8 +349,8 @@ class TrainingObservationsTest(QaTestCase):
 
     def test_backtest_archive_continuation_preserves_explicit_cpu_placement(self):
         for algorithm in ("DQN", "QRDQN"):
-            with self.subTest(algorithm=algorithm), tempfile.TemporaryDirectory() as temp:
-                config = model_config(temp)
+            with self.subTest(algorithm=algorithm), temporary_directory() as path:
+                config = model_config(path)
                 info = config["freqai"]
                 info["continual_learning"] = True
                 info["data_split_parameters"]["test_size"] = 0
@@ -387,7 +392,7 @@ class TrainingObservationsTest(QaTestCase):
                 owner.live = False
                 current = copy.copy(dk)
                 current.live = False
-                current.data_path = Path(temp) / "continued"
+                current.data_path = path / "continued"
                 current.data_path.mkdir()
                 restored, pipeline = owner._resolve_deployment_state(
                     current, dk.pair, as_of_ts=timestamp + 300
@@ -432,10 +437,10 @@ class TrainingObservationsTest(QaTestCase):
 
     def test_backtest_continuation_binds_policy_pipeline_and_replay_to_the_artifact(self):
         for algorithm in ("DQN", "QRDQN"):
-            with self.subTest(algorithm=algorithm), tempfile.TemporaryDirectory() as temp:
+            with self.subTest(algorithm=algorithm), temporary_directory() as path:
 
                 def deployment(algorithm, day, offset, seed, gamma, reward):
-                    config = model_config(temp)
+                    config = model_config(path)
                     info = config["freqai"]
                     info["identifier"] = f"artifact-{algorithm}-{seed}"
                     info["continual_learning"] = True
@@ -579,11 +584,11 @@ class TrainingObservationsTest(QaTestCase):
                 self.assertIs(owner.dd.model_dictionary[pair], future_model)
 
     def test_provenance_does_not_change_other_drawers(self):
-        with tempfile.TemporaryDirectory() as temp:
-            config = model_config(temp)
+        with temporary_directory() as path:
+            config = model_config(path)
             model = ReforceXY(config=config)
             self.addCleanup(model.close_envs)
-            drawer = FreqaiDataDrawer(Path(temp), config)
+            drawer = FreqaiDataDrawer(path, config)
             pair = PAIR
             date = pd.Timestamp("2026-01-01", tz="UTC")
             drawer.historic_predictions[pair] = pd.DataFrame(
@@ -603,8 +608,8 @@ class TrainingObservationsTest(QaTestCase):
             )
 
     def test_resolve_model_params_covers_hyperopt_disabled_and_fallback_paths(self):
-        with tempfile.TemporaryDirectory() as temp:
-            owner = ReforceXY(config=model_config(temp))
+        with temporary_directory() as path:
+            owner = ReforceXY(config=model_config(path))
             self.addCleanup(owner.close_envs)
             dk_stub = SimpleNamespace(pair=PAIR)
             owner.hyperopt = False
@@ -623,8 +628,8 @@ class TrainingObservationsTest(QaTestCase):
                 )
 
     def test_teardown_after_training_ends_progressbar_and_closes_env(self):
-        with tempfile.TemporaryDirectory() as temp:
-            owner = ReforceXY(config=model_config(temp))
+        with temporary_directory() as path:
+            owner = ReforceXY(config=model_config(path))
             self.addCleanup(owner.close_envs)
             progressbar = mock.Mock()
             owner.progressbar_callback = progressbar
@@ -634,8 +639,8 @@ class TrainingObservationsTest(QaTestCase):
             model.env.close.assert_called_once()
 
     def test_prune_infeasible_params_rejects_impossible_combinations(self):
-        with tempfile.TemporaryDirectory() as temp:
-            owner = ReforceXY(config=model_config(temp))
+        with temporary_directory() as path:
+            owner = ReforceXY(config=model_config(path))
             self.addCleanup(owner.close_envs)
             owner.model_type = "PPO"
             owner.n_envs = 4
@@ -679,8 +684,8 @@ class TrainingObservationsTest(QaTestCase):
                 )
 
     def test_finalize_trial_outcome_raises_and_returns_best_reward(self):
-        with tempfile.TemporaryDirectory() as temp:
-            owner = ReforceXY(config=model_config(temp))
+        with temporary_directory() as path:
+            owner = ReforceXY(config=model_config(path))
             self.addCleanup(owner.close_envs)
             owner.optuna_eval_callback = SimpleNamespace(is_pruned=False, best_mean_reward=1.5)
             self.assertEqual(owner._finalize_trial_outcome("s", False), 1.5)
@@ -691,8 +696,8 @@ class TrainingObservationsTest(QaTestCase):
                 owner._finalize_trial_outcome("s", False)
 
     def test_train_trial_handles_nan_errors_updates_and_cleanup(self):
-        with tempfile.TemporaryDirectory() as temp:
-            owner = ReforceXY(config=model_config(temp))
+        with temporary_directory() as path:
+            owner = ReforceXY(config=model_config(path))
             self.addCleanup(owner.close_envs)
             owner.activate_tensorboard = True
             owner.progressbar_callback = mock.Mock()
@@ -704,7 +709,7 @@ class TrainingObservationsTest(QaTestCase):
             )
             trial = SimpleNamespace(number=0)
             dk = SimpleNamespace(
-                data_path=Path(temp),
+                data_path=path,
                 data_dictionary={
                     "train_features": pd.DataFrame(),
                     "test_features": pd.DataFrame(),
@@ -782,11 +787,11 @@ class TrainingObservationsTest(QaTestCase):
             self.assertEqual(eval_env.close.call_count, 9)
 
     def test_resolve_best_checkpoint_returns_none_when_archive_unreadable(self):
-        with tempfile.TemporaryDirectory() as temp:
-            owner = ReforceXY(config=model_config(temp))
+        with temporary_directory() as path:
+            owner = ReforceXY(config=model_config(path))
             self.addCleanup(owner.close_envs)
             owner.eval_callback = SimpleNamespace(best_mean_reward=1.0)
-            archive = Path(temp) / "best_model.zip"
+            archive = path / "best_model.zip"
             archive.write_bytes(b"not a zip archive")
             with mock.patch.object(owner, "MODELCLASS") as model_class:
                 model_class.load.side_effect = OSError("corrupt archive")
@@ -795,8 +800,8 @@ class TrainingObservationsTest(QaTestCase):
 
     def test_fit_live_predictions_skips_valueless_label_columns(self):
         pair = PAIR
-        with tempfile.TemporaryDirectory() as temp:
-            config = model_config(temp)
+        with temporary_directory() as path:
+            config = model_config(path)
             config["freqai"]["fit_live_predictions_candles"] = 3
             model = ReforceXY(config=config)
             model.live = False
@@ -848,8 +853,8 @@ class TrainingObservationsTest(QaTestCase):
     def test_native_bootstrap_append_and_restart_provenance(self):
         pair = PAIR
         marker = "_freqai_strategies_produced"
-        with tempfile.TemporaryDirectory() as temp:
-            config = model_config(temp)
+        with temporary_directory() as path:
+            config = model_config(path)
             config["freqai"]["fit_live_predictions_candles"] = 3
             model = ReforceXY(config=config)
             model.live = True
@@ -954,8 +959,8 @@ class TrainingObservationsTest(QaTestCase):
     def test_native_schema_extension_and_restart_preserve_unknown_metadata(self):
         pair = PAIR
         marker = "_freqai_strategies_produced"
-        with tempfile.TemporaryDirectory() as temp:
-            config = model_config(temp)
+        with temporary_directory() as path:
+            config = model_config(path)
             config["freqai"]["fit_live_predictions_candles"] = 6
             model = ReforceXY(config=config)
             model.live = True
@@ -1056,8 +1061,8 @@ class TrainingObservationsTest(QaTestCase):
     def test_native_expiration_ignores_stale_production_and_resume_records_real_zero(self):
         pair = PAIR
         marker = "_freqai_strategies_produced"
-        with tempfile.TemporaryDirectory() as temp:
-            config = model_config(temp)
+        with temporary_directory() as path:
+            config = model_config(path)
             config["freqai"]["fit_live_predictions_candles"] = 3
             model = ReforceXY(config=config)
             model.live = True
@@ -1121,8 +1126,8 @@ class TrainingObservationsTest(QaTestCase):
     def test_partially_marked_history_restores_provable_observations(self):
         pair = PAIR
         marker = "_freqai_strategies_produced"
-        with tempfile.TemporaryDirectory() as temp:
-            config = model_config(temp)
+        with temporary_directory() as path:
+            config = model_config(path)
             config["freqai"]["fit_live_predictions_candles"] = 4
             source = ReforceXY(config=config)
             self.addCleanup(source.close_envs)
@@ -1187,8 +1192,8 @@ class TrainingObservationsTest(QaTestCase):
         marker = "_freqai_strategies_produced"
         date = pd.Timestamp("2026-01-01", tz="UTC")
         for statuses, markers in (([1, 0], None), ([0, 0], [True, False])):
-            with self.subTest(markers=markers), tempfile.TemporaryDirectory() as temp:
-                config = model_config(temp)
+            with self.subTest(markers=markers), temporary_directory() as path:
+                config = model_config(path)
                 config["freqai"]["fit_live_predictions_candles"] = 3
                 source = ReforceXY(config=config)
                 self.addCleanup(source.close_envs)
@@ -1259,8 +1264,8 @@ class TrainingObservationsTest(QaTestCase):
         self.assertAlmostEqual(dk.data["labels_std"]["&-action"], np.std([1.0, 2.0, 3.0]))
 
     def test_frame_validity_and_gap_reset(self):
-        with tempfile.TemporaryDirectory() as temp:
-            model = ReforceXY(config=model_config(temp))
+        with temporary_directory() as path:
+            model = ReforceXY(config=model_config(path))
             self.addCleanup(model.close_envs)
             model.live = True
             model.frame_stacking = 2

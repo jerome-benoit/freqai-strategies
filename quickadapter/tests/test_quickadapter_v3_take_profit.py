@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pandas as pd
+from qa_support import QaTestCase
 from QuickAdapterV3 import EXTREMA_COLUMN, QuickAdapterV3
 
 FROZEN = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
@@ -45,7 +46,7 @@ def normalised_state(**overrides):
     return state
 
 
-class TestTakeProfitHistoryEdges(unittest.TestCase):
+class TestTakeProfitHistoryEdges(QaTestCase):
     def test_non_dict_history_is_replaced(self):
         trade = FakeTrade({"history": "not-a-dict"})
         QuickAdapterV3.safe_append_trade_take_profit_price(trade_model(), trade, 100.0, 2)
@@ -124,7 +125,7 @@ class TestTakeProfitHistoryEdges(unittest.TestCase):
         self.assertTrue(math.isnan(recorded[0][1]))
 
 
-class TestFinalTakeProfitStateEdges(unittest.TestCase):
+class TestFinalTakeProfitStateEdges(QaTestCase):
     def normalise(self, state, **kwargs):
         params = {
             "exit_stage": 2,
@@ -235,7 +236,7 @@ class OpenTrade:
         pass
 
 
-class TestExitStageShortCircuit(unittest.TestCase):
+class TestExitStageShortCircuit(QaTestCase):
     def test_open_orders_stop_before_exit_stage_lookup(self):
         frame = pd.DataFrame(
             {

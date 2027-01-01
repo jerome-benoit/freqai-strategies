@@ -308,7 +308,7 @@ class TestTimeseriesSplitEdges(QaTestCase):
             QuickAdapterRegressorV3._normalize_objective_values(np.ones((2, 1)), [])
 
 
-class TestOptunaOptimiseEdges(unittest.TestCase):
+class TestOptunaOptimiseEdges(QaTestCase):
     class FakeStudy:
         def __init__(self):
             self.user_attrs = {}

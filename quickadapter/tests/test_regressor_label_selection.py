@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 import numpy as np
-from qa_support import RecordingLogger
+from qa_support import QaTestCase, RecordingLogger
 
 import quickadapter.user_data.freqaimodels.QuickAdapterRegressorV3 as MODULE
 from quickadapter.user_data.freqaimodels.QuickAdapterRegressorV3 import (
@@ -25,7 +25,7 @@ def _stub(**ft_params: object) -> QuickAdapterRegressorV3:
     return model
 
 
-class TestLabelWeightsValidation(unittest.TestCase):
+class TestLabelWeightsValidation(QaTestCase):
     def test_none_and_valid_weights(self) -> None:
         np.testing.assert_array_equal(
             QuickAdapterRegressorV3._validate_label_weights(None, 3, ctx="label_weights"),
@@ -71,7 +71,7 @@ class TestLabelWeightsValidation(unittest.TestCase):
         self.assertEqual(len(logger.warnings), 1)
 
 
-class TestLabelMethodConfigDispatch(unittest.TestCase):
+class TestLabelMethodConfigDispatch(QaTestCase):
     _CASES = (
         ("compromise_programming", "distance"),
         ("topsis", "distance"),
@@ -125,7 +125,7 @@ class TestLabelMethodConfigDispatch(unittest.TestCase):
             model._resolve_label_method_config(density)
 
 
-class TestOptunaLabelCandleCycle(unittest.TestCase):
+class TestOptunaLabelCandleCycle(QaTestCase):
     def _model(self, rng_seed: int = 7) -> QuickAdapterRegressorV3:
         model = QuickAdapterRegressorV3.__new__(QuickAdapterRegressorV3)
         model.pairs = ["ETH/USDT", "BTC/USDT", "XRP/USDT"]
