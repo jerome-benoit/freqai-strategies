@@ -36,10 +36,6 @@ class _PyTestAdapter(unittest.TestCase):
     required by shared helpers in tests.helpers.
     """
 
-    def runTest(self):
-        # Required abstract method; no-op for adapter usage.
-        pass
-
 
 @pytest.mark.robustness
 def test_validate_reward_parameters_strict_failure_batch():

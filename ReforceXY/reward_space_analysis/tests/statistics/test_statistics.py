@@ -295,8 +295,9 @@ class TestStatistics(RewardSpaceTestBase):
             if len(idle_data) > 10:
                 idle_dur = idle_data["idle_duration"].to_numpy(dtype=float)
                 idle_rew = idle_data["reward_idle"].to_numpy(dtype=float)
-                self.assertTrue(
-                    len(idle_dur) == len(idle_rew),
+                self.assertEqual(
+                    len(idle_dur),
+                    len(idle_rew),
                     "Idle duration and reward arrays should have same length",
                 )
                 self.assertTrue(
@@ -808,8 +809,10 @@ class TestStatistics(RewardSpaceTestBase):
                     profit_aim=PARAMS.PROFIT_AIM,
                     risk_reward_ratio=PARAMS.RISK_REWARD_RATIO,
                     seed=SEEDS.BASE,
-                    bootstrap_resamples=SCENARIOS.BOOTSTRAP_EXTENDED_ITERATIONS,
-                    skip_feature_analysis=True,
+                    options=reward_space_analysis._StatisticalReportOptions(
+                        bootstrap_resamples=SCENARIOS.BOOTSTRAP_EXTENDED_ITERATIONS,
+                        skip_feature_analysis=True,
+                    ),
                     **inference_kwargs,
                 )
                 content = (self.output_path / "statistical_analysis.md").read_text(encoding="utf-8")
@@ -885,9 +888,11 @@ class TestStatistics(RewardSpaceTestBase):
                     PARAMS.PROFIT_AIM,
                     PARAMS.RISK_REWARD_RATIO,
                     SEEDS.BASE,
-                    skip_partial_dependence=True,
-                    rf_n_jobs=1,
-                    perm_n_jobs=1,
+                    options=reward_space_analysis._StatisticalReportOptions(
+                        skip_partial_dependence=True,
+                        rf_n_jobs=1,
+                        perm_n_jobs=1,
+                    ),
                 )
                 exported = pd.read_csv(self.output_path / "feature_importance.csv")
                 pd.testing.assert_frame_equal(
@@ -910,27 +915,16 @@ class TestStatistics(RewardSpaceTestBase):
             (0.0, -np.inf, 1.0),
             (0.0, 0.0, np.inf),
         ):
-            for strict in (False, True):
-                with (
-                    self.subTest(bounds=bounds, strict_diagnostics=strict),
-                    self.assertRaises(AssertionError),
-                ):
-                    reward_space_analysis._validate_bootstrap_results(
-                        {"reward": bounds}, strict_diagnostics=strict
-                    )
+            with self.subTest(bounds=bounds), self.assertRaises(AssertionError):
+                reward_space_analysis._validate_bootstrap_results({"reward": bounds})
 
     def test_stats_diagnostics_rejects_fabricated_constant_fallbacks(self):
         """A constant marker cannot turn invalid statistics into synthetic moments or R²."""
         for key in ("reward_skewness", "reward_anderson_stat", "reward_qq_r_squared"):
-            for strict in (False, True):
-                with (
-                    self.subTest(key=key, strict_diagnostics=strict),
-                    self.assertRaises(AssertionError),
-                ):
-                    reward_space_analysis._validate_distribution_diagnostics(
-                        {"reward_constant": True, "reward_std": 0.0, key: np.nan},
-                        strict_diagnostics=strict,
-                    )
+            with self.subTest(key=key), self.assertRaises(AssertionError):
+                reward_space_analysis._validate_distribution_diagnostics(
+                    {"reward_constant": True, "reward_std": 0.0, key: np.nan}
+                )
 
     def test_distribution_shift_uses_finite_observations(self):
         """One infinite PnL cannot erase a distribution with enough finite samples."""
