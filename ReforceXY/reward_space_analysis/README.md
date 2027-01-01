@@ -959,6 +959,12 @@ Coverage threshold enforced: 85% (`--cov-fail-under=85` in `pyproject.toml`).
 Full coverage, invariants, markers, smoke policy, and maintenance workflow:
 [tests/README.md](./tests/README.md).
 
+CI runs the same suite with coverage and a SonarCloud scan on pushes to
+`main` and same-repo pull requests targeting `main` in the upstream
+repository (Dependabot PRs excluded; project
+`freqai-strategies-reward-space-analysis`, default quality gate). During
+bootstrap the job does not wait for the gate verdict.
+
 ---
 
 ## Troubleshooting
