@@ -5276,61 +5276,59 @@ class _PbrsInvarianceAssessment:
     exit_additive_effective: bool
 
 
-def _assess_pbrs_invariance(ctx: _ReportContext) -> _PbrsInvarianceAssessment:
-    """Classify PBRS invariance evidence without writing the report."""
-    df = ctx.df
+@dataclasses.dataclass
+class _PbrsConfiguration:
+    """Resolved PBRS configuration evidence."""
+
+    exit_potential_mode: str | None
+    entry_additive_enabled_raw: bool | None
+    exit_additive_enabled_raw: bool | None
+    entry_additive_effective: bool
+    exit_additive_effective: bool
+    additives_suppressed: bool
+
+
+def _read_pbrs_configuration(ctx: _ReportContext) -> _PbrsConfiguration:
+    """Resolve raw and effective additive enablement from reward parameters."""
     reward_params = ctx.reward_params
     classification_metadata_available = ctx.classification_metadata_available
     classification_metadata_valid = ctx.classification_metadata_valid
     raw_exit_potential_mode = ctx.raw_exit_potential_mode
-
-    # Get configuration for proper invariance assessment
-    if classification_metadata_available:
-        exit_potential_mode: str | None = (
-            raw_exit_potential_mode
-            if isinstance(raw_exit_potential_mode, str)
-            else repr(raw_exit_potential_mode)
-        )
-        entry_additive_enabled_raw: bool | None = _get_bool_param(
-            reward_params, "entry_additive_enabled", False
-        )
-        exit_additive_enabled_raw: bool | None = _get_bool_param(
-            reward_params, "exit_additive_enabled", False
-        )
-        if classification_metadata_valid:
-            (
-                entry_additive_effective,
-                exit_additive_effective,
-                additives_suppressed,
-            ) = _resolve_additive_enablement(
-                exit_potential_mode,
-                entry_additive_enabled_raw,
-                exit_additive_enabled_raw,
-            )
-        else:
-            entry_additive_effective = False
-            exit_additive_effective = False
-            additives_suppressed = False
-    else:
-        exit_potential_mode = None
-        entry_additive_enabled_raw = None
-        exit_additive_enabled_raw = None
-        entry_additive_effective = False
-        exit_additive_effective = False
-        additives_suppressed = False
-
-    evidence = (
-        verify_pbrs_trajectory(df, _get_potential_gamma(reward_params))
-        if classification_metadata_available
-        else {
-            "verified": False,
-            "reason": "Trajectory verification skipped without reward configuration evidence",
-        }
+    if not classification_metadata_available:
+        return _PbrsConfiguration(None, None, None, False, False, False)
+    exit_potential_mode = (
+        raw_exit_potential_mode
+        if isinstance(raw_exit_potential_mode, str)
+        else repr(raw_exit_potential_mode)
     )
-    canonical_configuration = classification_metadata_valid and (
-        exit_potential_mode in ("canonical", "non_canonical")
-        and not (entry_additive_effective or exit_additive_effective)
+    entry_additive_enabled_raw = _get_bool_param(reward_params, "entry_additive_enabled", False)
+    exit_additive_enabled_raw = _get_bool_param(reward_params, "exit_additive_enabled", False)
+    if not classification_metadata_valid:
+        return _PbrsConfiguration(
+            exit_potential_mode,
+            entry_additive_enabled_raw,
+            exit_additive_enabled_raw,
+            False,
+            False,
+            False,
+        )
+    entry_additive_effective, exit_additive_effective, additives_suppressed = (
+        _resolve_additive_enablement(
+            exit_potential_mode, entry_additive_enabled_raw, exit_additive_enabled_raw
+        )
     )
+    return _PbrsConfiguration(
+        exit_potential_mode,
+        entry_additive_enabled_raw,
+        exit_additive_enabled_raw,
+        entry_additive_effective,
+        exit_additive_effective,
+        additives_suppressed,
+    )
+
+
+def _check_observed_additive_issues(df: pd.DataFrame) -> list[str]:
+    """Issues when observed additive columns are missing or non-zero."""
     observed_additive_issues = []
     for column in ("reward_entry_additive", "reward_exit_additive"):
         if column not in df.columns:
@@ -5341,17 +5339,84 @@ def _assess_pbrs_invariance(ctx: _ReportContext) -> _PbrsInvarianceAssessment:
             observed_additive_issues.append(f"{column} contains non-finite values")
         elif not np.allclose(observed, 0.0, atol=PBRS_INVARIANCE_TOL, rtol=0):
             observed_additive_issues.append(f"{column} contains non-zero values")
-    canonical_observations = not observed_additive_issues
+    return observed_additive_issues
 
-    if not classification_metadata_available or not classification_metadata_valid:
-        status = "Not verified"
-    elif not canonical_configuration:
-        status = "Non-canonical: not verified"
-    elif evidence["verified"] and canonical_observations:
-        status = "Canonical: observed PBRS verified"
+
+def _assess_pbrs_invariance(ctx: _ReportContext) -> _PbrsInvarianceAssessment:
+    """Classify PBRS invariance evidence without writing the report."""
+    df = ctx.df
+    reward_params = ctx.reward_params
+    classification_metadata_available = ctx.classification_metadata_available
+    classification_metadata_valid = ctx.classification_metadata_valid
+    raw_exit_potential_mode = ctx.raw_exit_potential_mode
+    config = _read_pbrs_configuration(ctx)
+    if classification_metadata_available:
+        evidence = verify_pbrs_trajectory(df, _get_potential_gamma(reward_params))
     else:
-        status = "Not verified"
+        evidence = {
+            "verified": False,
+            "reason": "Trajectory verification skipped without reward configuration evidence",
+        }
+    canonical_configuration = classification_metadata_valid and (
+        config.exit_potential_mode in ("canonical", "non_canonical")
+        and not (config.entry_additive_effective or config.exit_additive_effective)
+    )
+    observed_additive_issues = _check_observed_additive_issues(df)
+    canonical_observations = not observed_additive_issues
+    status = _pbrs_invariance_status(
+        classification_metadata_available,
+        classification_metadata_valid,
+        canonical_configuration,
+        evidence,
+        canonical_observations,
+    )
+    invariance_note = _pbrs_invariance_note(
+        classification_metadata_available,
+        classification_metadata_valid,
+        canonical_configuration,
+        raw_exit_potential_mode,
+        config,
+        observed_additive_issues,
+        evidence,
+    )
+    return _PbrsInvarianceAssessment(
+        status=status,
+        note=invariance_note,
+        exit_potential_mode=config.exit_potential_mode,
+        entry_additive_enabled_raw=config.entry_additive_enabled_raw,
+        exit_additive_enabled_raw=config.exit_additive_enabled_raw,
+        entry_additive_effective=config.entry_additive_effective,
+        exit_additive_effective=config.exit_additive_effective,
+    )
 
+
+def _pbrs_invariance_status(
+    classification_metadata_available: bool,
+    classification_metadata_valid: bool,
+    canonical_configuration: bool,
+    evidence: dict[str, Any],
+    canonical_observations: bool,
+) -> str:
+    """Status label for PBRS invariance evidence."""
+    if not classification_metadata_available or not classification_metadata_valid:
+        return "Not verified"
+    if not canonical_configuration:
+        return "Non-canonical: not verified"
+    if evidence["verified"] and canonical_observations:
+        return "Canonical: observed PBRS verified"
+    return "Not verified"
+
+
+def _pbrs_invariance_note(
+    classification_metadata_available: bool,
+    classification_metadata_valid: bool,
+    canonical_configuration: bool,
+    raw_exit_potential_mode: Any,
+    config: _PbrsConfiguration,
+    observed_additive_issues: list[str],
+    evidence: dict[str, Any],
+) -> str:
+    """Explanation note for PBRS invariance status."""
     invariance_note = evidence["reason"] + ". Raw shaping sums do not certify invariance."
     if not classification_metadata_available:
         invariance_note += " Reward configuration evidence is missing or incomplete."
@@ -5362,13 +5427,13 @@ def _assess_pbrs_invariance(ctx: _ReportContext) -> _PbrsInvarianceAssessment:
         )
     elif not canonical_configuration:
         reasons = []
-        if exit_potential_mode not in ("canonical", "non_canonical"):
-            reasons.append(f"exit_potential_mode='{exit_potential_mode}'")
-        if entry_additive_effective or exit_additive_effective:
+        if config.exit_potential_mode not in ("canonical", "non_canonical"):
+            reasons.append(f"exit_potential_mode='{config.exit_potential_mode}'")
+        if config.entry_additive_effective or config.exit_additive_effective:
             additive_types = []
-            if entry_additive_effective:
+            if config.entry_additive_effective:
                 additive_types.append("entry")
-            if exit_additive_effective:
+            if config.exit_additive_effective:
                 additive_types.append("exit")
             reasons.append(f"additives={additive_types}")
         invariance_note += f" Modified for flexibility: {', '.join(reasons)}"
@@ -5376,17 +5441,9 @@ def _assess_pbrs_invariance(ctx: _ReportContext) -> _PbrsInvarianceAssessment:
         invariance_note += (
             " Observed additive components invalid: " + "; ".join(observed_additive_issues) + "."
         )
-    elif additives_suppressed:
+    elif config.additives_suppressed:
         invariance_note += " Additives are suppressed in canonical mode."
-    return _PbrsInvarianceAssessment(
-        status=status,
-        note=invariance_note,
-        exit_potential_mode=exit_potential_mode,
-        entry_additive_enabled_raw=entry_additive_enabled_raw,
-        exit_additive_enabled_raw=exit_additive_enabled_raw,
-        entry_additive_effective=entry_additive_effective,
-        exit_additive_effective=exit_additive_effective,
-    )
+    return invariance_note
 
 
 def _write_feature_importance(f: Any, ctx: _ReportContext) -> None:
@@ -5469,7 +5526,6 @@ def _write_statistical_analysis(f: Any, ctx: _ReportContext) -> None:
     """Section 5: hypothesis tests, CIs, diagnostics, distribution shift."""
     independent_observations = ctx.independent_observations
     distribution_shift = ctx.distribution_shift
-    distribution_shift_unavailable = ctx.distribution_shift_unavailable
 
     # Section 5: Statistical Analysis
     if ctx.hypothesis_tests or ctx.bootstrap_ci or ctx.dist_diagnostics or distribution_shift:
@@ -5486,38 +5542,7 @@ def _write_statistical_analysis(f: Any, ctx: _ReportContext) -> None:
 
         _write_distribution_diagnostics_section(f, ctx)
 
-        # Distribution shift (if real data provided)
-        if distribution_shift:
-            f.write("### 5.4 Distribution Shift Analysis\n\n")
-            f.write("Comparison between synthetic and real data distributions:\n\n")
-            f.write("| Feature | KL Div | JS Dist | Wasserstein | KS Stat | KS p-value |\n")
-            f.write("|---------|--------|---------|-------------|---------|------------|\n")
-
-            for feature in _DISTRIBUTION_SHIFT_FEATURES:
-                kl = distribution_shift.get(f"{feature}_kl_divergence", np.nan)
-                js = distribution_shift.get(f"{feature}_js_distance", np.nan)
-                ws = distribution_shift.get(f"{feature}_wasserstein", np.nan)
-                ks_stat = distribution_shift.get(f"{feature}_ks_statistic", np.nan)
-                ks_p = distribution_shift.get(f"{feature}_ks_pvalue")
-                ks_p_text = "N/A" if ks_p is None else f"{ks_p:.4g}"
-
-                f.write(
-                    f"| {feature} | {kl:.4f} | {js:.4f} | {ws:.4f} | {ks_stat:.4f} | {ks_p_text} |\n"
-                )
-            f.write("\n")
-            f.write("**Interpretation Guide:**\n\n")
-            f.write("| Metric | Threshold | Meaning |\n")
-            f.write("|--------|-----------|--------|\n")
-            f.write("| KL Divergence | < 0.3 | ✅ Yes: Good representativeness |\n")
-            f.write("| JS Distance | < 0.2 | ✅ Yes: Similar distributions |\n")
-            if independent_observations:
-                f.write(
-                    "| KS p-value | > 0.05 | Does not reject equality; not proof of equivalence |\n\n"
-                )
-        else:
-            # Placeholder keeps numbering stable and explicit
-            f.write("### 5.4 Distribution Shift Analysis\n\n")
-            f.write(f"_Not performed ({distribution_shift_unavailable})._\n\n")
+        _write_distribution_shift(f, ctx)
 
 
 def _write_hypothesis_tests(f: Any, ctx: _ReportContext) -> None:
@@ -5567,43 +5592,84 @@ def _write_distribution_diagnostics_section(f: Any, ctx: _ReportContext) -> None
             "Moments and descriptive Q-Q fit; normality tests require independent observations.\n\n"
         )
         for col in ["reward", "pnl", "trade_duration", "idle_duration"]:
-            if f"{col}_mean" in dist_diagnostics:
-                f.write(f"#### {col.replace('_', ' ').title()}\n\n")
-                f.write("| Metric | Value |\n")
-                f.write("|--------|-------|\n")
-                f.write(f"| Mean | {dist_diagnostics[f'{col}_mean']:.4f} |\n")
-                f.write(f"| Std Dev | {dist_diagnostics[f'{col}_std']:.4f} |\n")
-                for label, suffix in (("Skewness", "skewness"), ("Kurtosis", "kurtosis")):
-                    value = dist_diagnostics[f"{col}_{suffix}"]
-                    rendered = "N/A (constant distribution)" if value is None else f"{value:.4f}"
-                    f.write(f"| {label} | {rendered} |\n")
-                if dist_diagnostics.get(f"{col}_constant", False):
-                    f.write("| Normality Tests | N/A (constant distribution) |\n")
-                    f.write("| Q-Q Plot R² | N/A (constant distribution) |\n")
-                if f"{col}_shapiro_pval" in dist_diagnostics:
-                    is_normal = (
-                        "✅ Yes" if dist_diagnostics[f"{col}_is_normal_shapiro"] else "❌ No"
-                    )
-                    f.write(
-                        f"| Normal? (Shapiro-Wilk) | {is_normal} (p={dist_diagnostics[f'{col}_shapiro_pval']:.4e}) |\n"
-                    )
-                # Anderson-Darling diagnostics
-                if f"{col}_anderson_stat" in dist_diagnostics:
-                    f.write(
-                        f"| Anderson-Darling stat | {dist_diagnostics[f'{col}_anderson_stat']:.4f} |\n"
-                    )
-                    f.write(
-                        f"| Anderson 5% critical | {dist_diagnostics[f'{col}_anderson_critical_5pct']:.4f} |\n"
-                    )
-                    is_normal_anderson = (
-                        "✅ Yes"
-                        if dist_diagnostics.get(f"{col}_is_normal_anderson", False)
-                        else "❌ No"
-                    )
-                    f.write(f"| Normal? (Anderson-Darling) | {is_normal_anderson} |\n")
-                if f"{col}_qq_r_squared" in dist_diagnostics:
-                    f.write(f"| Q-Q Plot R² | {dist_diagnostics[f'{col}_qq_r_squared']:.4f} |\n")
-                f.write("\n")
+            _write_distribution_diagnostic_column(f, col, dist_diagnostics)
+
+
+def _write_distribution_shift(f: Any, ctx: _ReportContext) -> None:
+    """Section 5.4: distribution shift comparison with real data."""
+    distribution_shift = ctx.distribution_shift
+    distribution_shift_unavailable = ctx.distribution_shift_unavailable
+    independent_observations = ctx.independent_observations
+
+    # Distribution shift (if real data provided)
+    if distribution_shift:
+        f.write("### 5.4 Distribution Shift Analysis\n\n")
+        f.write("Comparison between synthetic and real data distributions:\n\n")
+        f.write("| Feature | KL Div | JS Dist | Wasserstein | KS Stat | KS p-value |\n")
+        f.write("|---------|--------|---------|-------------|---------|------------|\n")
+
+        for feature in _DISTRIBUTION_SHIFT_FEATURES:
+            kl = distribution_shift.get(f"{feature}_kl_divergence", np.nan)
+            js = distribution_shift.get(f"{feature}_js_distance", np.nan)
+            ws = distribution_shift.get(f"{feature}_wasserstein", np.nan)
+            ks_stat = distribution_shift.get(f"{feature}_ks_statistic", np.nan)
+            ks_p = distribution_shift.get(f"{feature}_ks_pvalue")
+            ks_p_text = "N/A" if ks_p is None else f"{ks_p:.4g}"
+
+            f.write(
+                f"| {feature} | {kl:.4f} | {js:.4f} | {ws:.4f} | {ks_stat:.4f} | {ks_p_text} |\n"
+            )
+        f.write("\n")
+        f.write("**Interpretation Guide:**\n\n")
+        f.write("| Metric | Threshold | Meaning |\n")
+        f.write("|--------|-----------|--------|\n")
+        f.write("| KL Divergence | < 0.3 | ✅ Yes: Good representativeness |\n")
+        f.write("| JS Distance | < 0.2 | ✅ Yes: Similar distributions |\n")
+        if independent_observations:
+            f.write(
+                "| KS p-value | > 0.05 | Does not reject equality; not proof of equivalence |\n\n"
+            )
+    else:
+        # Placeholder keeps numbering stable and explicit
+        f.write("### 5.4 Distribution Shift Analysis\n\n")
+        f.write(f"_Not performed ({distribution_shift_unavailable})._\n\n")
+
+
+def _write_distribution_diagnostic_column(
+    f: Any, col: str, dist_diagnostics: dict[str, Any]
+) -> None:
+    """One column's distribution diagnostic table."""
+    if f"{col}_mean" not in dist_diagnostics:
+        return
+    f.write(f"#### {col.replace('_', ' ').title()}\n\n")
+    f.write("| Metric | Value |\n")
+    f.write("|--------|-------|\n")
+    f.write(f"| Mean | {dist_diagnostics[f'{col}_mean']:.4f} |\n")
+    f.write(f"| Std Dev | {dist_diagnostics[f'{col}_std']:.4f} |\n")
+    for label, suffix in (("Skewness", "skewness"), ("Kurtosis", "kurtosis")):
+        value = dist_diagnostics[f"{col}_{suffix}"]
+        rendered = "N/A (constant distribution)" if value is None else f"{value:.4f}"
+        f.write(f"| {label} | {rendered} |\n")
+    if dist_diagnostics.get(f"{col}_constant", False):
+        f.write("| Normality Tests | N/A (constant distribution) |\n")
+        f.write("| Q-Q Plot R² | N/A (constant distribution) |\n")
+    if f"{col}_shapiro_pval" in dist_diagnostics:
+        is_normal = "✅ Yes" if dist_diagnostics[f"{col}_is_normal_shapiro"] else "❌ No"
+        f.write(
+            f"| Normal? (Shapiro-Wilk) | {is_normal} (p={dist_diagnostics[f'{col}_shapiro_pval']:.4e}) |\n"
+        )
+    if f"{col}_anderson_stat" in dist_diagnostics:
+        f.write(f"| Anderson-Darling stat | {dist_diagnostics[f'{col}_anderson_stat']:.4f} |\n")
+        f.write(
+            f"| Anderson 5% critical | {dist_diagnostics[f'{col}_anderson_critical_5pct']:.4f} |\n"
+        )
+        is_normal_anderson = (
+            "✅ Yes" if dist_diagnostics.get(f"{col}_is_normal_anderson", False) else "❌ No"
+        )
+        f.write(f"| Normal? (Anderson-Darling) | {is_normal_anderson} |\n")
+    if f"{col}_qq_r_squared" in dist_diagnostics:
+        f.write(f"| Q-Q Plot R² | {dist_diagnostics[f'{col}_qq_r_squared']:.4f} |\n")
+    f.write("\n")
 
 
 def _write_report_footer(f: Any, ctx: _ReportContext) -> None:
