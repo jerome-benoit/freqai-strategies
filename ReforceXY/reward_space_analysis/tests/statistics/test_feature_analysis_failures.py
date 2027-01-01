@@ -248,17 +248,17 @@ def test_feature_analysis_import_fallback(monkeypatch):
         _perform_feature_analysis(df, seed=SEEDS.FEATURE_SMALL_5, skip_partial_dependence=True)
 
 
-def test_module_level_sklearn_import_failure_reload():
+def test_module_level_sklearn_import_failure_reload(monkeypatch):
     """Force module-level sklearn import failure to execute fallback block (lines 32-42).
 
     Strategy:
-    - Temporarily monkeypatch builtins.__import__ to raise on any 'sklearn' import.
-    - Remove 'reward_space_analysis' from sys.modules and re-import to trigger try/except.
+    - Use ``monkeypatch`` to make builtins.__import__ raise on any 'sklearn' import.
+    - Use ``monkeypatch`` to remove 'reward_space_analysis' from sys.modules and
+      re-import to trigger try/except.
     - Assert guarded sklearn symbols are None (fallback assigned) in newly loaded module.
     - Call its _perform_feature_analysis to confirm ImportError path surfaces.
-    - Restore original importer and original module to avoid side-effects on other tests.
+    - ``monkeypatch`` restores the original importer and module on teardown.
     """
-    orig_mod = sys.modules.get("reward_space_analysis")
     orig_import = builtins.__import__
 
     def fake_import(name, *args, **kwargs):
@@ -266,31 +266,19 @@ def test_module_level_sklearn_import_failure_reload():
             raise RuntimeError("forced sklearn import failure")
         return orig_import(name, *args, **kwargs)
 
-    builtins.__import__ = fake_import
-    try:
-        # Drop existing module to force fresh execution of top-level imports
-        if "reward_space_analysis" in sys.modules:
-            del sys.modules["reward_space_analysis"]
-        reloaded_module = importlib.import_module("reward_space_analysis")
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    # Drop existing module to force fresh execution of top-level imports
+    monkeypatch.delitem(sys.modules, "reward_space_analysis", raising=False)
+    reloaded_module = importlib.import_module("reward_space_analysis")
 
-        # Fallback assigns sklearn symbols to None
-        assert reloaded_module.RandomForestRegressor is None
-        assert reloaded_module.train_test_split is None
-        assert reloaded_module.permutation_importance is None
-        assert reloaded_module.r2_score is None
-        # Perform feature analysis should raise ImportError under missing components
-        df = _minimal_df(15)
-        with pytest.raises(ImportError):
-            reloaded_module._perform_feature_analysis(
-                df, seed=SEEDS.FEATURE_SMALL_3, skip_partial_dependence=True
-            )  # type: ignore[attr-defined]
-    finally:
-        # Restore importer
-        builtins.__import__ = orig_import
-        # Restore original module state if it existed
-        if orig_mod is not None:
-            sys.modules["reward_space_analysis"] = orig_mod
-        else:
-            if "reward_space_analysis" in sys.modules:
-                del sys.modules["reward_space_analysis"]
-            importlib.import_module("reward_space_analysis")
+    # Fallback assigns sklearn symbols to None
+    assert reloaded_module.RandomForestRegressor is None
+    assert reloaded_module.train_test_split is None
+    assert reloaded_module.permutation_importance is None
+    assert reloaded_module.r2_score is None
+    # Perform feature analysis should raise ImportError under missing components
+    df = _minimal_df(15)
+    with pytest.raises(ImportError):
+        reloaded_module._perform_feature_analysis(
+            df, seed=SEEDS.FEATURE_SMALL_3, skip_partial_dependence=True
+        )  # type: ignore[attr-defined]

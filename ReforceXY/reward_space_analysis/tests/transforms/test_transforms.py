@@ -143,12 +143,14 @@ class TestTransforms(RewardSpaceTestBase):
         """Test sigmoid transform behavior at extreme values."""
         # High positive values should approach 1.0
         high_positive = apply_transform("sigmoid", 100.0)
-        self.assertTrue(high_positive > 0.99, f"sigmoid(100.0) = {high_positive} should be > 0.99")
+        self.assertGreater(
+            high_positive, 0.99, f"sigmoid(100.0) = {high_positive} should be > 0.99"
+        )
 
         # High negative values should approach -1.0
         high_negative = apply_transform("sigmoid", -100.0)
-        self.assertTrue(
-            high_negative < -0.99, f"sigmoid(-100.0) = {high_negative} should be < -0.99"
+        self.assertLess(
+            high_negative, -0.99, f"sigmoid(-100.0) = {high_negative} should be < -0.99"
         )
 
         # Moderate values should be strictly within bounds

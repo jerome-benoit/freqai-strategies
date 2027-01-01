@@ -468,6 +468,26 @@ def _clamp_float_to_bounds(
     return adjusted, reason_parts
 
 
+def _int_param_fallback(default: RewardParamValue | None) -> int:
+    """Coerce an integer-parameter fallback to int, defaulting to 0."""
+    if isinstance(default, (int, float, np.integer, np.floating)):
+        return int(default)
+    return 0
+
+
+def _parse_int_string_value(stripped: str, default: RewardParamValue | None) -> int:
+    """Parse a stripped numeric string as int, falling back on failure."""
+    try:
+        if any(ch in stripped for ch in (".", "e", "E")):
+            fval = float(stripped)
+            if not np.isfinite(fval):
+                return _int_param_fallback(default)
+            return int(fval)
+        return int(stripped)
+    except (ValueError, OverflowError):
+        return _int_param_fallback(default)
+
+
 def _get_int_param(params: RewardParams, key: str, default: RewardParamValue | None = None) -> int:
     """Extract integer parameter with robust coercion.
 
@@ -486,38 +506,24 @@ def _get_int_param(params: RewardParams, key: str, default: RewardParamValue | N
     if default is None:
         default = DEFAULT_MODEL_REWARD_PARAMETERS.get(key)
     value = params.get(key, default)
-    if value is None:
-        return int(default) if isinstance(default, (int, float, np.integer, np.floating)) else 0
-    if isinstance(value, bool):
-        return int(value)
+    if value is None or isinstance(value, bool):
+        return _int_param_fallback(default) if value is None else int(value)
     if isinstance(value, (int, np.integer)):
         return int(value)
     if isinstance(value, (float, np.floating)):
         if not np.isfinite(value):
-            return int(default) if isinstance(default, (int, float, np.integer, np.floating)) else 0
+            return _int_param_fallback(default)
         try:
             return int(value)
         except (OverflowError, ValueError):
-            return int(default) if isinstance(default, (int, float, np.integer, np.floating)) else 0
+            return _int_param_fallback(default)
     if isinstance(value, str):
         stripped = value.strip()
         if stripped == "":
-            return int(default) if isinstance(default, (int, float, np.integer, np.floating)) else 0
-        try:
-            if any(ch in stripped for ch in (".", "e", "E")):
-                fval = float(stripped)
-                if not np.isfinite(fval):
-                    return (
-                        int(default)
-                        if isinstance(default, (int, float, np.integer, np.floating))
-                        else 0
-                    )
-                return int(fval)
-            return int(stripped)
-        except (ValueError, OverflowError):
-            return int(default) if isinstance(default, (int, float, np.integer, np.floating)) else 0
+            return _int_param_fallback(default)
+        return _parse_int_string_value(stripped, default)
     # Unsupported type
-    return int(default) if isinstance(default, (int, float, np.integer, np.floating)) else 0
+    return _int_param_fallback(default)
 
 
 def _get_str_param(params: RewardParams, key: str, default: str | None = None) -> str:
@@ -621,193 +627,211 @@ def validate_reward_parameters(
     """
     sanitized = dict(params)
     adjustments: dict[str, dict[str, Any]] = {}
+    _coerce_bool_keys(sanitized, adjustments, strict=strict)
+    _resolve_exit_potential_mode_param(sanitized, adjustments, strict=strict)
+    for key, bounds in _PARAMETER_BOUNDS.items():
+        if key in sanitized:
+            _sanitize_numeric_key(sanitized, adjustments, key, bounds, strict=strict)
+    _validate_efficiency_pair(sanitized, adjustments, strict=strict)
+    for key in ("max_trade_duration_candles", "max_idle_duration_candles"):
+        if key in sanitized:
+            sanitized[key] = _get_int_param(sanitized, key)
+    return sanitized, adjustments
 
-    # Boolean parameter coercion
-    bool_keys = (
+
+def _adjustment(original: Any, adjusted: Any, reason: str, *, strict: bool) -> dict[str, Any]:
+    """Adjustment record with the active validation mode."""
+    return {
+        "original": original,
+        "adjusted": adjusted,
+        "reason": reason,
+        "validation_mode": "strict" if strict else "relaxed",
+    }
+
+
+def _coerce_bool_keys(
+    sanitized: RewardParams, adjustments: dict[str, dict[str, Any]], *, strict: bool
+) -> None:
+    """Coerce boolean-like parameter values to bool."""
+    for key in (
         "check_invariants",
         "exit_plateau",
         "hold_potential_enabled",
         "entry_additive_enabled",
         "exit_additive_enabled",
-    )
-    for key in bool_keys:
+    ):
         if key in sanitized:
             original_value = sanitized[key]
             coerced_value = _to_bool(original_value)
             if coerced_value is not original_value:
                 sanitized[key] = coerced_value
-                adjustments[key] = {
-                    "original": original_value,
-                    "adjusted": coerced_value,
-                    "reason": "bool_coerce",
-                    "validation_mode": "strict" if strict else "relaxed",
-                }
-    if "exit_potential_mode" in sanitized:
-        original_mode = sanitized["exit_potential_mode"]
-        resolved_mode = _resolve_exit_potential_mode(original_mode)
-        if resolved_mode != original_mode:
-            if strict:
-                raise ValueError(
-                    "Param: 'exit_potential_mode'="
-                    f"{original_mode!r} must be one of {sorted(ALLOWED_EXIT_POTENTIAL_MODES)}"
+                adjustments[key] = _adjustment(
+                    original_value, coerced_value, "bool_coerce", strict=strict
                 )
-            sanitized["exit_potential_mode"] = resolved_mode
-            adjustments["exit_potential_mode"] = {
-                "original": original_mode,
-                "adjusted": resolved_mode,
-                "reason": "invalid_choice",
-                "validation_mode": "relaxed",
-            }
 
-    # Coerce and clamp numeric-bounded parameters
-    for key, bounds in _PARAMETER_BOUNDS.items():
-        if key not in sanitized:
-            continue
 
-        original_val = sanitized[key]
-        # Check the native discount before normalization can round it into [0, 1].
-        if (
-            key == "potential_gamma"
-            and strict
-            and isinstance(original_val, (int, float, np.integer, np.floating))
-            and not bounds["min"] <= original_val <= bounds["max"]
+def _resolve_exit_potential_mode_param(
+    sanitized: RewardParams, adjustments: dict[str, dict[str, Any]], *, strict: bool
+) -> None:
+    """Resolve exit_potential_mode, raising or falling back in relaxed mode."""
+    if "exit_potential_mode" not in sanitized:
+        return
+    original_mode = sanitized["exit_potential_mode"]
+    resolved_mode = _resolve_exit_potential_mode(original_mode)
+    if resolved_mode == original_mode:
+        return
+    if strict:
+        raise ValueError(
+            "Param: 'exit_potential_mode'="
+            f"{original_mode!r} must be one of {sorted(ALLOWED_EXIT_POTENTIAL_MODES)}"
+        )
+    sanitized["exit_potential_mode"] = resolved_mode
+    adjustments["exit_potential_mode"] = _adjustment(
+        original_mode, resolved_mode, "invalid_choice", strict=strict
+    )
+
+
+def _sanitize_numeric_key(
+    sanitized: RewardParams,
+    adjustments: dict[str, dict[str, Any]],
+    key: str,
+    bounds: dict[str, Any],
+    *,
+    strict: bool,
+) -> None:
+    """Coerce and clamp one numeric-bounded parameter in place."""
+    original_val = sanitized[key]
+    # Check the native discount before normalization can round it into [0, 1].
+    if (
+        key == "potential_gamma"
+        and strict
+        and isinstance(original_val, (int, float, np.integer, np.floating))
+        and not bounds["min"] <= original_val <= bounds["max"]
+    ):
+        raise ValueError(f"Param: '{key}'={original_val!r} outside [0, 1]")
+    # Duration conversion and finite gamma clamps must precede binary64 narrowing.
+    native_duration = key in ("max_trade_duration_candles", "max_idle_duration_candles")
+    if (native_duration or key == "potential_gamma") and isinstance(
+        original_val, (int, float, np.integer, np.floating)
+    ):
+        native_finite = isinstance(original_val, (int, np.integer)) or np.isfinite(original_val)
+        if native_finite and (
+            native_duration or not bounds["min"] <= original_val <= bounds["max"]
         ):
-            raise ValueError(f"Param: '{key}'={original_val!r} outside [0, 1]")
-        # Duration conversion and finite gamma clamps must precede binary64 narrowing.
-        native_duration = key in ("max_trade_duration_candles", "max_idle_duration_candles")
-        if (native_duration or key == "potential_gamma") and isinstance(
-            original_val, (int, float, np.integer, np.floating)
-        ):
-            native_finite = isinstance(original_val, (int, np.integer)) or np.isfinite(original_val)
-            if native_finite and (
-                native_duration or not bounds["min"] <= original_val <= bounds["max"]
-            ):
-                adjusted_native = original_val
-                reason_parts = []
-                if "min" in bounds and adjusted_native < bounds["min"]:
-                    if strict:
-                        raise ValueError(f"Param: '{key}'={original_val} below min {bounds['min']}")
-                    adjusted_native = bounds["min"]
-                    reason_parts.append(f"min={bounds['min']}")
-                if "max" in bounds and adjusted_native > bounds["max"]:
-                    if strict:
-                        raise ValueError(f"Param: '{key}'={original_val} above max {bounds['max']}")
-                    adjusted_native = bounds["max"]
-                    reason_parts.append(f"max={bounds['max']}")
-                adjusted_native = (
-                    int(adjusted_native) if native_duration else float(adjusted_native)
-                )
-                if not isinstance(original_val, (int, float)):
-                    reason_parts.insert(0, "numeric_coerce")
-                sanitized[key] = adjusted_native
-                if reason_parts:
-                    adjustments[key] = {
-                        "original": original_val,
-                        "adjusted": adjusted_native,
-                        "reason": ",".join(reason_parts),
-                        "validation_mode": "strict" if strict else "relaxed",
-                    }
-                continue
-
-        # Robust coercion to float using helper (handles None/str/bool/non-finite)
-        coerced_val = _get_float_param({key: original_val}, key, np.nan)
-
-        # Handle non-numeric or unparsable values
-        if not np.isfinite(coerced_val):
-            # Treat derived parameters specially: drop to allow downstream derivation
-            if key == "max_idle_duration_candles":
-                # Remove the key so downstream helpers derive from max_trade_duration_candles
-                del sanitized[key]
-                adjustments[key] = {
-                    "original": original_val,
-                    "adjusted": None,
-                    "reason": "derived_default",
-                    "validation_mode": "strict" if strict else "relaxed",
-                }
-                continue
-            if strict:
-                raise ValueError(f"Param: '{key}' is non-numeric or invalid: {original_val!r}")
-            adjusted = bounds.get("min", 0.0)
-            sanitized[key] = adjusted
-            adjustments[key] = {
-                "original": original_val,
-                "adjusted": adjusted,
-                "reason": "non_numeric_reset",
-                "validation_mode": "strict" if strict else "relaxed",
-            }
-            continue
-
-        original_numeric = float(coerced_val)
-
-        # Track type coercion
-        if not isinstance(original_val, (int, float)):
-            adjustments.setdefault(
-                key,
-                {
-                    "original": original_val,
-                    "adjusted": original_numeric,
-                    "reason": "numeric_coerce",
-                    "validation_mode": "strict" if strict else "relaxed",
-                },
-            )
-            sanitized[key] = original_numeric
-
-        adjusted, reason_parts = _clamp_float_to_bounds(
-            key,
-            original_numeric,
-            bounds=bounds,
-            strict=strict,
+            _clamp_native_numeric(sanitized, adjustments, key, bounds, original_val, strict=strict)
+            return
+    # Robust coercion to float using helper (handles None/str/bool/non-finite)
+    coerced_val = _get_float_param({key: original_val}, key, np.nan)
+    if not np.isfinite(coerced_val):
+        _reset_non_numeric(sanitized, adjustments, key, bounds, original_val, strict=strict)
+        return
+    original_numeric = float(coerced_val)
+    # Track type coercion
+    if not isinstance(original_val, (int, float)):
+        adjustments.setdefault(
+            key, _adjustment(original_val, original_numeric, "numeric_coerce", strict=strict)
+        )
+        sanitized[key] = original_numeric
+    adjusted, reason_parts = _clamp_float_to_bounds(
+        key, original_numeric, bounds=bounds, strict=strict
+    )
+    if reason_parts:
+        sanitized[key] = adjusted
+        prev_reason = adjustments.get(key, {}).get("reason")
+        reason: list[str] = []
+        if prev_reason:
+            reason.append(prev_reason)
+        reason.extend(reason_parts)
+        adjustments[key] = _adjustment(
+            original_val, adjusted, ",".join(reason) if reason else "clamp", strict=strict
         )
 
-        if reason_parts:
-            sanitized[key] = adjusted
-            prev_reason = adjustments.get(key, {}).get("reason")
-            reason: list[str] = []
-            if prev_reason:
-                reason.append(prev_reason)
-            reason.extend(reason_parts)
-            reason_str = ",".join(reason) if reason else "clamp"
-            adjustments[key] = {
-                "original": original_val,
-                "adjusted": adjusted,
-                "reason": reason_str,
-                "validation_mode": "strict" if strict else "relaxed",
-            }
 
-    # The coefficient must stay non-negative at both boundaries of the normalized
-    # efficiency interval [0, 1]. Reject combinations that require a runtime clamp.
-    if "efficiency_weight" in sanitized or "efficiency_center" in sanitized:
-        default_weight = _get_float_param(DEFAULT_MODEL_REWARD_PARAMETERS, "efficiency_weight")
-        default_center = _get_float_param(DEFAULT_MODEL_REWARD_PARAMETERS, "efficiency_center")
-        weight_value = sanitized.get("efficiency_weight", default_weight)
-        center_value = sanitized.get("efficiency_center", default_center)
-        weight = float(weight_value) if isinstance(weight_value, (int, float)) else default_weight
-        center = float(center_value) if isinstance(center_value, (int, float)) else default_center
-        if weight * max(center, 1.0 - center) > 1.0:
-            message = (
-                f"Param: efficiency_weight={weight} violates efficiency_weight * "
-                "max(efficiency_center, 1 - efficiency_center) <= 1 for "
-                f"efficiency_center={center}"
-            )
-            if strict:
-                raise ValueError(message)
-            warnings.warn(
-                message + "; falling back to weight=0.0",
-                RewardDiagnosticsWarning,
-                stacklevel=2,
-            )
-            sanitized["efficiency_weight"] = 0.0
-            adjustments["efficiency_weight"] = {
-                "original": weight,
-                "adjusted": 0.0,
-                "reason": "negative_efficiency_guard",
-                "validation_mode": "relaxed",
-            }
-    for key in ("max_trade_duration_candles", "max_idle_duration_candles"):
-        if key in sanitized:
-            sanitized[key] = _get_int_param(sanitized, key)
+def _clamp_native_numeric(
+    sanitized: RewardParams,
+    adjustments: dict[str, dict[str, Any]],
+    key: str,
+    bounds: dict[str, Any],
+    original_val: Any,
+    *,
+    strict: bool,
+) -> None:
+    """Clamp a native duration/gamma value before binary64 narrowing."""
+    native_duration = key in ("max_trade_duration_candles", "max_idle_duration_candles")
+    adjusted_native = original_val
+    reason_parts: list[str] = []
+    if "min" in bounds and adjusted_native < bounds["min"]:
+        if strict:
+            raise ValueError(f"Param: '{key}'={original_val} below min {bounds['min']}")
+        adjusted_native = bounds["min"]
+        reason_parts.append(f"min={bounds['min']}")
+    if "max" in bounds and adjusted_native > bounds["max"]:
+        if strict:
+            raise ValueError(f"Param: '{key}'={original_val} above max {bounds['max']}")
+        adjusted_native = bounds["max"]
+        reason_parts.append(f"max={bounds['max']}")
+    adjusted_native = int(adjusted_native) if native_duration else float(adjusted_native)
+    if not isinstance(original_val, (int, float)):
+        reason_parts.insert(0, "numeric_coerce")
+    sanitized[key] = adjusted_native
+    if reason_parts:
+        adjustments[key] = _adjustment(
+            original_val, adjusted_native, ",".join(reason_parts), strict=strict
+        )
 
-    return sanitized, adjustments
+
+def _reset_non_numeric(
+    sanitized: RewardParams,
+    adjustments: dict[str, dict[str, Any]],
+    key: str,
+    bounds: dict[str, Any],
+    original_val: Any,
+    *,
+    strict: bool,
+) -> None:
+    """Drop derived durations or reset non-numeric values to the min bound."""
+    # Treat derived parameters specially: drop to allow downstream derivation
+    if key == "max_idle_duration_candles":
+        # Remove the key so downstream helpers derive from max_trade_duration_candles
+        del sanitized[key]
+        adjustments[key] = _adjustment(original_val, None, "derived_default", strict=strict)
+        return
+    if strict:
+        raise ValueError(f"Param: '{key}' is non-numeric or invalid: {original_val!r}")
+    adjusted = bounds.get("min", 0.0)
+    sanitized[key] = adjusted
+    adjustments[key] = _adjustment(original_val, adjusted, "non_numeric_reset", strict=strict)
+
+
+def _validate_efficiency_pair(
+    sanitized: RewardParams, adjustments: dict[str, dict[str, Any]], *, strict: bool
+) -> None:
+    """The coefficient must stay non-negative at both efficiency interval boundaries."""
+    if "efficiency_weight" not in sanitized and "efficiency_center" not in sanitized:
+        return
+    default_weight = _get_float_param(DEFAULT_MODEL_REWARD_PARAMETERS, "efficiency_weight")
+    default_center = _get_float_param(DEFAULT_MODEL_REWARD_PARAMETERS, "efficiency_center")
+    weight_value = sanitized.get("efficiency_weight", default_weight)
+    center_value = sanitized.get("efficiency_center", default_center)
+    weight = float(weight_value) if isinstance(weight_value, (int, float)) else default_weight
+    center = float(center_value) if isinstance(center_value, (int, float)) else default_center
+    if weight * max(center, 1.0 - center) <= 1.0:
+        return
+    message = (
+        f"Param: efficiency_weight={weight} violates efficiency_weight * "
+        "max(efficiency_center, 1 - efficiency_center) <= 1 for "
+        f"efficiency_center={center}"
+    )
+    if strict:
+        raise ValueError(message)
+    warnings.warn(message + "; falling back to weight=0.0", RewardDiagnosticsWarning, stacklevel=2)
+    sanitized["efficiency_weight"] = 0.0
+    adjustments["efficiency_weight"] = {
+        "original": weight,
+        "adjusted": 0.0,
+        "reason": "negative_efficiency_guard",
+        "validation_mode": "relaxed",
+    }
 
 
 def add_tunable_cli_args(parser: argparse.ArgumentParser) -> None:
@@ -820,67 +844,38 @@ def add_tunable_cli_args(parser: argparse.ArgumentParser) -> None:
     - Skip keys already managed as top-level options (e.g., base_factor) to avoid duplicates.
     """
     skip_keys = {"base_factor"}
+    # Choice-constrained tunables: key -> (converter, allowed values).
+    choice_specs: dict[str, tuple[type, list[Any]]] = {
+        "exit_attenuation_mode": (str, sorted(ATTENUATION_MODES)),
+        "exit_plateau": (int, [0, 1]),
+        "exit_potential_mode": (str, sorted(ALLOWED_EXIT_POTENTIAL_MODES)),
+        "hold_potential_enabled": (int, [0, 1]),
+        "entry_additive_enabled": (int, [0, 1]),
+        "exit_additive_enabled": (int, [0, 1]),
+    }
+    for transform_key in (
+        "hold_potential_transform_pnl",
+        "hold_potential_transform_duration",
+        "entry_additive_transform_pnl",
+        "entry_additive_transform_duration",
+        "exit_additive_transform_pnl",
+        "exit_additive_transform_duration",
+    ):
+        choice_specs[transform_key] = (str, sorted(ALLOWED_TRANSFORMS))
     for key, default in DEFAULT_MODEL_REWARD_PARAMETERS.items():
         if key in skip_keys:
             continue
         help_text = DEFAULT_MODEL_REWARD_PARAMETERS_HELP.get(key, f"Override tunable '{key}'.")
-        if key == "exit_attenuation_mode":
+        if key in choice_specs:
+            converter, choices = choice_specs[key]
             parser.add_argument(
-                f"--{key}",
-                type=str,
-                choices=sorted(ATTENUATION_MODES),
-                default=None,
-                help=help_text,
+                f"--{key}", type=converter, choices=choices, default=None, help=help_text
             )
-        elif key == "exit_plateau":
-            parser.add_argument(
-                f"--{key}",
-                type=int,
-                choices=[0, 1],
-                default=None,
-                help=help_text,
-            )
-        elif key == "exit_potential_mode":
-            parser.add_argument(
-                f"--{key}",
-                type=str,
-                choices=sorted(ALLOWED_EXIT_POTENTIAL_MODES),
-                default=None,
-                help=help_text,
-            )
-        elif key in [
-            "hold_potential_transform_pnl",
-            "hold_potential_transform_duration",
-            "entry_additive_transform_pnl",
-            "entry_additive_transform_duration",
-            "exit_additive_transform_pnl",
-            "exit_additive_transform_duration",
-        ]:
-            parser.add_argument(
-                f"--{key}",
-                type=str,
-                choices=sorted(ALLOWED_TRANSFORMS),
-                default=None,
-                help=help_text,
-            )
-        elif key in [
-            "hold_potential_enabled",
-            "entry_additive_enabled",
-            "exit_additive_enabled",
-        ]:
-            parser.add_argument(
-                f"--{key}",
-                type=int,
-                choices=[0, 1],
-                default=None,
-                help=help_text,
-            )
+        elif isinstance(default, (int, float)):
+            # Map numerics to float; leave strings as str.
+            parser.add_argument(f"--{key}", type=float, default=None, help=help_text)
         else:
-            # Map numerics to float; leave strings as str
-            if isinstance(default, (int, float)):
-                parser.add_argument(f"--{key}", type=float, default=None, help=help_text)
-            else:
-                parser.add_argument(f"--{key}", type=str, default=None, help=help_text)
+            parser.add_argument(f"--{key}", type=str, default=None, help=help_text)
 
 
 @dataclasses.dataclass
@@ -923,6 +918,47 @@ class RewardBreakdown:
     invariance_correction: float = 0.0
 
 
+def _clamp_exit_param(params: RewardParams, key: str, fallback: float) -> float:
+    """Read a non-negative exit parameter, warning and falling back below zero."""
+    value = _get_float_param(params, key)
+    if value < 0.0:
+        warnings.warn(
+            f"Param: {key}={value} < 0; falling back to {fallback}",
+            RewardDiagnosticsWarning,
+            stacklevel=2,
+        )
+        return fallback
+    return value
+
+
+def _exit_power_alpha(params: RewardParams) -> float:
+    """Alpha for the power attenuation kernel from exit_power_tau."""
+    if params.get("exit_power_tau", None) is None:
+        return 1.0
+    tau = _get_float_param(params, "exit_power_tau", np.nan)
+    if 0.0 < tau <= 1.0:
+        return -math.log(tau) / _LOG_2
+    warnings.warn(
+        f"Param: exit_power_tau={tau} outside (0,1]; falling back to 1.0",
+        RewardDiagnosticsWarning,
+        stacklevel=2,
+    )
+    return 1.0
+
+
+def _exit_half_life_kernel(dr: float, params: RewardParams) -> float:
+    """Half-life attenuation kernel, falling back to 1.0 for invalid half-life."""
+    hl = _get_float_param(params, "exit_half_life")
+    if hl <= 0.0 or np.isclose(hl, 0.0):
+        warnings.warn(
+            f"Param: exit_half_life={hl} <= 0; falling back to 1.0",
+            RewardDiagnosticsWarning,
+            stacklevel=2,
+        )
+        return 1.0
+    return math.pow(2.0, -dr / hl)
+
+
 def _compute_time_attenuation_coefficient(
     duration_ratio: float,
     params: RewardParams,
@@ -937,23 +973,8 @@ def _compute_time_attenuation_coefficient(
 
     exit_attenuation_mode = _get_str_param(params, "exit_attenuation_mode")
     exit_plateau = _get_bool_param(params, "exit_plateau")
-
-    exit_plateau_grace = _get_float_param(params, "exit_plateau_grace")
-    if exit_plateau_grace < 0.0:
-        warnings.warn(
-            f"Param: exit_plateau_grace={exit_plateau_grace} < 0; falling back to 0.0",
-            RewardDiagnosticsWarning,
-            stacklevel=2,
-        )
-        exit_plateau_grace = 0.0
-    exit_linear_slope = _get_float_param(params, "exit_linear_slope")
-    if exit_linear_slope < 0.0:
-        warnings.warn(
-            f"Param: exit_linear_slope={exit_linear_slope} < 0; falling back to 1.0",
-            RewardDiagnosticsWarning,
-            stacklevel=2,
-        )
-        exit_linear_slope = 1.0
+    exit_plateau_grace = _clamp_exit_param(params, "exit_plateau_grace", 0.0)
+    exit_linear_slope = _clamp_exit_param(params, "exit_linear_slope", 1.0)
 
     def _sqrt_kernel(dr: float) -> float:
         return 1.0 / math.sqrt(1.0 + dr)
@@ -962,38 +983,13 @@ def _compute_time_attenuation_coefficient(
         return 1.0 / (1.0 + exit_linear_slope * dr)
 
     def _power_kernel(dr: float) -> float:
-        raw_tau = params.get("exit_power_tau", None)
-        if raw_tau is None:
-            alpha = 1.0
-        else:
-            tau = _get_float_param(params, "exit_power_tau", np.nan)
-            if 0.0 < tau <= 1.0:
-                alpha = -math.log(tau) / _LOG_2
-            else:
-                warnings.warn(
-                    f"Param: exit_power_tau={tau} outside (0,1]; falling back to 1.0",
-                    RewardDiagnosticsWarning,
-                    stacklevel=2,
-                )
-                alpha = 1.0
-        return math.pow(1.0 + dr, -alpha)
-
-    def _half_life_kernel(dr: float) -> float:
-        hl = _get_float_param(params, "exit_half_life")
-        if hl <= 0.0 or np.isclose(hl, 0.0):
-            warnings.warn(
-                f"Param: exit_half_life={hl} <= 0; falling back to 1.0",
-                RewardDiagnosticsWarning,
-                stacklevel=2,
-            )
-            return 1.0
-        return math.pow(2.0, -dr / hl)
+        return math.pow(1.0 + dr, -_exit_power_alpha(params))
 
     kernels = {
         "sqrt": _sqrt_kernel,
         "linear": _linear_kernel,
         "power": _power_kernel,
-        "half_life": _half_life_kernel,
+        "half_life": lambda dr: _exit_half_life_kernel(dr, params),
     }
     if exit_plateau:
         if duration_ratio <= exit_plateau_grace:
@@ -1167,7 +1163,7 @@ def _compute_efficiency_coefficient(
     efficiency_coefficient = 1.0
     efficiency_weight = _get_float_param(params, "efficiency_weight")
     efficiency_center = _get_float_param(params, "efficiency_center")
-    if efficiency_weight != 0.0 and not np.isclose(pnl, 0.0):
+    if not np.isclose(efficiency_weight, 0.0) and not np.isclose(pnl, 0.0):
         max_pnl = max(context.max_unrealized_profit, pnl)
         min_pnl = min(context.min_unrealized_profit, pnl)
         range_pnl = max_pnl - min_pnl
@@ -1299,6 +1295,248 @@ def _compute_exit_reward(
     return context.current_pnl * exit_factor
 
 
+def _resolve_reward_targets(
+    params: RewardParams, base_factor: float, profit_aim: float, risk_reward_ratio: float
+) -> tuple[float, float, float, float]:
+    """Resolve effective base factor, targets and PnL target from params."""
+    base_factor = _get_float_param(params, "base_factor", base_factor)
+    if "profit_aim" in params:
+        profit_aim = _get_float_param(params, "profit_aim", float(profit_aim))
+    if "risk_reward_ratio" in params:
+        risk_reward_ratio = _get_float_param(params, "risk_reward_ratio", float(risk_reward_ratio))
+    elif "rr" in params:
+        risk_reward_ratio = _get_float_param(params, "rr", float(risk_reward_ratio))
+    return (
+        base_factor,
+        profit_aim,
+        risk_reward_ratio,
+        _resolve_pnl_target(profit_aim, risk_reward_ratio),
+    )
+
+
+def _compute_base_reward(
+    breakdown: RewardBreakdown,
+    context: RewardContext,
+    params: RewardParams,
+    *,
+    base_factor: float,
+    profit_aim: float,
+    risk_reward_ratio: float,
+    pnl_target: float,
+    current_duration_ratio: float,
+    is_valid: bool,
+    action_masking: bool,
+) -> float:
+    """Base reward for one transition; fills idle/hold/exit/invalid components."""
+    if not is_valid and not action_masking:
+        breakdown.invalid_penalty = _get_float_param(params, "invalid_action")
+    idle_factor = base_factor * (profit_aim / risk_reward_ratio)
+    base_reward = 0.0
+    # Time advances even when an invalid action leaves the physical state unchanged.
+    if context.action == Actions.Neutral or not is_valid:
+        if context.position == Positions.Neutral:
+            base_reward = _idle_penalty(context, idle_factor, params)
+            breakdown.idle_penalty = base_reward
+        elif context.position in (Positions.Long, Positions.Short):
+            base_reward = _hold_penalty(context, idle_factor, params)
+            breakdown.hold_penalty = base_reward
+    else:
+        is_exit_action = (
+            context.action == Actions.Long_exit and context.position == Positions.Long
+        ) or (context.action == Actions.Short_exit and context.position == Positions.Short)
+        if is_exit_action:
+            base_reward = _compute_exit_reward(
+                base_factor,
+                pnl_target,
+                current_duration_ratio,
+                context,
+                params,
+                risk_reward_ratio,
+            )
+            breakdown.exit_component = base_reward
+            breakdown.exit_pnl = context.current_pnl
+    base_reward += breakdown.invalid_penalty
+    breakdown.base_reward = float(base_reward)
+    return base_reward
+
+
+def _next_transition_state(
+    context: RewardContext,
+    *,
+    current_pnl: float,
+    current_duration_ratio: float,
+    max_trade_duration_candles: int,
+    next_context: RewardContext | None,
+    params: RewardParams,
+    short_allowed: bool,
+) -> tuple[Positions, bool, bool, bool, float, float]:
+    """Next position, transition kinds and next PnL/duration ratio."""
+    next_position = _get_next_position(
+        context.position, context.action, short_allowed=short_allowed
+    )
+    is_entry = context.position == Positions.Neutral and next_position in (
+        Positions.Long,
+        Positions.Short,
+    )
+    is_exit = (
+        context.position in (Positions.Long, Positions.Short) and next_position == Positions.Neutral
+    )
+    is_hold = context.position in (Positions.Long, Positions.Short) and next_position in (
+        Positions.Long,
+        Positions.Short,
+    )
+    is_neutral = context.position == Positions.Neutral and next_position == Positions.Neutral
+    if is_entry:
+        next_duration_ratio = 0.0
+        if context.action in (Actions.Long_enter, Actions.Short_enter):
+            next_pnl = _compute_unrealized_pnl_estimate(
+                Positions.Long if context.action == Actions.Long_enter else Positions.Short,
+                entry_open=1.0,
+                current_open=1.0,
+                params=params,
+            )
+        else:
+            next_pnl = current_pnl
+    elif is_hold:
+        next_duration_ratio = _compute_duration_ratio(
+            context.trade_duration, max_trade_duration_candles
+        )
+        next_pnl = current_pnl
+    elif is_exit:
+        next_pnl = 0.0
+        next_duration_ratio = 0.0
+    else:
+        next_pnl = current_pnl
+        next_duration_ratio = current_duration_ratio
+    if next_context is not None:
+        next_pnl = next_context.current_pnl
+        next_duration_ratio = _compute_duration_ratio(
+            next_context.trade_duration, max_trade_duration_candles
+        )
+    return next_position, is_entry, is_exit, is_neutral, next_pnl, next_duration_ratio
+
+
+def _apply_terminal_liquidation(
+    breakdown: RewardBreakdown,
+    base_reward: float,
+    next_context: RewardContext | None,
+    *,
+    next_position: Positions,
+    next_duration_ratio: float,
+    base_factor: float,
+    pnl_target: float,
+    params: RewardParams,
+    risk_reward_ratio: float,
+) -> float:
+    """Close an open position at the terminal boundary; returns updated base reward."""
+    if next_context is None or next_context.position != next_position:
+        raise ValueError(
+            "next_context with the resulting open position is required for terminal liquidation"
+        )
+    breakdown.terminal_liquidation = True
+    liquidation_reward = _compute_exit_reward(
+        base_factor,
+        pnl_target,
+        next_duration_ratio,
+        next_context,
+        params,
+        risk_reward_ratio,
+    )
+    base_reward += liquidation_reward
+    breakdown.base_reward = float(base_reward)
+    breakdown.exit_component += liquidation_reward
+    breakdown.exit_pnl = next_context.current_pnl
+    return base_reward
+
+
+def _pbrs_breakdown(
+    breakdown: RewardBreakdown,
+    base_reward: float,
+    *,
+    current_pnl: float,
+    current_duration_ratio: float,
+    next_pnl: float,
+    next_duration_ratio: float,
+    next_position: Positions,
+    is_entry: bool,
+    is_exit: bool,
+    is_neutral: bool,
+    pnl_target: float,
+    params: RewardParams,
+    risk_reward_ratio: float,
+    base_factor: float,
+    prev_potential: float,
+    terminated: bool,
+) -> RewardBreakdown:
+    """PBRS shaping and additives for one transition."""
+    # Resolve effective PBRS and additive enablement for every transition.
+    exit_mode = _resolve_exit_potential_mode(
+        params.get("exit_potential_mode", DEFAULT_MODEL_REWARD_PARAMETERS["exit_potential_mode"]),
+        warn_invalid=True,
+        stacklevel=3,
+    )
+    hold_potential_enabled = _get_bool_param(params, "hold_potential_enabled")
+    entry_additive_enabled, exit_additive_enabled, _ = _resolve_additive_enablement(
+        exit_mode,
+        _get_bool_param(params, "entry_additive_enabled"),
+        _get_bool_param(params, "exit_additive_enabled"),
+    )
+    prev_potential = float(prev_potential) if np.isfinite(prev_potential) else 0.0
+    if not (hold_potential_enabled or entry_additive_enabled or exit_additive_enabled):
+        breakdown.prev_potential = prev_potential
+        breakdown.next_potential = 0.0 if terminated else prev_potential
+        breakdown.total = base_reward
+        return breakdown
+    # Stored potential carried across steps.
+    if is_neutral:
+        # Neutral self-loops retain potential except at the terminal boundary.
+        breakdown.prev_potential = prev_potential
+        breakdown.next_potential = 0.0 if terminated else prev_potential
+        breakdown.reward_shaping = (
+            _get_potential_gamma(params) * breakdown.next_potential - prev_potential
+        )
+        breakdown.pbrs_delta = breakdown.reward_shaping
+        breakdown.total = base_reward + breakdown.reward_shaping
+        return breakdown
+    reward_shaping, next_potential, pbrs_delta, entry_additive, exit_additive = (
+        compute_pbrs_components(
+            current_pnl=current_pnl,
+            pnl_target=pnl_target,
+            current_duration_ratio=current_duration_ratio,
+            next_pnl=next_pnl,
+            next_duration_ratio=next_duration_ratio,
+            is_exit=is_exit,
+            is_entry=is_entry,
+            prev_potential=prev_potential,
+            params=params,
+            risk_reward_ratio=risk_reward_ratio,
+            base_factor=base_factor,
+            entry_pnl=_compute_unrealized_pnl_estimate(
+                next_position, entry_open=1.0, current_open=1.0, params=params
+            )
+            if is_entry
+            else 0.0,
+        )
+    )
+    if breakdown.terminal_liquidation and exit_additive_enabled:
+        exit_additive += _compute_exit_additive(
+            next_pnl, pnl_target, next_duration_ratio, params, base_factor
+        )
+    if terminated:
+        next_potential = 0.0
+        reward_shaping = -prev_potential
+        pbrs_delta = reward_shaping
+    breakdown.reward_shaping = reward_shaping
+    breakdown.prev_potential = prev_potential
+    breakdown.next_potential = next_potential
+    breakdown.entry_additive = entry_additive
+    breakdown.exit_additive = exit_additive
+    breakdown.pbrs_delta = pbrs_delta
+    breakdown.invariance_correction = reward_shaping - pbrs_delta
+    breakdown.total = base_reward + reward_shaping + entry_additive + exit_additive
+    return breakdown
+
+
 def calculate_reward(
     context: RewardContext,
     params: RewardParams,
@@ -1372,220 +1610,68 @@ def calculate_reward(
     a detailed breakdown for diagnostic purposes.
     """
     breakdown = RewardBreakdown()
-
-    is_valid = _is_valid_action(
-        context.position,
-        context.action,
-        short_allowed=short_allowed,
+    base_factor, profit_aim, risk_reward_ratio, pnl_target = _resolve_reward_targets(
+        params, base_factor, profit_aim, risk_reward_ratio
     )
-
-    base_reward = 0.0
-    if not is_valid and not action_masking:
-        breakdown.invalid_penalty = _get_float_param(params, "invalid_action")
-
-    base_factor = _get_float_param(params, "base_factor", base_factor)
-
-    if "profit_aim" in params:
-        profit_aim = _get_float_param(params, "profit_aim", float(profit_aim))
-
-    if "risk_reward_ratio" in params:
-        risk_reward_ratio = _get_float_param(params, "risk_reward_ratio", float(risk_reward_ratio))
-    elif "rr" in params:
-        risk_reward_ratio = _get_float_param(params, "rr", float(risk_reward_ratio))
-
-    pnl_target = _resolve_pnl_target(profit_aim, risk_reward_ratio)
-
-    idle_factor = base_factor * (profit_aim / risk_reward_ratio)
-    hold_factor = idle_factor
-
+    is_valid = _is_valid_action(context.position, context.action, short_allowed=short_allowed)
     max_trade_duration_candles = _get_int_param(params, "max_trade_duration_candles")
     current_duration_ratio = _compute_duration_ratio(
         context.trade_duration, max_trade_duration_candles
     )
-
-    # Time advances even when an invalid action leaves the physical state unchanged.
-    if context.action == Actions.Neutral or not is_valid:
-        if context.position == Positions.Neutral:
-            base_reward = _idle_penalty(context, idle_factor, params)
-            breakdown.idle_penalty = base_reward
-        elif context.position in (Positions.Long, Positions.Short):
-            base_reward = _hold_penalty(context, hold_factor, params)
-            breakdown.hold_penalty = base_reward
-    else:
-        is_exit_action = (
-            context.action == Actions.Long_exit and context.position == Positions.Long
-        ) or (context.action == Actions.Short_exit and context.position == Positions.Short)
-        if is_exit_action:
-            base_reward = _compute_exit_reward(
-                base_factor,
-                pnl_target,
-                current_duration_ratio,
-                context,
-                params,
-                risk_reward_ratio,
-            )
-            breakdown.exit_component = base_reward
-            breakdown.exit_pnl = context.current_pnl
-
-    base_reward += breakdown.invalid_penalty
-    breakdown.base_reward = float(base_reward)
-
-    # === PBRS INTEGRATION ===
+    base_reward = _compute_base_reward(
+        breakdown,
+        context,
+        params,
+        base_factor=base_factor,
+        profit_aim=profit_aim,
+        risk_reward_ratio=risk_reward_ratio,
+        pnl_target=pnl_target,
+        current_duration_ratio=current_duration_ratio,
+        is_valid=is_valid,
+        action_masking=action_masking,
+    )
     current_pnl = context.current_pnl if context.position != Positions.Neutral else 0.0
-
-    next_position = _get_next_position(
-        context.position, context.action, short_allowed=short_allowed
-    )
-    is_entry = context.position == Positions.Neutral and next_position in (
-        Positions.Long,
-        Positions.Short,
-    )
-    is_exit = (
-        context.position
-        in (
-            Positions.Long,
-            Positions.Short,
+    next_position, is_entry, is_exit, is_neutral, next_pnl, next_duration_ratio = (
+        _next_transition_state(
+            context,
+            current_pnl=current_pnl,
+            current_duration_ratio=current_duration_ratio,
+            max_trade_duration_candles=max_trade_duration_candles,
+            next_context=next_context,
+            params=params,
+            short_allowed=short_allowed,
         )
-        and next_position == Positions.Neutral
     )
-    is_hold = context.position in (
-        Positions.Long,
-        Positions.Short,
-    ) and next_position in (Positions.Long, Positions.Short)
-    is_neutral = context.position == Positions.Neutral and next_position == Positions.Neutral
-
-    if is_entry:
-        next_duration_ratio = 0.0
-        if context.action == Actions.Long_enter:
-            next_pnl = _compute_unrealized_pnl_estimate(
-                Positions.Long,
-                entry_open=1.0,
-                current_open=1.0,
-                params=params,
-            )
-        elif context.action == Actions.Short_enter:
-            next_pnl = _compute_unrealized_pnl_estimate(
-                Positions.Short,
-                entry_open=1.0,
-                current_open=1.0,
-                params=params,
-            )
-        else:
-            next_pnl = current_pnl
-    elif is_hold:
-        next_duration_ratio = _compute_duration_ratio(
-            context.trade_duration, max_trade_duration_candles
-        )
-        next_pnl = current_pnl
-    elif is_exit:
-        next_pnl = 0.0
-        next_duration_ratio = 0.0
-    else:
-        next_pnl = current_pnl
-        next_duration_ratio = current_duration_ratio
-
-    if next_context is not None:
-        next_pnl = next_context.current_pnl
-        next_duration_ratio = _compute_duration_ratio(
-            next_context.trade_duration, max_trade_duration_candles
-        )
-    breakdown.terminal_liquidation = bool(
-        terminated and next_position in (Positions.Long, Positions.Short)
-    )
-    if breakdown.terminal_liquidation:
-        if next_context is None or next_context.position != next_position:
-            raise ValueError(
-                "next_context with the resulting open position is required for terminal liquidation"
-            )
-        liquidation_reward = _compute_exit_reward(
-            base_factor,
-            pnl_target,
-            next_duration_ratio,
+    if terminated and next_position in (Positions.Long, Positions.Short):
+        base_reward = _apply_terminal_liquidation(
+            breakdown,
+            base_reward,
             next_context,
-            params,
-            risk_reward_ratio,
+            next_position=next_position,
+            next_duration_ratio=next_duration_ratio,
+            base_factor=base_factor,
+            pnl_target=pnl_target,
+            params=params,
+            risk_reward_ratio=risk_reward_ratio,
         )
-        base_reward += liquidation_reward
-        breakdown.base_reward = float(base_reward)
-        breakdown.exit_component += liquidation_reward
-        breakdown.exit_pnl = next_context.current_pnl
-
-    # Resolve effective PBRS and additive enablement for every transition.
-    exit_mode = _resolve_exit_potential_mode(
-        params.get("exit_potential_mode", DEFAULT_MODEL_REWARD_PARAMETERS["exit_potential_mode"]),
-        warn_invalid=True,
-        stacklevel=3,
+    return _pbrs_breakdown(
+        breakdown,
+        base_reward,
+        current_pnl=current_pnl,
+        current_duration_ratio=current_duration_ratio,
+        next_pnl=next_pnl,
+        next_duration_ratio=next_duration_ratio,
+        next_position=next_position,
+        is_entry=is_entry,
+        is_exit=is_exit,
+        is_neutral=is_neutral,
+        pnl_target=pnl_target,
+        params=params,
+        risk_reward_ratio=risk_reward_ratio,
+        base_factor=base_factor,
+        prev_potential=prev_potential,
+        terminated=terminated,
     )
-
-    hold_potential_enabled = _get_bool_param(params, "hold_potential_enabled")
-    entry_additive_enabled, exit_additive_enabled, _ = _resolve_additive_enablement(
-        exit_mode,
-        _get_bool_param(params, "entry_additive_enabled"),
-        _get_bool_param(params, "exit_additive_enabled"),
-    )
-
-    pbrs_enabled = bool(hold_potential_enabled or entry_additive_enabled or exit_additive_enabled)
-
-    if pbrs_enabled:
-        # Stored potential carried across steps.
-        prev_potential = float(prev_potential) if np.isfinite(prev_potential) else 0.0
-
-        if is_neutral:
-            # Neutral self-loops retain potential except at the terminal boundary.
-            breakdown.prev_potential = prev_potential
-            breakdown.next_potential = 0.0 if terminated else prev_potential
-            breakdown.reward_shaping = (
-                _get_potential_gamma(params) * breakdown.next_potential - prev_potential
-            )
-            breakdown.pbrs_delta = breakdown.reward_shaping
-            breakdown.total = base_reward + breakdown.reward_shaping
-            return breakdown
-
-        reward_shaping, next_potential, pbrs_delta, entry_additive, exit_additive = (
-            compute_pbrs_components(
-                current_pnl=current_pnl,
-                pnl_target=pnl_target,
-                current_duration_ratio=current_duration_ratio,
-                next_pnl=next_pnl,
-                next_duration_ratio=next_duration_ratio,
-                is_exit=is_exit,
-                is_entry=is_entry,
-                prev_potential=prev_potential,
-                params=params,
-                risk_reward_ratio=risk_reward_ratio,
-                base_factor=base_factor,
-                entry_pnl=_compute_unrealized_pnl_estimate(
-                    next_position, entry_open=1.0, current_open=1.0, params=params
-                )
-                if is_entry
-                else 0.0,
-            )
-        )
-        if breakdown.terminal_liquidation and exit_additive_enabled:
-            exit_additive += _compute_exit_additive(
-                next_pnl, pnl_target, next_duration_ratio, params, base_factor
-            )
-        if terminated:
-            next_potential = 0.0
-            reward_shaping = -prev_potential
-            pbrs_delta = reward_shaping
-
-        breakdown.reward_shaping = reward_shaping
-        breakdown.prev_potential = prev_potential
-        breakdown.next_potential = next_potential
-        breakdown.entry_additive = entry_additive
-        breakdown.exit_additive = exit_additive
-        breakdown.pbrs_delta = pbrs_delta
-        breakdown.invariance_correction = reward_shaping - pbrs_delta
-        breakdown.total = base_reward + reward_shaping + entry_additive + exit_additive
-        return breakdown
-
-    prev_potential = float(prev_potential) if np.isfinite(prev_potential) else 0.0
-    breakdown.prev_potential = prev_potential
-    breakdown.next_potential = 0.0 if terminated else prev_potential
-    breakdown.total = base_reward
-
-    return breakdown
 
 
 def _duration_hazard_probability(
@@ -1774,6 +1860,150 @@ def parse_overrides(overrides: Iterable[str]) -> RewardParams:
     return parsed
 
 
+def _advance_simulation_position(
+    position: Positions,
+    action: Actions,
+    *,
+    short_allowed: bool,
+    trade_duration: int,
+    idle_duration: int,
+    current_open: float,
+    entry_open: float,
+    sampled_open: float,
+    pnl_floor: float,
+    max_unrealized_profit: float,
+    min_unrealized_profit: float,
+    params: RewardParams,
+) -> tuple[Positions, int, int, float, float, float, float, float]:
+    """Advance position/duration state for one sampled action."""
+    next_position = _get_next_position(position, action, short_allowed=short_allowed)
+    if position == Positions.Neutral:
+        if next_position != Positions.Neutral:
+            position = next_position
+            trade_duration = 0
+            idle_duration = 0
+            entry_open = current_open
+            entry_pnl = _compute_unrealized_pnl_estimate(
+                position, entry_open=entry_open, current_open=entry_open, params=params
+            )
+            max_unrealized_profit = min_unrealized_profit = entry_pnl
+            sampled_open = entry_open
+            pnl_floor = min(-0.15, entry_pnl)
+    else:
+        idle_duration = 0
+        if next_position == Positions.Neutral:
+            position = Positions.Neutral
+            trade_duration = 0
+            idle_duration = 0
+            entry_open = current_open
+    if position in (Positions.Long, Positions.Short):
+        trade_duration += 1
+    else:
+        idle_duration += 1
+    return (
+        position,
+        trade_duration,
+        idle_duration,
+        entry_open,
+        max_unrealized_profit,
+        min_unrealized_profit,
+        sampled_open,
+        pnl_floor,
+    )
+
+
+def _update_simulation_price(
+    position: Positions,
+    rng: random.Random,
+    *,
+    params: RewardParams,
+    entry_open: float,
+    current_open: float,
+    sampled_open: float,
+    trade_duration: int,
+    max_trade_duration_candles: int,
+    pnl_floor: float,
+    pnl_base_std: float,
+    pnl_duration_vol_scale: float,
+    max_unrealized_profit: float,
+    min_unrealized_profit: float,
+) -> tuple[float, float, float, float, float]:
+    """Draw one open-price step and update PnL tracking."""
+    in_position = position in (Positions.Long, Positions.Short)
+    duration_ratio = (
+        _compute_duration_ratio(trade_duration, max_trade_duration_candles) if in_position else 0.0
+    )
+    open_return_std = pnl_base_std * (1.0 + pnl_duration_vol_scale * duration_ratio)
+    step_return = rng.gauss(0.0, open_return_std)
+    # Small directional drift so long/short trajectories are not perfectly symmetric
+    if position == Positions.Long:
+        step_return += 0.001 * duration_ratio
+    elif position == Positions.Short:
+        step_return -= 0.001 * duration_ratio
+    if not np.isfinite(step_return):
+        step_return = 0.0
+    step_return = float(np.clip(step_return, -0.95, 0.95))
+    # Sample once in both modes; keep the raw market path separate from the
+    # transformed price while a position is open.
+    transform_unrealized_pnl = in_position and _get_bool_param(params, "unrealized_pnl", False)
+    if transform_unrealized_pnl:
+        sampled_open = float(max(1e-6, sampled_open * (1.0 + step_return)))
+        candidate_open = sampled_open
+    else:
+        current_open = float(max(1e-6, current_open * (1.0 + step_return)))
+        candidate_open = current_open
+    if in_position:
+        candidate_pnl = float(
+            np.clip(
+                _compute_unrealized_pnl_estimate(
+                    position,
+                    entry_open=entry_open,
+                    current_open=candidate_open,
+                    params=params,
+                ),
+                pnl_floor,
+                0.15,
+            )
+        )
+        if transform_unrealized_pnl:
+            beta = _get_float_param(params, "pnl_amplification_sensitivity")
+            hold_ratio = _compute_duration_ratio(trade_duration, max_trade_duration_candles)
+            target_pnl = float(
+                np.clip(candidate_pnl * math.tanh(beta * hold_ratio), pnl_floor, 0.15)
+            )
+            entry_fee_rate, exit_fee_rate = _get_fee_rates(params)
+            if position == Positions.Long:
+                current_open = (
+                    entry_open * (1 + entry_fee_rate) * (1 + exit_fee_rate) * (1 + target_pnl)
+                )
+            else:
+                current_open = (
+                    entry_open * (1 - target_pnl) / ((1 + entry_fee_rate) * (1 + exit_fee_rate))
+                )
+            current_open = float(max(1e-6, current_open))
+            pnl = float(
+                np.clip(
+                    _compute_unrealized_pnl_estimate(
+                        position,
+                        entry_open=entry_open,
+                        current_open=current_open,
+                        params=params,
+                    ),
+                    pnl_floor,
+                    0.15,
+                )
+            )
+        else:
+            pnl = candidate_pnl
+        max_unrealized_profit = max(max_unrealized_profit, pnl)
+        min_unrealized_profit = min(min_unrealized_profit, pnl)
+    else:
+        pnl = 0.0
+        max_unrealized_profit = 0.0
+        min_unrealized_profit = 0.0
+    return current_open, sampled_open, pnl, max_unrealized_profit, min_unrealized_profit
+
+
 def simulate_samples(
     num_samples: int,
     seed: int,
@@ -1869,111 +2099,50 @@ def simulate_samples(
             action=action,
         )
 
-        next_position = _get_next_position(position, action, short_allowed=short_allowed)
-        if position == Positions.Neutral:
-            if next_position != Positions.Neutral:
-                position = next_position
-                trade_duration = 0
-                idle_duration = 0
-                entry_open = current_open
-                entry_pnl = _compute_unrealized_pnl_estimate(
-                    position, entry_open=entry_open, current_open=entry_open, params=params
-                )
-                max_unrealized_profit = min_unrealized_profit = entry_pnl
-                sampled_open = entry_open
-                pnl_floor = min(-0.15, entry_pnl)
-        else:
-            idle_duration = 0
-            if next_position == Positions.Neutral:
-                position = Positions.Neutral
-                trade_duration = 0
-                idle_duration = 0
-                entry_open = current_open
-        if position in (Positions.Long, Positions.Short):
-            trade_duration += 1
-        else:
-            idle_duration += 1
-        # Simulate synthetic open-price movement.
-        duration_ratio = (
-            _compute_duration_ratio(trade_duration, max_trade_duration_candles)
-            if position in (Positions.Long, Positions.Short)
-            else 0.0
+        (
+            position,
+            trade_duration,
+            idle_duration,
+            entry_open,
+            max_unrealized_profit,
+            min_unrealized_profit,
+            sampled_open,
+            pnl_floor,
+        ) = _advance_simulation_position(
+            position,
+            action,
+            short_allowed=short_allowed,
+            trade_duration=trade_duration,
+            idle_duration=idle_duration,
+            current_open=current_open,
+            entry_open=entry_open,
+            sampled_open=sampled_open,
+            pnl_floor=pnl_floor,
+            max_unrealized_profit=max_unrealized_profit,
+            min_unrealized_profit=min_unrealized_profit,
+            params=params,
         )
-        open_return_std = pnl_base_std * (1.0 + pnl_duration_vol_scale * duration_ratio)
-        step_return = rng.gauss(0.0, open_return_std)
-
-        # Small directional drift so long/short trajectories are not perfectly symmetric
-        drift = 0.001 * duration_ratio
-        if position == Positions.Long:
-            step_return += drift
-        elif position == Positions.Short:
-            step_return -= drift
-
-        if not np.isfinite(step_return):
-            step_return = 0.0
-        step_return = float(np.clip(step_return, -0.95, 0.95))
-
-        # Sample once in both modes; keep the raw market path separate from the
-        # transformed price while a position is open.
-        transform_unrealized_pnl = position in (
-            Positions.Long,
-            Positions.Short,
-        ) and _get_bool_param(params, "unrealized_pnl", False)
-        if transform_unrealized_pnl:
-            sampled_open = float(max(1e-6, sampled_open * (1.0 + step_return)))
-            candidate_open = sampled_open
-        else:
-            current_open = float(max(1e-6, current_open * (1.0 + step_return)))
-            candidate_open = current_open
-        if position in (Positions.Long, Positions.Short):
-            candidate_pnl = float(
-                np.clip(
-                    _compute_unrealized_pnl_estimate(
-                        position,
-                        entry_open=entry_open,
-                        current_open=candidate_open,
-                        params=params,
-                    ),
-                    pnl_floor,
-                    0.15,
-                )
-            )
-            if transform_unrealized_pnl:
-                beta = _get_float_param(params, "pnl_amplification_sensitivity")
-                hold_ratio = _compute_duration_ratio(trade_duration, max_trade_duration_candles)
-                target_pnl = float(
-                    np.clip(candidate_pnl * math.tanh(beta * hold_ratio), pnl_floor, 0.15)
-                )
-                entry_fee_rate, exit_fee_rate = _get_fee_rates(params)
-                if position == Positions.Long:
-                    current_open = (
-                        entry_open * (1 + entry_fee_rate) * (1 + exit_fee_rate) * (1 + target_pnl)
-                    )
-                else:
-                    current_open = (
-                        entry_open * (1 - target_pnl) / ((1 + entry_fee_rate) * (1 + exit_fee_rate))
-                    )
-                current_open = float(max(1e-6, current_open))
-                pnl = float(
-                    np.clip(
-                        _compute_unrealized_pnl_estimate(
-                            position,
-                            entry_open=entry_open,
-                            current_open=current_open,
-                            params=params,
-                        ),
-                        pnl_floor,
-                        0.15,
-                    )
-                )
-            else:
-                pnl = candidate_pnl
-            max_unrealized_profit = max(max_unrealized_profit, pnl)
-            min_unrealized_profit = min(min_unrealized_profit, pnl)
-        else:
-            pnl = 0.0
-            max_unrealized_profit = 0.0
-            min_unrealized_profit = 0.0
+        (
+            current_open,
+            sampled_open,
+            pnl,
+            max_unrealized_profit,
+            min_unrealized_profit,
+        ) = _update_simulation_price(
+            position,
+            rng,
+            params=params,
+            entry_open=entry_open,
+            current_open=current_open,
+            sampled_open=sampled_open,
+            trade_duration=trade_duration,
+            max_trade_duration_candles=max_trade_duration_candles,
+            pnl_floor=pnl_floor,
+            pnl_base_std=pnl_base_std,
+            pnl_duration_vol_scale=pnl_duration_vol_scale,
+            max_unrealized_profit=max_unrealized_profit,
+            min_unrealized_profit=min_unrealized_profit,
+        )
 
         next_context = RewardContext(
             current_pnl=pnl,
@@ -2065,58 +2234,55 @@ def simulate_samples(
     return df
 
 
-def _validate_simulation_invariants(df: pd.DataFrame, params: RewardParams) -> None:
-    """Fail fast if simulation violates action/state invariants."""
+def _check_masked_action_invariants(df: pd.DataFrame) -> None:
+    """Masked sampling must only emit actions legal for the current position."""
+    illegal = [
+        (
+            df[
+                (df["action"] == Actions.Long_exit.value) & (df["position"] != Positions.Long.value)
+            ],
+            "Long_exit actions without Long position",
+        ),
+        (
+            df[
+                (df["action"] == Actions.Short_exit.value)
+                & (df["position"] != Positions.Short.value)
+            ],
+            "Short_exit actions without Short position",
+        ),
+        (
+            df[
+                (df["action"] == Actions.Long_enter.value)
+                & (df["position"] != Positions.Neutral.value)
+            ],
+            "Long_enter actions without Neutral position",
+        ),
+        (
+            df[
+                (df["action"] == Actions.Short_enter.value)
+                & (df["position"] != Positions.Neutral.value)
+            ],
+            "Short_enter actions without Neutral position",
+        ),
+    ]
+    for violations, label in illegal:
+        if len(violations) > 0:
+            raise AssertionError(f"Sim: {len(violations)} {label}")
 
-    eps_pnl = float(INTERNAL_GUARDS["sim_zero_pnl_epsilon"])
-    eps_reward = float(INTERNAL_GUARDS["sim_zero_reward_epsilon"])
-    entry_fee_rate, exit_fee_rate = _get_fee_rates(params)
-    thr_extreme = max(
-        float(INTERNAL_GUARDS["sim_extreme_pnl_threshold"]),
-        (1.0 + entry_fee_rate) * (1.0 + exit_fee_rate) - 1.0,
-    )
 
-    # INVARIANT 1: masked sampling must only emit legal actions; unmasked
-    # actions may be invalid but cannot change position before terminal liquidation.
-    if _get_bool_param(params, "action_masking", True):
-        long_exits = df[
-            (df["action"] == Actions.Long_exit.value) & (df["position"] != Positions.Long.value)
-        ]
-        short_exits = df[
-            (df["action"] == Actions.Short_exit.value) & (df["position"] != Positions.Short.value)
-        ]
-        if len(long_exits) > 0:
-            raise AssertionError(f"Sim: {len(long_exits)} Long_exit actions without Long position")
-        if len(short_exits) > 0:
-            raise AssertionError(
-                f"Sim: {len(short_exits)} Short_exit actions without Short position"
-            )
+def _check_unmasked_position_invariants(df: pd.DataFrame) -> None:
+    """Invalid unmasked actions must not change position before liquidation."""
+    changed_on_invalid = df[
+        df["is_invalid"].eq(1.0)
+        & ~df["terminated"].eq(True)
+        & df["next_position"].ne(df["position"])
+    ]
+    if len(changed_on_invalid) > 0:
+        raise AssertionError(f"Sim: {len(changed_on_invalid)} invalid actions changed position")
 
-        long_entries = df[
-            (df["action"] == Actions.Long_enter.value) & (df["position"] != Positions.Neutral.value)
-        ]
-        short_entries = df[
-            (df["action"] == Actions.Short_enter.value)
-            & (df["position"] != Positions.Neutral.value)
-        ]
-        if len(long_entries) > 0:
-            raise AssertionError(
-                f"Sim: {len(long_entries)} Long_enter actions without Neutral position"
-            )
-        if len(short_entries) > 0:
-            raise AssertionError(
-                f"Sim: {len(short_entries)} Short_enter actions without Neutral position"
-            )
-    else:
-        changed_on_invalid = df[
-            df["is_invalid"].eq(1.0)
-            & ~df["terminated"].eq(True)
-            & df["next_position"].ne(df["position"])
-        ]
-        if len(changed_on_invalid) > 0:
-            raise AssertionError(f"Sim: {len(changed_on_invalid)} invalid actions changed position")
 
-    # INVARIANT 2: Duration logic
+def _check_duration_and_pnl_invariants(df: pd.DataFrame, eps_pnl: float) -> None:
+    """Duration and neutral-state PnL invariants."""
     neutral_with_trade = df[
         (df["position"] == Positions.Neutral.value) & (df["trade_duration"] > 0)
     ]
@@ -2124,19 +2290,18 @@ def _validate_simulation_invariants(df: pd.DataFrame, params: RewardParams) -> N
         raise AssertionError(
             f"Sim: {len(neutral_with_trade)} Neutral positions with non-zero trade_duration"
         )
-
     inpos_with_idle = df[(df["position"] != Positions.Neutral.value) & (df["idle_duration"] > 0)]
     if len(inpos_with_idle) > 0:
         raise AssertionError(
             f"Sim: {len(inpos_with_idle)} in-position samples with idle_duration > 0"
         )
-
-    # INVARIANT 3: Neutral states have zero PnL (simulation design)
     neutral_with_pnl = df[(df["position"] == Positions.Neutral.value) & (df["pnl"].abs() > eps_pnl)]
     if len(neutral_with_pnl) > 0:
         raise AssertionError(f"Sim: {len(neutral_with_pnl)} Neutral positions with non-zero pnl")
 
-    # Economic exits belong to voluntary exits or a proven terminal liquidation.
+
+def _check_exit_reward_invariants(df: pd.DataFrame, eps_reward: float) -> None:
+    """Exit rewards belong to voluntary exits or proven terminal liquidations."""
     voluntary_exit = (
         df["position"].eq(Positions.Long.value) & df["action"].eq(Actions.Long_exit.value)
     ) | (df["position"].eq(Positions.Short.value) & df["action"].eq(Actions.Short_exit.value))
@@ -2163,14 +2328,33 @@ def _validate_simulation_invariants(df: pd.DataFrame, params: RewardParams) -> N
             f"Sim: {len(non_exit_with_exit_reward)} non-exit actions have non-zero exit reward"
         )
 
-    # INVARIANT 5: Bounded values
-    # Fee-adjusted prices can differ from the nominal fee product by a few ULPs.
+
+def _check_bounded_pnl_invariant(df: pd.DataFrame, thr_extreme: float, eps_pnl: float) -> None:
+    """Fee-adjusted prices can differ from the nominal fee product by a few ULPs."""
     extreme_pnl = df[df["pnl"].abs() > thr_extreme + eps_pnl]
     if len(extreme_pnl) > 0:
         max_abs_pnl = float(df["pnl"].abs().max())
         raise AssertionError(
             f"Sim: {len(extreme_pnl)} samples with extreme PnL, max |PnL| = {max_abs_pnl:.6f}"
         )
+
+
+def _validate_simulation_invariants(df: pd.DataFrame, params: RewardParams) -> None:
+    """Fail fast if simulation violates action/state invariants."""
+    eps_pnl = float(INTERNAL_GUARDS["sim_zero_pnl_epsilon"])
+    eps_reward = float(INTERNAL_GUARDS["sim_zero_reward_epsilon"])
+    entry_fee_rate, exit_fee_rate = _get_fee_rates(params)
+    thr_extreme = max(
+        float(INTERNAL_GUARDS["sim_extreme_pnl_threshold"]),
+        (1.0 + entry_fee_rate) * (1.0 + exit_fee_rate) - 1.0,
+    )
+    if _get_bool_param(params, "action_masking", True):
+        _check_masked_action_invariants(df)
+    else:
+        _check_unmasked_position_invariants(df)
+    _check_duration_and_pnl_invariants(df, eps_pnl)
+    _check_exit_reward_invariants(df, eps_reward)
+    _check_bounded_pnl_invariant(df, thr_extreme, eps_pnl)
 
 
 def _compute_summary_stats(df: pd.DataFrame) -> dict[str, Any]:
@@ -2389,6 +2573,128 @@ def _compute_representativity_stats(
     }
 
 
+def _prepare_feature_matrix(
+    df: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.Series, list[str], list[str]] | None:
+    """Build the numeric feature matrix; None when inputs are unusable."""
+    canonical_features = [
+        "pnl",
+        "trade_duration",
+        "idle_duration",
+        "duration_ratio",
+        "idle_ratio",
+        "position",
+        "action",
+        "is_invalid",
+    ]
+    available_features = [c for c in canonical_features if c in df.columns]
+    # Reward column must exist; if absent produce empty stub outputs
+    if "reward" not in df.columns or len(df) == 0 or len(available_features) == 0:
+        return None
+    X = df[available_features].copy()
+    X = X.apply(pd.to_numeric, errors="coerce").astype(float)
+    y = df["reward"].copy()
+    # Drop wholly NaN or constant columns (provide no signal)
+    drop_cols: list[str] = []
+    for col in X.columns:
+        col_series = X[col]
+        if col_series.isna().all() or col_series.nunique(dropna=True) <= 1:
+            drop_cols.append(col)
+    if drop_cols:
+        X = X.drop(columns=drop_cols)
+    return X, y, list(X.columns), drop_cols
+
+
+def _fit_feature_model(
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    X_test: pd.DataFrame,
+    y_test: pd.Series,
+    *,
+    seed: int,
+    rf_n_jobs: int,
+) -> tuple[RandomForestRegressorType, float] | None:
+    """Fit the RandomForest and score it; None when fitting fails."""
+    model: RandomForestRegressorType | None = RandomForestRegressor(
+        n_estimators=400,
+        max_depth=None,
+        random_state=seed,
+        n_jobs=rf_n_jobs,
+    )
+    try:
+        model.fit(X_train, y_train)
+        return model, float(r2_score(y_test, model.predict(X_test)))
+    except Exception:
+        return None
+
+
+def _permutation_importance_df(
+    model: RandomForestRegressorType,
+    X_test: pd.DataFrame,
+    y_test: pd.Series,
+    usable_features: list[str],
+    *,
+    seed: int,
+    perm_n_jobs: int,
+) -> pd.DataFrame:
+    """Permutation importance ranked descending; NaN importances on failure."""
+    try:
+        perm = permutation_importance(
+            model,
+            X_test,
+            y_test,
+            n_repeats=25,
+            random_state=seed,
+            n_jobs=perm_n_jobs,
+        )
+        return (
+            pd.DataFrame(
+                {
+                    "feature": usable_features,
+                    "importance_mean": perm.importances_mean,
+                    "importance_std": perm.importances_std,
+                }
+            )
+            .sort_values("importance_mean", ascending=False)
+            .reset_index(drop=True)
+        )
+    except Exception:
+        return pd.DataFrame(
+            {
+                "feature": usable_features,
+                "importance_mean": [np.nan] * len(usable_features),
+                "importance_std": [np.nan] * len(usable_features),
+            }
+        )
+
+
+def _compute_partial_deps(
+    model: RandomForestRegressorType | None,
+    X_test: pd.DataFrame,
+    skip_partial_dependence: bool,
+) -> dict[str, pd.DataFrame]:
+    """Partial dependence curves for duration/PnL features, best effort."""
+    partial_deps: dict[str, pd.DataFrame] = {}
+    if model is None or skip_partial_dependence:
+        return partial_deps
+    for feature in [f for f in ["trade_duration", "idle_duration", "pnl"] if f in X_test.columns]:
+        try:
+            pd_result = partial_dependence(
+                model,
+                X_test,
+                [feature],
+                grid_resolution=50,
+                kind="average",
+            )
+            value_key = "values" if "values" in pd_result else "grid_values"
+            partial_deps[feature] = pd.DataFrame(
+                {feature: pd_result[value_key][0], "partial_dependence": pd_result["average"][0]}
+            )
+        except Exception:
+            continue
+    return partial_deps
+
+
 def _perform_feature_analysis(
     df: pd.DataFrame,
     seed: int,
@@ -2457,19 +2763,8 @@ def _perform_feature_analysis(
     ):
         raise ImportError("Stats: feature analysis requires scikit-learn")
 
-    canonical_features = [
-        "pnl",
-        "trade_duration",
-        "idle_duration",
-        "duration_ratio",
-        "idle_ratio",
-        "position",
-        "action",
-        "is_invalid",
-    ]
-    available_features = [c for c in canonical_features if c in df.columns]
-    # Reward column must exist; if absent produce empty stub outputs
-    if "reward" not in df.columns or len(df) == 0 or len(available_features) == 0:
+    prepared = _prepare_feature_matrix(df)
+    if prepared is None:
         empty_importance = pd.DataFrame(columns=["feature", "importance_mean", "importance_std"])
         return (
             empty_importance,
@@ -2486,20 +2781,7 @@ def _perform_feature_analysis(
             {},
             None,
         )
-
-    X = df[available_features].copy()
-    X = X.apply(pd.to_numeric, errors="coerce").astype(float)
-    y = df["reward"].copy()
-
-    # Drop wholly NaN or constant columns (provide no signal)
-    drop_cols: list[str] = []
-    for col in list(X.columns):
-        col_series = X[col]
-        if col_series.isna().all() or col_series.nunique(dropna=True) <= 1:
-            drop_cols.append(col)
-    if drop_cols:
-        X = X.drop(columns=drop_cols)
-    usable_features = list(X.columns)
+    X, y, usable_features, drop_cols = prepared
     if len(usable_features) < 2 or X.isna().any().any():
         return build_feature_analysis_fallback_result(
             usable_features=usable_features,
@@ -2507,7 +2789,6 @@ def _perform_feature_analysis(
             n_train=0,
             n_test=0,
         )
-    # Train/test split
     try:
         X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.25, random_state=seed)
     except Exception:
@@ -2517,89 +2798,26 @@ def _perform_feature_analysis(
             n_train=0,
             n_test=0,
         )
-
-    model: RandomForestRegressorType | None = RandomForestRegressor(
-        n_estimators=400,
-        max_depth=None,
-        random_state=seed,
-        n_jobs=rf_n_jobs,
-    )
-
-    r2_local: float = np.nan
-    try:
-        model.fit(X_train, y_train)
-        y_pred = model.predict(X_test)
-        r2_local = r2_score(y_test, y_pred)
-        model_fitted_flag = True
-    except Exception:
-        # Model failed to fit; drop to stub path
-        model = None
-        model_fitted_flag = False
+    fitted = _fit_feature_model(X_train, y_train, X_test, y_test, seed=seed, rf_n_jobs=rf_n_jobs)
+    if fitted is None:
         return build_feature_analysis_fallback_result(
             usable_features=usable_features,
             dropped_features=drop_cols,
             n_train=len(X_train),
             n_test=len(X_test),
         )
-
-    # Permutation importance
-    try:
-        perm = permutation_importance(
-            model,
-            X_test,
-            y_test,
-            n_repeats=25,
-            random_state=seed,
-            n_jobs=perm_n_jobs,
-        )
-        importance_df = (
-            pd.DataFrame(
-                {
-                    "feature": usable_features,
-                    "importance_mean": perm.importances_mean,
-                    "importance_std": perm.importances_std,
-                }
-            )
-            .sort_values("importance_mean", ascending=False)
-            .reset_index(drop=True)
-        )
-    except Exception:
-        importance_df = pd.DataFrame(
-            {
-                "feature": usable_features,
-                "importance_mean": [np.nan] * len(usable_features),
-                "importance_std": [np.nan] * len(usable_features),
-            }
-        )
-
-    # Partial dependence (optional)
-    partial_deps: dict[str, pd.DataFrame] = {}
-    if model is not None and not skip_partial_dependence:
-        for feature in [
-            f for f in ["trade_duration", "idle_duration", "pnl"] if f in X_test.columns
-        ]:
-            try:
-                pd_result = partial_dependence(
-                    model,
-                    X_test,
-                    [feature],
-                    grid_resolution=50,
-                    kind="average",
-                )
-                value_key = "values" if "values" in pd_result else "grid_values"
-                values = pd_result[value_key][0]
-                averaged = pd_result["average"][0]
-                partial_deps[feature] = pd.DataFrame(
-                    {feature: values, "partial_dependence": averaged}
-                )
-            except Exception:
-                continue
-
-    top_feature = (
-        importance_df.iloc[0]["feature"]
-        if not importance_df.empty and pd.notna(importance_df.iloc[0]["importance_mean"])
-        else (usable_features[0] if usable_features else None)
+    model, r2_local = fitted
+    importance_df = _permutation_importance_df(
+        model, X_test, y_test, usable_features, seed=seed, perm_n_jobs=perm_n_jobs
     )
+    partial_deps = _compute_partial_deps(model, X_test, skip_partial_dependence)
+
+    if not importance_df.empty and pd.notna(importance_df.iloc[0]["importance_mean"]):
+        top_feature = importance_df.iloc[0]["feature"]
+    elif usable_features:
+        top_feature = usable_features[0]
+    else:
+        top_feature = None
     top_importance = importance_df.iloc[0]["importance_mean"] if not importance_df.empty else np.nan
 
     analysis_stats = {
@@ -2610,11 +2828,15 @@ def _perform_feature_analysis(
         "top_feature": top_feature,
         "top_importance": top_importance,
         "dropped_features": drop_cols,
-        "model_fitted": model_fitted_flag,
+        "model_fitted": True,
     }
 
     return importance_df, analysis_stats, partial_deps, model
 
+
+_PANDAS_OFFSETS = "pandas._libs.tslibs.offsets"
+_PANDAS_ARRAYS = "pandas.arrays"
+_PANDAS_DTYPES = "pandas.core.dtypes.dtypes"
 
 # Pickle payloads are data only: allow exactly the data-reconstruction
 # globals pandas and NumPy use to rebuild frames, arrays and scalars,
@@ -2718,43 +2940,43 @@ _PICKLE_ALLOWED_GLOBALS: Final = frozenset(
         ("pandas", "Float64Dtype"),
         ("pandas", "Float32Dtype"),
         ("pandas", "BooleanDtype"),
-        ("pandas._libs.tslibs.offsets", "Hour"),
-        ("pandas._libs.tslibs.offsets", "Minute"),
-        ("pandas._libs.tslibs.offsets", "Second"),
-        ("pandas._libs.tslibs.offsets", "Millisecond"),
-        ("pandas._libs.tslibs.offsets", "Microsecond"),
-        ("pandas._libs.tslibs.offsets", "Nanosecond"),
-        ("pandas._libs.tslibs.offsets", "Day"),
-        ("pandas._libs.tslibs.offsets", "Week"),
-        ("pandas._libs.tslibs.offsets", "MonthBegin"),
-        ("pandas._libs.tslibs.offsets", "MonthEnd"),
-        ("pandas._libs.tslibs.offsets", "QuarterBegin"),
-        ("pandas._libs.tslibs.offsets", "QuarterEnd"),
-        ("pandas._libs.tslibs.offsets", "YearBegin"),
-        ("pandas._libs.tslibs.offsets", "YearEnd"),
-        ("pandas._libs.tslibs.offsets", "BDay"),
-        ("pandas._libs.tslibs.offsets", "BusinessDay"),
-        ("pandas._libs.tslibs.offsets", "DateOffset"),
-        ("pandas._libs.tslibs.offsets", "BusinessMonthBegin"),
-        ("pandas._libs.tslibs.offsets", "BusinessMonthEnd"),
-        ("pandas._libs.tslibs.offsets", "BusinessQuarterBegin"),
-        ("pandas._libs.tslibs.offsets", "BusinessQuarterEnd"),
-        ("pandas._libs.tslibs.offsets", "BusinessYearBegin"),
-        ("pandas._libs.tslibs.offsets", "BusinessYearEnd"),
-        ("pandas._libs.tslibs.offsets", "CustomBusinessDay"),
-        ("pandas._libs.tslibs.offsets", "CustomBusinessMonthBegin"),
-        ("pandas._libs.tslibs.offsets", "CustomBusinessMonthEnd"),
-        ("pandas._libs.tslibs.offsets", "CustomBusinessQuarterBegin"),
-        ("pandas._libs.tslibs.offsets", "CustomBusinessQuarterEnd"),
-        ("pandas._libs.tslibs.offsets", "CustomBusinessYearBegin"),
-        ("pandas._libs.tslibs.offsets", "CustomBusinessYearEnd"),
+        (_PANDAS_OFFSETS, "Hour"),
+        (_PANDAS_OFFSETS, "Minute"),
+        (_PANDAS_OFFSETS, "Second"),
+        (_PANDAS_OFFSETS, "Millisecond"),
+        (_PANDAS_OFFSETS, "Microsecond"),
+        (_PANDAS_OFFSETS, "Nanosecond"),
+        (_PANDAS_OFFSETS, "Day"),
+        (_PANDAS_OFFSETS, "Week"),
+        (_PANDAS_OFFSETS, "MonthBegin"),
+        (_PANDAS_OFFSETS, "MonthEnd"),
+        (_PANDAS_OFFSETS, "QuarterBegin"),
+        (_PANDAS_OFFSETS, "QuarterEnd"),
+        (_PANDAS_OFFSETS, "YearBegin"),
+        (_PANDAS_OFFSETS, "YearEnd"),
+        (_PANDAS_OFFSETS, "BDay"),
+        (_PANDAS_OFFSETS, "BusinessDay"),
+        (_PANDAS_OFFSETS, "DateOffset"),
+        (_PANDAS_OFFSETS, "BusinessMonthBegin"),
+        (_PANDAS_OFFSETS, "BusinessMonthEnd"),
+        (_PANDAS_OFFSETS, "BusinessQuarterBegin"),
+        (_PANDAS_OFFSETS, "BusinessQuarterEnd"),
+        (_PANDAS_OFFSETS, "BusinessYearBegin"),
+        (_PANDAS_OFFSETS, "BusinessYearEnd"),
+        (_PANDAS_OFFSETS, "CustomBusinessDay"),
+        (_PANDAS_OFFSETS, "CustomBusinessMonthBegin"),
+        (_PANDAS_OFFSETS, "CustomBusinessMonthEnd"),
+        (_PANDAS_OFFSETS, "CustomBusinessQuarterBegin"),
+        (_PANDAS_OFFSETS, "CustomBusinessQuarterEnd"),
+        (_PANDAS_OFFSETS, "CustomBusinessYearBegin"),
+        (_PANDAS_OFFSETS, "CustomBusinessYearEnd"),
         ("pandas._libs.arrays", "__pyx_unpickle_NDArrayBacked"),
         ("pandas._libs.internals", "_unpickle_block"),
-        ("pandas.arrays", "DatetimeArray"),
-        ("pandas.arrays", "StringArray"),
-        ("pandas.arrays", "IntegerArray"),
-        ("pandas.arrays", "FloatingArray"),
-        ("pandas.arrays", "BooleanArray"),
+        (_PANDAS_ARRAYS, "DatetimeArray"),
+        (_PANDAS_ARRAYS, "StringArray"),
+        (_PANDAS_ARRAYS, "IntegerArray"),
+        (_PANDAS_ARRAYS, "FloatingArray"),
+        (_PANDAS_ARRAYS, "BooleanArray"),
         ("pandas.core.indexes.base", "_new_Index"),
         ("pandas.core.indexes.datetimes", "_new_DatetimeIndex"),
         ("pandas.core.indexes.datetimes", "DatetimeIndex"),
@@ -2775,18 +2997,18 @@ _PICKLE_ALLOWED_GLOBALS: Final = frozenset(
         ("pandas.core.arrays.floating", "FloatingArray"),
         ("pandas.core.arrays.boolean", "BooleanArray"),
         ("pandas.core.arrays.numpy_", "NumpyExtensionArray"),
-        ("pandas.core.dtypes.dtypes", "Int64Dtype"),
-        ("pandas.core.dtypes.dtypes", "Int32Dtype"),
-        ("pandas.core.dtypes.dtypes", "Int16Dtype"),
-        ("pandas.core.dtypes.dtypes", "Int8Dtype"),
-        ("pandas.core.dtypes.dtypes", "UInt64Dtype"),
-        ("pandas.core.dtypes.dtypes", "UInt32Dtype"),
-        ("pandas.core.dtypes.dtypes", "UInt16Dtype"),
-        ("pandas.core.dtypes.dtypes", "UInt8Dtype"),
-        ("pandas.core.dtypes.dtypes", "Float64Dtype"),
-        ("pandas.core.dtypes.dtypes", "Float32Dtype"),
-        ("pandas.core.dtypes.dtypes", "BooleanDtype"),
-        ("pandas.core.dtypes.dtypes", "StringDtype"),
+        (_PANDAS_DTYPES, "Int64Dtype"),
+        (_PANDAS_DTYPES, "Int32Dtype"),
+        (_PANDAS_DTYPES, "Int16Dtype"),
+        (_PANDAS_DTYPES, "Int8Dtype"),
+        (_PANDAS_DTYPES, "UInt64Dtype"),
+        (_PANDAS_DTYPES, "UInt32Dtype"),
+        (_PANDAS_DTYPES, "UInt16Dtype"),
+        (_PANDAS_DTYPES, "UInt8Dtype"),
+        (_PANDAS_DTYPES, "Float64Dtype"),
+        (_PANDAS_DTYPES, "Float32Dtype"),
+        (_PANDAS_DTYPES, "BooleanDtype"),
+        (_PANDAS_DTYPES, "StringDtype"),
         ("pandas.core.frame", "DataFrame"),
         ("pandas.core.series", "Series"),
         ("pandas.core.indexes.base", "Index"),
@@ -2826,6 +3048,32 @@ def _resolve_operator_path(path: Path) -> Path:
     return resolved
 
 
+_NUMERIC_EXPECTED: Final = frozenset(
+    {"pnl", "trade_duration", "idle_duration", "position", "action", "reward"}
+)
+_NUMERIC_OPTIONAL: Final = frozenset(
+    {
+        "reward_exit",
+        "exit_pnl",
+        "terminal_liquidation",
+        "execution_tick",
+        "reward_idle",
+        "reward_hold",
+        "reward_invalid",
+        "duration_ratio",
+        "idle_ratio",
+        "max_unrealized_profit",
+        "min_unrealized_profit",
+        # Additive / shaping components
+        "reward_entry_additive",
+        "reward_exit_additive",
+        "prev_potential",
+        "next_potential",
+        "is_invalid",
+    }
+)
+
+
 def load_real_episodes(
     path: Path,
     *,
@@ -2859,24 +3107,31 @@ def load_real_episodes(
     except Exception as exc:
         raise ValueError(f"Data: failed to unpickle '{path}': {exc!r}") from exc
 
+    df = _extract_transitions_frame(episodes_data, path)
+    _coerce_numeric_columns(df, path)
+    _ensure_required_columns(df, enforce_columns=enforce_columns, path=path)
+    return df
+
+
+def _extract_transitions_frame(episodes_data: Any, path: Path) -> pd.DataFrame:
+    """Normalize a deserialized episode payload to a DataFrame."""
     # Top-level dict with 'transitions'
     if isinstance(episodes_data, dict) and "transitions" in episodes_data:
         candidate = episodes_data["transitions"]
         if isinstance(candidate, pd.DataFrame):
-            df = candidate.copy()
-        else:
-            try:
-                df = pd.DataFrame(list(candidate))
-            except TypeError as e:
-                raise ValueError(
-                    f"Data: 'transitions' in '{path}' is not iterable (type {type(candidate)!r})"
-                ) from e
-            except Exception as e:
-                raise ValueError(
-                    f"Data: could not build DataFrame from 'transitions' in '{path}': {e!r}"
-                ) from e
+            return candidate.copy()
+        try:
+            return pd.DataFrame(list(candidate))
+        except TypeError as e:
+            raise ValueError(
+                f"Data: 'transitions' in '{path}' is not iterable (type {type(candidate)!r})"
+            ) from e
+        except Exception as e:
+            raise ValueError(
+                f"Data: could not build DataFrame from 'transitions' in '{path}': {e!r}"
+            ) from e
     # List of episodes where some entries have 'transitions'
-    elif isinstance(episodes_data, list) and any(
+    if isinstance(episodes_data, list) and any(
         isinstance(e, dict) and "transitions" in e for e in episodes_data
     ):
         all_transitions = []
@@ -2902,85 +3157,50 @@ def load_real_episodes(
                 stacklevel=2,
             )
         try:
-            df = pd.DataFrame(all_transitions)
+            return pd.DataFrame(all_transitions)
         except Exception as e:
             raise ValueError(
                 f"Data: could not build DataFrame from transitions in '{path}': {e!r}"
             ) from e
-    else:
-        try:
-            if isinstance(episodes_data, pd.DataFrame):
-                df = episodes_data.copy()
-            else:
-                df = pd.DataFrame(episodes_data)
-        except Exception as e:
-            raise ValueError(
-                f"Data: could not convert pickled object from '{path}' to DataFrame: {e!r}"
-            ) from e
+    try:
+        if isinstance(episodes_data, pd.DataFrame):
+            return episodes_data.copy()
+        return pd.DataFrame(episodes_data)
+    except Exception as e:
+        raise ValueError(
+            f"Data: could not convert pickled object from '{path}' to DataFrame: {e!r}"
+        ) from e
 
-    # Coerce common numeric fields; warn when values are coerced to NaN
-    numeric_expected = {
-        "pnl",
-        "trade_duration",
-        "idle_duration",
-        "position",
-        "action",
-        "reward",
-    }
 
-    # Keep optional list stable and explicit
-    numeric_optional = {
-        "reward_exit",
-        "exit_pnl",
-        "terminal_liquidation",
-        "execution_tick",
-        "reward_idle",
-        "reward_hold",
-        "reward_invalid",
-        "duration_ratio",
-        "idle_ratio",
-        "max_unrealized_profit",
-        "min_unrealized_profit",
-        # Additive / shaping components
-        "reward_entry_additive",
-        "reward_exit_additive",
-        "prev_potential",
-        "next_potential",
-        "is_invalid",
-    }
+def _coerce_numeric_columns(df: pd.DataFrame, path: Path) -> None:
+    """Coerce common numeric fields in place; warn on coercion and infinities."""
+    for col in _NUMERIC_EXPECTED | _NUMERIC_OPTIONAL:
+        if col not in df.columns:
+            continue
+        before_na = df[col].isna().sum()
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+        coerced = df[col].isna().sum() - before_na
+        if coerced > 0:
+            frac = coerced / len(df) if len(df) > 0 else 0.0
+            warnings.warn(
+                f"Data: coerced {coerced} non-numeric value(s) ({frac:.1%}) in column '{col}' to NaN when loading '{path}'",
+                RewardDiagnosticsWarning,
+                stacklevel=2,
+            )
+        infinite = df[col].isin((np.inf, -np.inf))
+        count_infinite = int(infinite.sum())
+        if count_infinite:
+            df.loc[infinite, col] = np.nan
+            warnings.warn(
+                f"Data: replaced {count_infinite} non-finite value(s) in column '{col}' with NaN when loading '{path}'",
+                RewardDiagnosticsWarning,
+                stacklevel=2,
+            )
 
-    for col in list(numeric_expected | numeric_optional):
-        if col in df.columns:
-            before_na = df[col].isna().sum()
-            df[col] = pd.to_numeric(df[col], errors="coerce")
-            coerced = df[col].isna().sum() - before_na
-            if coerced > 0:
-                frac = coerced / len(df) if len(df) > 0 else 0.0
-                warnings.warn(
-                    f"Data: coerced {coerced} non-numeric value(s) ({frac:.1%}) in column '{col}' to NaN when loading '{path}'",
-                    RewardDiagnosticsWarning,
-                    stacklevel=2,
-                )
-            infinite = df[col].isin((np.inf, -np.inf))
-            count_infinite = int(infinite.sum())
-            if count_infinite:
-                df.loc[infinite, col] = np.nan
-                warnings.warn(
-                    f"Data: replaced {count_infinite} non-finite value(s) in column '{col}' with NaN when loading '{path}'",
-                    RewardDiagnosticsWarning,
-                    stacklevel=2,
-                )
 
-    # Ensure required columns exist (or fill with NaN if allowed)
-    required = {
-        "pnl",
-        "trade_duration",
-        "idle_duration",
-        "position",
-        "action",
-        "reward",
-    }
-    missing_required = required - set(df.columns)
+def _ensure_required_columns(df: pd.DataFrame, *, enforce_columns: bool, path: Path) -> None:
+    """Require or fill required columns; ensure optional numeric columns exist."""
+    missing_required = _NUMERIC_EXPECTED - set(df.columns)
     if missing_required:
         if enforce_columns:
             raise ValueError(
@@ -2994,13 +3214,10 @@ def load_real_episodes(
         )
         for col in missing_required:
             df[col] = np.nan
-
     # Ensure all optional numeric columns exist for schema stability
-    for opt_col in numeric_optional:
+    for opt_col in _NUMERIC_OPTIONAL:
         if opt_col not in df.columns:
             df[opt_col] = np.nan
-
-    return df
 
 
 def _stabilize_divergence(value: float, *, bin_count: int, metric_name: str) -> float:
@@ -3032,80 +3249,108 @@ def compute_distribution_shift_metrics(
     reported. Identical constant distributions yield exact zero distances
     and, inferentially, p=1.0; constants at different values do not.
     """
-    metrics = {}
-    continuous_features = _DISTRIBUTION_SHIFT_FEATURES
+    metrics: dict[str, float] = {}
+    for feature in _DISTRIBUTION_SHIFT_FEATURES:
+        metrics.update(
+            _distribution_shift_for_feature(
+                feature, synthetic_df, real_df, independent_observations
+            )
+        )
+    # Validate distribution shift metrics bounds
+    _validate_distribution_metrics(metrics)
+    return metrics
 
-    for feature in continuous_features:
-        synth_values = synthetic_df[feature].to_numpy(dtype=float, na_value=np.nan)
-        real_values = real_df[feature].to_numpy(dtype=float, na_value=np.nan)
-        synth_finite = np.isfinite(synth_values)
-        real_finite = np.isfinite(real_values)
-        if not synth_finite.all():
-            synth_values = synth_values[synth_finite]
-        if not real_finite.all():
-            real_values = real_values[real_finite]
 
-        if min(len(synth_values), len(real_values)) < _MIN_DISTRIBUTION_SHIFT_OBSERVATIONS:
-            continue
+def _distribution_shift_for_feature(
+    feature: str,
+    synthetic_df: pd.DataFrame,
+    real_df: pd.DataFrame,
+    independent_observations: bool,
+) -> dict[str, float]:
+    """Shift metrics for one feature; empty dict when not computable."""
+    synth_values = synthetic_df[feature].to_numpy(dtype=float, na_value=np.nan)
+    real_values = real_df[feature].to_numpy(dtype=float, na_value=np.nan)
+    synth_finite = np.isfinite(synth_values)
+    real_finite = np.isfinite(real_values)
+    if not synth_finite.all():
+        synth_values = synth_values[synth_finite]
+    if not real_finite.all():
+        real_values = real_values[real_finite]
+    if min(len(synth_values), len(real_values)) < _MIN_DISTRIBUTION_SHIFT_OBSERVATIONS:
+        return {}
+    min_val = min(synth_values.min(), real_values.min())
+    max_val = max(synth_values.max(), real_values.max())
+    # Guard against degenerate distributions (all values identical)
+    if not np.isfinite(min_val) or not np.isfinite(max_val):
+        return {}
+    if max_val == min_val:
+        # All mass at a single point -> shift metrics are all zero by definition
+        metrics = {
+            f"{feature}_kl_divergence": 0.0,
+            f"{feature}_js_distance": 0.0,
+            f"{feature}_wasserstein": 0.0,
+            f"{feature}_ks_statistic": 0.0,
+        }
+        if independent_observations:
+            metrics[f"{feature}_ks_pvalue"] = 1.0
+        return metrics
+    return _histogram_shift_metrics(feature, synth_values, real_values, independent_observations)
 
-        min_val = min(synth_values.min(), real_values.min())
-        max_val = max(synth_values.max(), real_values.max())
-        # Guard against degenerate distributions (all values identical)
-        if not np.isfinite(min_val) or not np.isfinite(max_val):
-            continue
-        if max_val == min_val:
-            # All mass at a single point -> shift metrics are all zero by definition
-            metrics[f"{feature}_kl_divergence"] = 0.0
-            metrics[f"{feature}_js_distance"] = 0.0
-            metrics[f"{feature}_wasserstein"] = 0.0
-            metrics[f"{feature}_ks_statistic"] = 0.0
-            if independent_observations:
-                metrics[f"{feature}_ks_pvalue"] = 1.0
-            continue
-        bins = np.unique(np.linspace(min_val, max_val, 50))
 
-        # Normalize counts before smoothing so proportional histograms stay identical.
-        hist_synth, _ = np.histogram(synth_values, bins=bins, density=False)
-        hist_real, _ = np.histogram(real_values, bins=bins, density=False)
-        hist_synth = hist_synth / hist_synth.sum()
-        hist_real = hist_real / hist_real.sum()
-
-        # Add a common epsilon to avoid log(0), then restore unit mass.
-        epsilon = float(INTERNAL_GUARDS["histogram_epsilon"])
-        hist_synth = hist_synth + epsilon
-        hist_real = hist_real + epsilon
-        hist_synth = hist_synth / hist_synth.sum()
-        hist_real = hist_real / hist_real.sum()
-
-        # KL(synthetic||real): measures how much synthetic diverges from real
-        bin_count = len(hist_synth)
-        kl_divergence = _stabilize_divergence(
+def _histogram_shift_metrics(
+    feature: str,
+    synth_values: np.ndarray,
+    real_values: np.ndarray,
+    independent_observations: bool,
+) -> dict[str, float]:
+    """KL/JS/Wasserstein/KS metrics from smoothed histograms."""
+    min_val = min(synth_values.min(), real_values.min())
+    max_val = max(synth_values.max(), real_values.max())
+    bins = np.unique(np.linspace(min_val, max_val, 50))
+    # Normalize counts before smoothing so proportional histograms stay identical.
+    hist_synth, _ = np.histogram(synth_values, bins=bins, density=False)
+    hist_real, _ = np.histogram(real_values, bins=bins, density=False)
+    hist_synth = hist_synth / hist_synth.sum()
+    hist_real = hist_real / hist_real.sum()
+    # Add a common epsilon to avoid log(0), then restore unit mass.
+    epsilon = float(INTERNAL_GUARDS["histogram_epsilon"])
+    hist_synth = hist_synth + epsilon
+    hist_real = hist_real + epsilon
+    hist_synth = hist_synth / hist_synth.sum()
+    hist_real = hist_real / hist_real.sum()
+    # KL(synthetic||real): measures how much synthetic diverges from real
+    bin_count = len(hist_synth)
+    metrics: dict[str, float] = {
+        f"{feature}_kl_divergence": _stabilize_divergence(
             float(entropy(hist_synth, hist_real)),
             bin_count=bin_count,
             metric_name=f"{feature} KL divergence",
         )
-        metrics[f"{feature}_kl_divergence"] = kl_divergence
-        # JS distance is the square root of the symmetric JS divergence.
-        mixture = 0.5 * (hist_synth + hist_real)
-        js_divergence = _stabilize_divergence(
-            0.5 * (float(entropy(hist_synth, mixture)) + float(entropy(hist_real, mixture))),
-            bin_count=bin_count,
-            metric_name=f"{feature} JS divergence",
-        )
-        metrics[f"{feature}_js_distance"] = math.sqrt(js_divergence)
-        metrics[f"{feature}_wasserstein"] = float(
-            stats.wasserstein_distance(synth_values, real_values)
-        )
-
-        ks_stat, ks_pval = stats.ks_2samp(synth_values, real_values)
-        metrics[f"{feature}_ks_statistic"] = float(ks_stat)
-        if independent_observations:
-            metrics[f"{feature}_ks_pvalue"] = float(ks_pval)
-
-    # Validate distribution shift metrics bounds
-    _validate_distribution_metrics(metrics)
-
+    }
+    # JS distance is the square root of the symmetric JS divergence.
+    mixture = 0.5 * (hist_synth + hist_real)
+    js_divergence = _stabilize_divergence(
+        0.5 * (float(entropy(hist_synth, mixture)) + float(entropy(hist_real, mixture))),
+        bin_count=bin_count,
+        metric_name=f"{feature} JS divergence",
+    )
+    metrics[f"{feature}_js_distance"] = math.sqrt(js_divergence)
+    metrics[f"{feature}_wasserstein"] = float(stats.wasserstein_distance(synth_values, real_values))
+    ks_stat, ks_pval = stats.ks_2samp(synth_values, real_values)
+    metrics[f"{feature}_ks_statistic"] = float(ks_stat)
+    if independent_observations:
+        metrics[f"{feature}_ks_pvalue"] = float(ks_pval)
     return metrics
+
+
+# (suffix, predicate, label, range description) for distribution metric bounds.
+_DISTRIBUTION_METRIC_BOUNDS: Final = (
+    ("kl_divergence", lambda v: v >= 0, "KL divergence", ">= 0"),
+    ("js_distance", lambda v: 0 <= v <= 1, "JS distance", "in [0,1]"),
+    ("wasserstein", lambda v: v >= 0, "Wasserstein distance", ">= 0"),
+    ("ks_statistic", lambda v: 0 <= v <= 1, "KS statistic", "in [0,1]"),
+    ("pvalue", lambda v: 0 <= v <= 1, "p-value", "in [0,1]"),
+)
 
 
 def _validate_distribution_metrics(metrics: dict[str, float]) -> None:
@@ -3113,26 +3358,9 @@ def _validate_distribution_metrics(metrics: dict[str, float]) -> None:
     for key, value in metrics.items():
         if not np.isfinite(value):
             raise AssertionError(f"Stats: distribution metric {key} is not finite: {value}")
-
-        # KL divergence must be >= 0
-        if "kl_divergence" in key and value < 0:
-            raise AssertionError(f"Stats: KL divergence {key} must be >= 0, got {value:.6f}")
-
-        # JS distance must be in [0, 1]
-        if "js_distance" in key and not (0 <= value <= 1):
-            raise AssertionError(f"Stats: JS distance {key} must be in [0,1], got {value:.6f}")
-
-        # Wasserstein distance must be >= 0
-        if "wasserstein" in key and value < 0:
-            raise AssertionError(f"Stats: Wasserstein distance {key} must be >= 0, got {value:.6f}")
-
-        # KS statistic must be in [0, 1]
-        if "ks_statistic" in key and not (0 <= value <= 1):
-            raise AssertionError(f"Stats: KS statistic {key} must be in [0,1], got {value:.6f}")
-
-        # p-values must be in [0, 1]
-        if "pvalue" in key and not (0 <= value <= 1):
-            raise AssertionError(f"Stats: p-value {key} must be in [0,1], got {value:.6f}")
+        for suffix, predicate, label, description in _DISTRIBUTION_METRIC_BOUNDS:
+            if suffix in key and not predicate(value):
+                raise AssertionError(f"Stats: {label} {key} must be {description}, got {value:.6f}")
 
 
 def statistical_hypothesis_tests(
@@ -3159,96 +3387,13 @@ def statistical_hypothesis_tests(
     """
     if independent_observations is not True:
         raise ValueError("Stats: hypothesis tests require independent_observations=True")
-    results = {}
-    alpha = 0.05
-
-    # Test 1: Idle correlation
-    idle_mask = df["reward_idle"] != 0
-    if idle_mask.sum() >= 30:
-        idle_dur = df.loc[idle_mask, "idle_duration"]
-        idle_rew = df.loc[idle_mask, "reward_idle"]
-
-        rho, p_val = stats.spearmanr(idle_dur, idle_rew)
-
-        # Bootstrap CI: resample pairs to preserve bivariate structure
-        bootstrap_rhos = []
-        n_boot = 1000
-        rng = np.random.default_rng(seed)
-        for _ in range(n_boot):
-            idx = rng.choice(len(idle_dur), size=len(idle_dur), replace=True)
-            boot_rho, _ = stats.spearmanr(idle_dur.iloc[idx], idle_rew.iloc[idx])
-            # Handle NaN case if all values identical in bootstrap sample
-            if np.isfinite(boot_rho):
-                bootstrap_rhos.append(boot_rho)
-
-        if len(bootstrap_rhos) > 0:
-            ci_low, ci_high = np.percentile(bootstrap_rhos, [2.5, 97.5])
-        else:
-            # Fallback if no valid bootstrap samples
-            ci_low, ci_high = np.nan, np.nan
-
-        results["idle_correlation"] = {
-            "test": "Spearman rank correlation",
-            "rho": float(rho),
-            "p_value": float(p_val),
-            "ci_95": (float(ci_low), float(ci_high)),
-            "significant": bool(p_val < alpha),
-            "interpretation": "Strong negative correlation expected"
-            if rho < -0.7
-            else "Check the logic",
-            "n_samples": int(idle_mask.sum()),
-        }
-
-    # Test 2: Position reward differences
-    position_groups = [
-        df[df["position"] == pos]["reward"].dropna().values for pos in df["position"].unique()
-    ]
-    position_groups = [g for g in position_groups if len(g) >= 10]
-
-    if len(position_groups) >= 2:
-        if all(np.all(g == position_groups[0][0]) for g in position_groups):
-            h_stat, p_val = np.nan, np.nan
-        else:
-            h_stat, p_val = stats.kruskal(*position_groups)
-        n_total = sum(len(g) for g in position_groups)
-        epsilon_sq = h_stat / (n_total - 1) if n_total > 1 else 0.0
-
-        results["position_reward_difference"] = {
-            "test": "Kruskal-Wallis H",
-            "statistic": float(h_stat),
-            "p_value": float(p_val),
-            "significant": bool(p_val < alpha),
-            "effect_size_epsilon_sq": float(epsilon_sq),
-            "interpretation": "Large effect"
-            if epsilon_sq > 0.14
-            else "Medium effect"
-            if epsilon_sq > 0.06
-            else "Small effect",
-            "n_groups": len(position_groups),
-        }
-
-    # Test 3: PnL sign differences
-    pnl_positive = df[df["pnl"] > 0]["reward"].dropna()
-    pnl_negative = df[df["pnl"] < 0]["reward"].dropna()
-
-    if len(pnl_positive) >= 30 and len(pnl_negative) >= 30:
-        u_stat, p_val = stats.mannwhitneyu(pnl_positive, pnl_negative)
-
-        n1, n2 = len(pnl_positive), len(pnl_negative)
-        rb = 2.0 * (float(u_stat) / float(n1 * n2)) - 1.0 if n1 > 0 and n2 > 0 else np.nan
-        if np.isfinite(rb):
-            rb = float(np.clip(rb, -1.0, 1.0))
-
-        results["pnl_sign_reward_difference"] = {
-            "test": "Mann-Whitney U (pnl+ vs pnl-)",
-            "statistic": float(u_stat),
-            "p_value": float(p_val),
-            "significant": bool(p_val < alpha),
-            "median_pnl_positive": float(pnl_positive.median()),
-            "median_pnl_negative": float(pnl_negative.median()),
-            "effect_size_rank_biserial": float(rb) if np.isfinite(rb) else np.nan,
-        }
-
+    results: dict[str, Any] = {}
+    if (idle := _idle_correlation_test(df, seed)) is not None:
+        results["idle_correlation"] = idle
+    if (position := _position_reward_test(df)) is not None:
+        results["position_reward_difference"] = position
+    if (pnl := _pnl_sign_test(df)) is not None:
+        results["pnl_sign_reward_difference"] = pnl
     for result in results.values():
         result["applicable"] = bool(np.isfinite(result["p_value"]))
         if not result["applicable"]:
@@ -3256,93 +3401,176 @@ def statistical_hypothesis_tests(
             result["interpretation"] = "N/A (undefined test statistic)"
             result["p_value_adj"] = np.nan
             result["significant_adj"] = None
-    # Optional multiple testing correction (Benjamini-Hochberg)
+    _apply_bh_adjustment(results, adjust_method, alpha=0.05)
+    # Validate hypothesis test results
+    _validate_hypothesis_test_results(results)
+    return results
+
+
+def _idle_correlation_test(df: pd.DataFrame, seed: int) -> dict[str, Any] | None:
+    """Spearman correlation between idle duration and idle reward, with bootstrap CI."""
+    idle_mask = df["reward_idle"] != 0
+    if idle_mask.sum() < 30:
+        return None
+    idle_dur = df.loc[idle_mask, "idle_duration"]
+    idle_rew = df.loc[idle_mask, "reward_idle"]
+    rho, p_val = stats.spearmanr(idle_dur, idle_rew)
+    # Bootstrap CI: resample pairs to preserve bivariate structure
+    bootstrap_rhos = []
+    rng = np.random.default_rng(seed)
+    for _ in range(1000):
+        idx = rng.choice(len(idle_dur), size=len(idle_dur), replace=True)
+        boot_rho, _ = stats.spearmanr(idle_dur.iloc[idx], idle_rew.iloc[idx])
+        # Handle NaN case if all values identical in bootstrap sample
+        if np.isfinite(boot_rho):
+            bootstrap_rhos.append(boot_rho)
+    if bootstrap_rhos:
+        ci_low, ci_high = np.percentile(bootstrap_rhos, [2.5, 97.5])
+    else:
+        # Fallback if no valid bootstrap samples
+        ci_low, ci_high = np.nan, np.nan
+    return {
+        "test": "Spearman rank correlation",
+        "rho": float(rho),
+        "p_value": float(p_val),
+        "ci_95": (float(ci_low), float(ci_high)),
+        "significant": bool(p_val < 0.05),
+        "interpretation": "Strong negative correlation expected"
+        if rho < -0.7
+        else "Check the logic",
+        "n_samples": int(idle_mask.sum()),
+    }
+
+
+def _position_reward_test(df: pd.DataFrame) -> dict[str, Any] | None:
+    """Kruskal-Wallis test of reward differences across positions."""
+    position_groups = [
+        df[df["position"] == pos]["reward"].dropna().values for pos in df["position"].unique()
+    ]
+    position_groups = [g for g in position_groups if len(g) >= 10]
+    if len(position_groups) < 2:
+        return None
+    if all(np.all(g == position_groups[0][0]) for g in position_groups):
+        h_stat, p_val = np.nan, np.nan
+    else:
+        h_stat, p_val = stats.kruskal(*position_groups)
+    n_total = sum(len(g) for g in position_groups)
+    epsilon_sq = h_stat / (n_total - 1) if n_total > 1 else 0.0
+    if epsilon_sq > 0.14:
+        interpretation = "Large effect"
+    elif epsilon_sq > 0.06:
+        interpretation = "Medium effect"
+    else:
+        interpretation = "Small effect"
+    return {
+        "test": "Kruskal-Wallis H",
+        "statistic": float(h_stat),
+        "p_value": float(p_val),
+        "significant": bool(p_val < 0.05),
+        "effect_size_epsilon_sq": float(epsilon_sq),
+        "interpretation": interpretation,
+        "n_groups": len(position_groups),
+    }
+
+
+def _pnl_sign_test(df: pd.DataFrame) -> dict[str, Any] | None:
+    """Mann-Whitney U test of reward by PnL sign."""
+    pnl_positive = df[df["pnl"] > 0]["reward"].dropna()
+    pnl_negative = df[df["pnl"] < 0]["reward"].dropna()
+    if len(pnl_positive) < 30 or len(pnl_negative) < 30:
+        return None
+    u_stat, p_val = stats.mannwhitneyu(pnl_positive, pnl_negative)
+    n1, n2 = len(pnl_positive), len(pnl_negative)
+    rb = 2.0 * (float(u_stat) / float(n1 * n2)) - 1.0 if n1 > 0 and n2 > 0 else np.nan
+    if np.isfinite(rb):
+        rb = float(np.clip(rb, -1.0, 1.0))
+    return {
+        "test": "Mann-Whitney U (pnl+ vs pnl-)",
+        "statistic": float(u_stat),
+        "p_value": float(p_val),
+        "significant": bool(p_val < 0.05),
+        "median_pnl_positive": float(pnl_positive.median()),
+        "median_pnl_negative": float(pnl_negative.median()),
+        "effect_size_rank_biserial": float(rb) if np.isfinite(rb) else np.nan,
+    }
+
+
+def _apply_bh_adjustment(results: dict[str, Any], adjust_method: str, *, alpha: float) -> None:
+    """Benjamini-Hochberg adjustment of applicable p-values, in place."""
     _valid_adjust = set(ADJUST_METHODS)
     if adjust_method not in _valid_adjust:
         raise ValueError(
             f"Stats: unsupported adjust_method '{adjust_method}'. "
             f"Expected one of: {list(ADJUST_METHODS)}"
         )
-    if adjust_method in _valid_adjust - {ADJUST_METHODS[0]} and results:
-        # Collect p-values
-        items = [(name, res) for name, res in results.items() if res["applicable"]]
-        pvals = np.array([v[1]["p_value"] for v in items])
-        m = len(pvals)
-        order = np.argsort(pvals)
-        ranks = np.empty_like(order)
-        ranks[order] = np.arange(1, m + 1)
-        adj = pvals * m / ranks
-        # enforce monotonicity
-        adj_sorted = np.minimum.accumulate(adj[order][::-1])[::-1]
-        adj_final = np.empty_like(adj_sorted)
-        adj_final[order] = np.clip(adj_sorted, 0, 1)
-        # Attach adjusted p-values and recompute significance
-        for (name, res), p_adj in zip(items, adj_final, strict=False):
-            res["p_value_adj"] = float(p_adj)
-            res["significant_adj"] = bool(p_adj < alpha)
-            results[name] = res
-    # Validate hypothesis test results
-    _validate_hypothesis_test_results(results)
+    if adjust_method not in _valid_adjust - {ADJUST_METHODS[0]} or not results:
+        return
+    # Collect p-values
+    items = [(name, res) for name, res in results.items() if res["applicable"]]
+    if not items:
+        return
+    pvals = np.array([v[1]["p_value"] for v in items])
+    m = len(pvals)
+    order = np.argsort(pvals)
+    ranks = np.empty_like(order)
+    ranks[order] = np.arange(1, m + 1)
+    adj = pvals * m / ranks
+    # enforce monotonicity
+    adj_sorted = np.minimum.accumulate(adj[order][::-1])[::-1]
+    adj_final = np.empty_like(adj_sorted)
+    adj_final[order] = np.clip(adj_sorted, 0, 1)
+    # Attach adjusted p-values and recompute significance
+    for (name, res), p_adj in zip(items, adj_final, strict=False):
+        res["p_value_adj"] = float(p_adj)
+        res["significant_adj"] = bool(p_adj < alpha)
+        results[name] = res
 
-    return results
+
+def _validate_hypothesis_result(test_name: str, result: dict[str, Any]) -> None:
+    """Validate one hypothesis-test result's p-values, effect sizes and CI."""
+    if result.get("applicable") is False:
+        return
+    # (key, predicate, label, range description, allow NaN)
+    checks = [
+        ("p_value", lambda v: 0 <= v <= 1, "p-value", "not in [0,1] or NaN", True),
+        ("p_value_adj", lambda v: 0 <= v <= 1, "adjusted p-value", "not in [0,1] or NaN", True),
+        ("effect_size_epsilon_sq", lambda v: v >= 0, "ε²", "must be finite and >= 0", False),
+        (
+            "effect_size_rank_biserial",
+            lambda v: -1 <= v <= 1,
+            "rank-biserial correlation",
+            "must be finite and in [-1,1]",
+            False,
+        ),
+        ("rho", lambda v: -1 <= v <= 1, "correlation coefficient", "not in [-1,1]", False),
+    ]
+    for key, predicate, label, description, allow_nan in checks:
+        if key not in result:
+            continue
+        value = result[key]
+        if allow_nan and np.isnan(value):
+            continue
+        if not np.isfinite(value) or not predicate(value):
+            # rho only rejects finite out-of-range values; NaN/Inf pass through.
+            if key == "rho" and not np.isfinite(value):
+                continue
+            raise AssertionError(
+                f"Stats: invalid {label} for {test_name}: {value:.6f} {description}"
+            )
+    # Confidence intervals must be properly ordered
+    ci = result.get("ci_95")
+    if isinstance(ci, (tuple, list)) and len(ci) == 2:
+        ci_low, ci_high = ci
+        if np.isfinite(ci_low) and np.isfinite(ci_high) and ci_low > ci_high:
+            raise AssertionError(
+                f"Stats: invalid CI ordering for {test_name}: [{ci_low:.6f}, {ci_high:.6f}]"
+            )
 
 
 def _validate_hypothesis_test_results(results: dict[str, Any]) -> None:
     """Validate statistical properties of hypothesis test results."""
     for test_name, result in results.items():
-        if result.get("applicable") is False:
-            continue
-        # All p-values must be in [0, 1] or NaN (for cases like constant input)
-        if "p_value" in result:
-            p_val = result["p_value"]
-            if not (np.isnan(p_val) or (0 <= p_val <= 1)):
-                raise AssertionError(
-                    f"Stats: invalid p-value for {test_name}: {p_val:.6f} not in [0,1] or NaN"
-                )
-
-        # Adjusted p-values must also be in [0, 1] or NaN
-        if "p_value_adj" in result:
-            p_adj = result["p_value_adj"]
-            if not (np.isnan(p_adj) or (0 <= p_adj <= 1)):
-                raise AssertionError(
-                    f"Stats: invalid adjusted p-value for {test_name}: {p_adj:.6f} not in [0,1] or NaN"
-                )
-
-        # Effect sizes must be finite and in valid ranges
-        if "effect_size_epsilon_sq" in result:
-            epsilon_sq = result["effect_size_epsilon_sq"]
-            if not np.isfinite(epsilon_sq) or epsilon_sq < 0:
-                raise AssertionError(
-                    f"Stats: invalid ε² for {test_name}: {epsilon_sq:.6f} (must be finite and >= 0)"
-                )
-
-        if "effect_size_rank_biserial" in result:
-            rb_corr = result["effect_size_rank_biserial"]
-            if not np.isfinite(rb_corr) or not (-1 <= rb_corr <= 1):
-                raise AssertionError(
-                    f"Stats: invalid rank-biserial correlation for {test_name}: {rb_corr:.6f} "
-                    f"(must be finite and in [-1,1])"
-                )
-
-        # Correlation coefficients must be in [-1, 1]
-        if "rho" in result:
-            rho = result["rho"]
-            if np.isfinite(rho) and not (-1 <= rho <= 1):
-                raise AssertionError(
-                    f"Stats: invalid correlation coefficient for {test_name}: {rho:.6f} not in [-1,1]"
-                )
-
-        # Confidence intervals must be properly ordered
-        if (
-            "ci_95" in result
-            and isinstance(result["ci_95"], (tuple, list))
-            and len(result["ci_95"]) == 2
-        ):
-            ci_low, ci_high = result["ci_95"]
-            if np.isfinite(ci_low) and np.isfinite(ci_high) and ci_low > ci_high:
-                raise AssertionError(
-                    f"Stats: invalid CI ordering for {test_name}: [{ci_low:.6f}, {ci_high:.6f}]"
-                )
+        _validate_hypothesis_result(test_name, result)
 
 
 def bootstrap_confidence_intervals(
@@ -3416,14 +3644,12 @@ def bootstrap_confidence_intervals(
         results[metric] = (point_est, ci_low, ci_high)
 
     # Validate bootstrap confidence intervals
-    _validate_bootstrap_results(results, strict_diagnostics=strict_diagnostics)
+    _validate_bootstrap_results(results)
 
     return results
 
 
-def _validate_bootstrap_results(
-    results: dict[str, tuple[float, float, float]], *, strict_diagnostics: bool
-) -> None:
+def _validate_bootstrap_results(results: dict[str, tuple[float, float, float]]) -> None:
     """Validate finite estimates and ordered percentile bounds without altering them."""
     for metric, (mean, ci_low, ci_high) in results.items():
         # CI bounds must be finite
@@ -3455,57 +3681,74 @@ def distribution_diagnostics(
     descriptive. Constants retain exact mean/std, mark higher moments as N/A
     and omit tests and Q-Q fits in both strict and relaxed modes.
     """
-    diagnostics = {}
+    diagnostics: dict[str, Any] = {}
     _ = seed  # placeholder to keep signature for future reproducibility extensions
-
     for col in ["reward", "pnl", "trade_duration", "idle_duration"]:
         if col not in df.columns:
             continue
-
         data = df[col].dropna().to_numpy(dtype=float)
         if len(data) < 10:
             continue
-
-        diagnostics[f"{col}_mean"] = float(np.mean(data))
-        diagnostics[f"{col}_std"] = float(np.std(data, ddof=1))
-        if np.ptp(data) == 0:
-            diagnostics[f"{col}_skewness"] = None
-            diagnostics[f"{col}_kurtosis"] = None
-            diagnostics[f"{col}_constant"] = True
-            continue
-        skew_v = float(stats.skew(data))
-        kurt_v = float(stats.kurtosis(data, fisher=True))
-        diagnostics[f"{col}_skewness"] = skew_v
-        diagnostics[f"{col}_kurtosis"] = kurt_v
-        thr = INTERNAL_GUARDS["moment_extreme_threshold"]
-        if abs(skew_v) > thr or abs(kurt_v) > thr:
-            msg = f"Stats: extreme moment(s) for {col}: skew={skew_v:.3e}, kurtosis={kurt_v:.3e} exceeds threshold {thr}"
-            if strict_diagnostics:
-                raise AssertionError(msg)
-            warnings.warn(msg, RewardDiagnosticsWarning, stacklevel=2)
-
-        if independent_observations:
-            if len(data) < 5000:
-                sw_stat, sw_pval = stats.shapiro(data)
-                diagnostics[f"{col}_shapiro_stat"] = float(sw_stat)
-                diagnostics[f"{col}_shapiro_pval"] = float(sw_pval)
-                diagnostics[f"{col}_is_normal_shapiro"] = bool(sw_pval > 0.05)
-
-            ad_result = stats.anderson(data, dist="norm")
-            diagnostics[f"{col}_anderson_stat"] = float(ad_result.statistic)
-            diagnostics[f"{col}_anderson_critical_5pct"] = float(ad_result.critical_values[2])
-            diagnostics[f"{col}_is_normal_anderson"] = bool(
-                ad_result.statistic < ad_result.critical_values[2]
+        diagnostics.update(
+            _column_distribution_diagnostics(
+                col, data, independent_observations, strict_diagnostics
             )
-
-        (_osm, _osr), (_slope, _intercept, r) = probplot(data, dist="norm", plot=None)
-        diagnostics[f"{col}_qq_r_squared"] = float(r**2)
-
-    _validate_distribution_diagnostics(diagnostics, strict_diagnostics=strict_diagnostics)
+        )
+    _validate_distribution_diagnostics(diagnostics)
     return diagnostics
 
 
-def _validate_distribution_diagnostics(diag: dict[str, Any], *, strict_diagnostics: bool) -> None:
+def _column_distribution_diagnostics(
+    col: str,
+    data: np.ndarray,
+    independent_observations: bool,
+    strict_diagnostics: bool,
+) -> dict[str, Any]:
+    """Moments and normality diagnostics for one numeric column."""
+    diagnostics: dict[str, Any] = {
+        f"{col}_mean": float(np.mean(data)),
+        f"{col}_std": float(np.std(data, ddof=1)),
+    }
+    if np.ptp(data) == 0:
+        diagnostics[f"{col}_skewness"] = None
+        diagnostics[f"{col}_kurtosis"] = None
+        diagnostics[f"{col}_constant"] = True
+        return diagnostics
+    skew_v = float(stats.skew(data))
+    kurt_v = float(stats.kurtosis(data, fisher=True))
+    diagnostics[f"{col}_skewness"] = skew_v
+    diagnostics[f"{col}_kurtosis"] = kurt_v
+    thr = INTERNAL_GUARDS["moment_extreme_threshold"]
+    if abs(skew_v) > thr or abs(kurt_v) > thr:
+        msg = f"Stats: extreme moment(s) for {col}: skew={skew_v:.3e}, kurtosis={kurt_v:.3e} exceeds threshold {thr}"
+        if strict_diagnostics:
+            raise AssertionError(msg)
+        warnings.warn(msg, RewardDiagnosticsWarning, stacklevel=2)
+    if independent_observations:
+        diagnostics.update(_normality_tests(col, data))
+    (_osm, _osr), (_slope, _intercept, r) = probplot(data, dist="norm", plot=None)
+    diagnostics[f"{col}_qq_r_squared"] = float(r**2)
+    return diagnostics
+
+
+def _normality_tests(col: str, data: np.ndarray) -> dict[str, Any]:
+    """Shapiro-Wilk (small samples) and Anderson-Darling normality tests."""
+    diagnostics: dict[str, Any] = {}
+    if len(data) < 5000:
+        sw_stat, sw_pval = stats.shapiro(data)
+        diagnostics[f"{col}_shapiro_stat"] = float(sw_stat)
+        diagnostics[f"{col}_shapiro_pval"] = float(sw_pval)
+        diagnostics[f"{col}_is_normal_shapiro"] = bool(sw_pval > 0.05)
+    ad_result = stats.anderson(data, dist="norm")
+    diagnostics[f"{col}_anderson_stat"] = float(ad_result.statistic)
+    diagnostics[f"{col}_anderson_critical_5pct"] = float(ad_result.critical_values[2])
+    diagnostics[f"{col}_is_normal_anderson"] = bool(
+        ad_result.statistic < ad_result.critical_values[2]
+    )
+    return diagnostics
+
+
+def _validate_distribution_diagnostics(diag: dict[str, Any]) -> None:
     """Validate reported diagnostics without fabricating undefined statistics."""
     for key, value in diag.items():
         if value is None and key.endswith(("_skewness", "_kurtosis")):
@@ -3722,13 +3965,13 @@ def _compute_unrealized_pnl_estimate(
     if position == Positions.Long:
         current_price = _apply_exit_fee(current_open, exit_fee_rate)
         entry_price = _apply_entry_fee(entry_open, entry_fee_rate)
-        if entry_price == 0.0 or not np.isfinite(entry_price):
+        if np.isclose(entry_price, 0.0) or not np.isfinite(entry_price):
             return 0.0
         pnl = (current_price - entry_price) / entry_price
     else:
         current_price = _apply_entry_fee(current_open, entry_fee_rate)
         entry_price = _apply_exit_fee(entry_open, exit_fee_rate)
-        if entry_price == 0.0 or not np.isfinite(entry_price):
+        if np.isclose(entry_price, 0.0) or not np.isfinite(entry_price):
             return 0.0
         pnl = (entry_price - current_price) / entry_price
 
@@ -3823,6 +4066,33 @@ def _compute_exit_additive(
     )
 
 
+def _clamp_exit_potential_decay(params: RewardParams) -> float:
+    """Exit potential decay clamped to [0, 1] with diagnostics for invalid values."""
+    decay = _get_float_param(params, "exit_potential_decay")
+    if not np.isfinite(decay):
+        warnings.warn(
+            f"PBRS: exit_potential_decay={decay} is non-finite; using 0.0",
+            RewardDiagnosticsWarning,
+            stacklevel=2,
+        )
+        return 0.0
+    if decay < 0.0:
+        warnings.warn(
+            f"PBRS: exit_potential_decay={decay} below 0; clamped to 0.0",
+            RewardDiagnosticsWarning,
+            stacklevel=2,
+        )
+        return 0.0
+    if decay > 1.0:
+        warnings.warn(
+            f"PBRS: exit_potential_decay={decay} above 1; clamped to 1.0",
+            RewardDiagnosticsWarning,
+            stacklevel=2,
+        )
+        return 1.0
+    return decay
+
+
 def _compute_exit_potential(
     prev_potential: float,
     params: RewardParams,
@@ -3842,34 +4112,11 @@ def _compute_exit_potential(
         return _fail_safely("canonical_exit_potential")
 
     if mode == "progressive_release":
-        decay = _get_float_param(params, "exit_potential_decay")
-        if not np.isfinite(decay):
-            warnings.warn(
-                f"PBRS: exit_potential_decay={decay} is non-finite; using 0.0",
-                RewardDiagnosticsWarning,
-                stacklevel=2,
-            )
-            decay = 0.0
-        elif decay < 0.0:
-            warnings.warn(
-                f"PBRS: exit_potential_decay={decay} below 0; clamped to 0.0",
-                RewardDiagnosticsWarning,
-                stacklevel=2,
-            )
-            decay = 0.0
-        if decay > 1.0:
-            warnings.warn(
-                f"PBRS: exit_potential_decay={decay} above 1; clamped to 1.0",
-                RewardDiagnosticsWarning,
-                stacklevel=2,
-            )
-            decay = 1.0
-        next_potential = prev_potential * (1.0 - decay)
+        next_potential = prev_potential * (1.0 - _clamp_exit_potential_decay(params))
     elif mode == "spike_cancel":
-        if gamma <= 0.0 or not np.isfinite(gamma):
-            next_potential = prev_potential
-        else:
-            next_potential = prev_potential / gamma
+        next_potential = (
+            prev_potential if gamma <= 0.0 or not np.isfinite(gamma) else prev_potential / gamma
+        )
     elif mode == "retain_previous":
         next_potential = prev_potential
     else:
@@ -4240,6 +4487,29 @@ def build_argument_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _verify_pbrs_episode(episode: pd.DataFrame, gamma: float) -> tuple[float, str | None]:
+    """Verify one ordered episode; return (max |residual|, failure reason or None)."""
+    n = len(episode)
+    if not np.array_equal(episode["transition_index"], np.arange(n)):
+        return 0.0, "Missing, repeated or unordered transitions"
+    terminal = episode["terminated"].to_numpy()
+    if not np.array_equal(terminal, np.arange(n) == n - 1):
+        return 0.0, "Incomplete episode boundaries"
+    prev = episode["prev_potential"].to_numpy(dtype=float)
+    nxt = episode["next_potential"].to_numpy(dtype=float)
+    shaping = episode["reward_shaping"].to_numpy(dtype=float)
+    if not all(np.isfinite(x).all() for x in (prev, nxt, shaping)):
+        return 0.0, "Non-finite transition evidence"
+    if not np.allclose(nxt[:-1], prev[1:], atol=PBRS_INVARIANCE_TOL, rtol=0):
+        return 0.0, "Potential discontinuity between transitions"
+    if not np.allclose(shaping, gamma * nxt - prev, atol=PBRS_INVARIANCE_TOL, rtol=0):
+        return 0.0, "Local shaping identity violated"
+    residual = float(np.dot(gamma ** np.arange(n), shaping) + prev[0] - gamma**n * nxt[-1])
+    if abs(residual) > PBRS_INVARIANCE_TOL or abs(nxt[-1]) > PBRS_INVARIANCE_TOL:
+        return abs(residual), "Discounted boundary or terminal potential violated"
+    return abs(residual), None
+
+
 def verify_pbrs_trajectory(df: pd.DataFrame, gamma: float) -> dict[str, Any]:
     """Verify complete ordered episodes, local shaping and discounted telescoping.
 
@@ -4261,33 +4531,904 @@ def verify_pbrs_trajectory(df: pd.DataFrame, gamma: float) -> dict[str, Any]:
         return {"verified": False, "reason": "Invalid discount or episode identity"}
     max_residual = 0.0
     for _, episode in df.groupby("episode_id", sort=False):
-        n = len(episode)
-        if not np.array_equal(episode["transition_index"], np.arange(n)):
-            return {"verified": False, "reason": "Missing, repeated or unordered transitions"}
-        terminal = episode["terminated"].to_numpy()
-        if not np.array_equal(terminal, np.arange(n) == n - 1):
-            return {"verified": False, "reason": "Incomplete episode boundaries"}
-        prev = episode["prev_potential"].to_numpy(dtype=float)
-        nxt = episode["next_potential"].to_numpy(dtype=float)
-        shaping = episode["reward_shaping"].to_numpy(dtype=float)
-        if not all(np.isfinite(x).all() for x in (prev, nxt, shaping)):
-            return {"verified": False, "reason": "Non-finite transition evidence"}
-        if not np.allclose(nxt[:-1], prev[1:], atol=PBRS_INVARIANCE_TOL, rtol=0):
-            return {"verified": False, "reason": "Potential discontinuity between transitions"}
-        if not np.allclose(shaping, gamma * nxt - prev, atol=PBRS_INVARIANCE_TOL, rtol=0):
-            return {"verified": False, "reason": "Local shaping identity violated"}
-        residual = float(np.dot(gamma ** np.arange(n), shaping) + prev[0] - gamma**n * nxt[-1])
-        max_residual = max(max_residual, abs(residual))
-        if abs(residual) > PBRS_INVARIANCE_TOL or abs(nxt[-1]) > PBRS_INVARIANCE_TOL:
-            return {
-                "verified": False,
-                "reason": "Discounted boundary or terminal potential violated",
-            }
+        residual, reason = _verify_pbrs_episode(episode, gamma)
+        if reason is not None:
+            return {"verified": False, "reason": reason}
+        max_residual = max(max_residual, residual)
     return {
         "verified": True,
         "reason": "Local identity, continuity and discounted terminal boundary verified",
         "max_discounted_residual": max_residual,
     }
+
+
+_FEATURE_IMPORTANCE_CSV = "feature_importance.csv"
+_MD_SEPARATOR = "---\n\n"
+
+
+@dataclasses.dataclass
+class _StatisticalReportOptions:
+    """Optional tuning for write_complete_statistical_analysis."""
+
+    adjust_method: str = ADJUST_METHODS[0]
+    stats_seed: int | None = None
+    strict_diagnostics: bool = False
+    bootstrap_resamples: int = 10000
+    skip_partial_dependence: bool = False
+    skip_feature_analysis: bool = False
+    rf_n_jobs: int = -1
+    perm_n_jobs: int = -1
+
+
+def _fmt_val(v: Any, ndigits: int = 6) -> str:
+    """Format a scalar for Markdown tables (Decimal for integers, fixed float)."""
+    try:
+        if isinstance(v, numbers.Integral):
+            return str(Decimal(int(v)))
+        elif isinstance(v, numbers.Real):
+            fv = float(v)
+            if math.isnan(fv):
+                return "NaN"
+            return f"{fv:.{ndigits}f}"
+        return str(v)
+    except Exception:
+        return str(v)
+
+
+def _series_to_md(series: pd.Series, value_name: str = "value", ndigits: int = 6) -> str:
+    """Render a Series as a two-column Markdown table."""
+    lines = [f"| Metric | {value_name} |", "|--------|-----------|"]
+    for k, v in series.items():
+        lines.append(f"| {k} | {_fmt_val(v, ndigits)} |")
+    return "\n".join(lines) + "\n\n"
+
+
+def _df_to_md(df: pd.DataFrame, index_name: str = "index", ndigits: int = 6) -> str:
+    """Render a DataFrame as a Markdown table with an index column."""
+    if df.empty:
+        return "_No data._\n\n"
+    # Prepare header
+    cols = list(df.columns)
+    header = "| " + index_name + " | " + " | ".join(cols) + " |\n"
+    sep = "|" + "-" * (len(index_name) + 2)
+    for c in cols:
+        sep += "|" + "-" * (len(str(c)) + 2)
+    sep += "|\n"
+    # Rows
+    rows: list[str] = []
+    for idx, row in df.iterrows():
+        vals = [_fmt_val(row[c], ndigits) for c in cols]
+        rows.append("| " + str(idx) + " | " + " | ".join(vals) + " |")
+    return header + sep + "\n".join(rows) + "\n\n"
+
+
+def _write_partial_dependence_placeholders(output_dir: Path) -> None:
+    """Header-only partial dependence CSVs for stable outputs."""
+    for feature in ["trade_duration", "idle_duration", "pnl"]:
+        (output_dir / f"partial_dependence_{feature}.csv").write_text(
+            f"{feature},partial_dependence\n", encoding="utf-8"
+        )
+
+
+def _run_feature_analysis(
+    df: pd.DataFrame,
+    output_dir: Path,
+    seed: int,
+    *,
+    skip_feature_analysis: bool,
+    skip_partial_dependence: bool,
+    rf_n_jobs: int,
+    perm_n_jobs: int,
+) -> tuple[pd.DataFrame | None, dict[str, Any] | None, dict[str, pd.DataFrame], bool]:
+    """Run feature analysis and write CSVs; return (importance, stats, deps, placeholders)."""
+    if skip_feature_analysis or len(df) < 4:
+        print("CLI: Skipping feature analysis; insufficient samples or flag set")
+        # Feature importance is unavailable when analysis is skipped.
+        # Create minimal partial dependence placeholders only if feature analysis was NOT explicitly skipped
+        if not skip_feature_analysis and not skip_partial_dependence:
+            _write_partial_dependence_placeholders(output_dir)
+            return None, None, {}, True
+        return None, None, {}, False
+    try:
+        importance_df, analysis_stats, partial_deps, _model = _perform_feature_analysis(
+            df,
+            seed,
+            skip_partial_dependence=skip_partial_dependence,
+            rf_n_jobs=rf_n_jobs if isinstance(rf_n_jobs, int) else 1,
+            perm_n_jobs=perm_n_jobs if isinstance(perm_n_jobs, int) else 1,
+        )
+        # Save feature importance CSV
+        importance_df.to_csv(output_dir / _FEATURE_IMPORTANCE_CSV, index=False)
+        # Save partial dependence CSVs
+        if not skip_partial_dependence:
+            for feature, pd_df in partial_deps.items():
+                pd_df.to_csv(output_dir / f"partial_dependence_{feature}.csv", index=False)
+            return importance_df, analysis_stats, partial_deps, False
+        # Create empty files to keep outputs stable
+        _write_partial_dependence_placeholders(output_dir)
+        return importance_df, analysis_stats, partial_deps, True
+    except ImportError:
+        print("CLI: Skipping feature analysis; scikit-learn unavailable")
+        (output_dir / _FEATURE_IMPORTANCE_CSV).write_text(
+            "feature,importance_mean,importance_std\n", encoding="utf-8"
+        )
+        _write_partial_dependence_placeholders(output_dir)
+        return None, None, {}, True
+
+
+def _compute_enhanced_statistics(
+    df: pd.DataFrame,
+    real_df: pd.DataFrame | None,
+    *,
+    seed: int,
+    independent_observations: bool,
+    adjust_method: str,
+    stats_seed: int | None,
+    strict_diagnostics: bool,
+    bootstrap_resamples: int,
+) -> tuple[
+    dict[str, Any],
+    dict[str, tuple[float, float, float]],
+    dict[str, Any],
+    dict[str, float] | None,
+    str,
+]:
+    """Hypothesis tests, bootstrap CIs, diagnostics and distribution shift."""
+    test_seed = (
+        stats_seed if isinstance(stats_seed, int) else (seed if isinstance(seed, int) else 42)
+    )
+    hypothesis_tests = (
+        statistical_hypothesis_tests(
+            df, independent_observations=True, adjust_method=adjust_method, seed=test_seed
+        )
+        if independent_observations
+        else {}
+    )
+    metrics_for_ci = ["reward", "reward_idle", "reward_hold", "reward_exit", "pnl"]
+    # Include PBRS-related metrics when present
+    metrics_for_ci.extend(
+        col
+        for col in ["reward_shaping", "reward_entry_additive", "reward_exit_additive"]
+        if col in df.columns
+    )
+    bootstrap_ci = (
+        bootstrap_confidence_intervals(
+            df,
+            metrics_for_ci,
+            independent_observations=True,
+            n_bootstrap=int(bootstrap_resamples),
+            seed=test_seed,
+            strict_diagnostics=strict_diagnostics,
+        )
+        if independent_observations
+        else {}
+    )
+    dist_diagnostics = distribution_diagnostics(
+        df,
+        seed=test_seed,
+        strict_diagnostics=strict_diagnostics,
+        independent_observations=independent_observations,
+    )
+    distribution_shift = (
+        compute_distribution_shift_metrics(
+            df, real_df, independent_observations=independent_observations
+        )
+        if real_df is not None
+        else None
+    )
+    distribution_shift_unavailable = (
+        "no real episodes provided" if real_df is None else "no comparable finite observations"
+    )
+    if (
+        real_df is not None
+        and not distribution_shift
+        and any(
+            np.isfinite(df[feature].to_numpy(dtype=float, na_value=np.nan)).any()
+            and np.isfinite(real_df[feature].to_numpy(dtype=float, na_value=np.nan)).any()
+            for feature in _DISTRIBUTION_SHIFT_FEATURES
+        )
+    ):
+        distribution_shift_unavailable = (
+            "insufficient finite observations; "
+            f"at least {_MIN_DISTRIBUTION_SHIFT_OBSERVATIONS} per dataset and feature required"
+        )
+    return (
+        hypothesis_tests,
+        bootstrap_ci,
+        dist_diagnostics,
+        distribution_shift,
+        distribution_shift_unavailable,
+    )
+
+
+@dataclasses.dataclass
+class _ReportContext:
+    """Computed inputs shared by the report section writers."""
+
+    df: pd.DataFrame
+    seed: int
+    profit_aim: float
+    risk_reward_ratio: float
+    real_df: pd.DataFrame | None
+    independent_observations: bool
+    adjust_method: str
+    stats_seed: int | None
+    strict_diagnostics: bool
+    bootstrap_resamples: int
+    skip_partial_dependence: bool
+    skip_feature_analysis: bool
+    rf_n_jobs: int
+    perm_n_jobs: int
+    reward_params: RewardParams
+    classification_metadata_available: bool
+    classification_metadata_valid: bool
+    raw_exit_potential_mode: Any
+    max_trade_duration_candles: int
+    summary_stats: dict[str, Any]
+    relationship_stats: dict[str, Any]
+    representativity_stats: dict[str, Any]
+    importance_df: pd.DataFrame | None
+    analysis_stats: dict[str, Any] | None
+    partial_deps: dict[str, pd.DataFrame]
+    partial_dependence_placeholders: bool
+    computed_partial_dependence: bool
+    hypothesis_tests: dict[str, Any]
+    bootstrap_ci: dict[str, tuple[float, float, float]]
+    dist_diagnostics: dict[str, Any]
+    distribution_shift: dict[str, float] | None
+    distribution_shift_unavailable: str
+    invariance_status: str | None = None
+
+
+def _write_report_header(f: Any, ctx: _ReportContext) -> None:
+    """Report title and run-configuration table."""
+    df = ctx.df
+    f.write("# Reward Space Analysis Report\n\n")
+    f.write("### Run Configuration\n\n")
+    f.write("| Key | Value |\n")
+    f.write("|-----|-------|\n")
+    f.write(f"| Generated | {pd.Timestamp.now().strftime('%Y-%m-%d %H:%M:%S')} |\n")
+    f.write(f"| Total Samples | {len(df):,} |\n")
+    f.write(f"| Random Seed | {ctx.seed} |\n")
+    # Blank separator to visually group core simulation vs PBRS parameters
+    f.write("|  |  |\n")
+    # Core PBRS parameters exposed in run configuration if present
+    exit_mode = (
+        _get_str_param(ctx.reward_params, "exit_potential_mode")
+        if "exit_potential_mode" in ctx.reward_params
+        else "unknown"
+    )
+    potential_gamma: float | str = (
+        _get_potential_gamma(ctx.reward_params)
+        if "potential_gamma" in ctx.reward_params
+        else "unknown"
+    )
+    f.write(f"| exit_potential_mode | {exit_mode} |\n")
+    f.write(f"| potential_gamma | {potential_gamma} |\n")
+    # Additional configuration details
+    f.write(f"| max_trade_duration_candles | {Decimal(ctx.max_trade_duration_candles)} |\n")
+    max_idle_duration_candles = get_max_idle_duration_candles(
+        ctx.reward_params, max_trade_duration_candles=ctx.max_trade_duration_candles
+    )
+    f.write(f"| max_idle_duration_candles | {Decimal(max_idle_duration_candles)} |\n")
+    f.write(f"| strict_diagnostics | {ctx.strict_diagnostics} |\n")
+    f.write(f"| skip_feature_analysis | {ctx.skip_feature_analysis} |\n")
+    f.write(f"| skip_partial_dependence | {ctx.skip_partial_dependence} |\n")
+    f.write(f"| rf_n_jobs | {ctx.rf_n_jobs} |\n")
+    f.write(f"| perm_n_jobs | {ctx.perm_n_jobs} |\n")
+    if ctx.independent_observations:
+        f.write(f"| bootstrap_resamples | {ctx.bootstrap_resamples} |\n")
+        f.write(f"| pvalue_adjust_method | {ctx.adjust_method} |\n")
+    f.write("|  |  |\n")
+    overrides_pairs: list[str] = []
+    if ctx.reward_params:
+        for k, default_v in DEFAULT_MODEL_REWARD_PARAMETERS.items():
+            if k in ("exit_potential_mode", "potential_gamma"):
+                continue  # already printed explicitly
+            try:
+                if k in ctx.reward_params and ctx.reward_params[k] != default_v:
+                    value = ctx.reward_params[k]
+                    rendered = (
+                        str(Decimal(int(value)))
+                        if isinstance(value, numbers.Integral) and not isinstance(value, bool)
+                        else str(value)
+                    )
+                    overrides_pairs.append(f"{k}={rendered}")
+            except Exception:
+                continue
+    if overrides_pairs:
+        f.write(f"| Overrides | {', '.join(sorted(overrides_pairs))} |\n")
+    else:
+        f.write("| Overrides | (none) |\n")
+    f.write("\n")
+    f.write(_MD_SEPARATOR)
+
+
+def _write_global_statistics(f: Any, ctx: _ReportContext) -> None:
+    """Section 1: global statistics, by action, activation rates, ranges."""
+    summary_stats = ctx.summary_stats
+    f.write("## 1. Global Statistics\n\n")
+    f.write("### 1.1 Reward Distribution\n\n")
+    f.write(_series_to_md(summary_stats["global_stats"], value_name="reward", ndigits=6))
+    f.write("### 1.2 Reward Statistics by Action\n\n")
+    action_df = summary_stats["action_summary"].copy()
+    # Cast index to int for cleaner display (0,1,2,3,4)
+    action_df.index = action_df.index.astype(int)
+    if action_df.index.name is None:
+        action_df.index.name = "action"
+    f.write(_df_to_md(action_df, index_name=action_df.index.name, ndigits=6))
+    f.write("### 1.3 Component Activation Rates\n\n")
+    f.write("Percentage of samples where each reward component is non-zero:\n\n")
+    comp_share = summary_stats["component_share"].copy()
+    formatted_rows: list[str] = [
+        "| Component | Activation Rate |",
+        "|-----------|----------------|",
+    ]
+    # Enforce deterministic logical ordering of components if present
+    preferred_order = [
+        "reward_invalid",
+        "reward_idle",
+        "reward_hold",
+        "reward_exit",
+        "reward_shaping",
+        "reward_entry_additive",
+        "reward_exit_additive",
+    ]
+    for comp in preferred_order:
+        if comp in comp_share.index:
+            formatted_rows.append(f"| {comp} | {comp_share.loc[comp]:.1%} |")
+    f.write("\n".join(formatted_rows) + "\n\n")
+    f.write("### 1.4 Component Value Ranges\n\n")
+    bounds_df = summary_stats["component_bounds"].copy()
+    if bounds_df.index.name is None:
+        bounds_df.index.name = "component"
+    f.write(_df_to_md(bounds_df, index_name=bounds_df.index.name, ndigits=6))
+
+
+def _write_representativity(f: Any, ctx: _ReportContext) -> None:
+    """Section 2: sample representativity."""
+    representativity_stats = ctx.representativity_stats
+    f.write(_MD_SEPARATOR)
+    f.write("## 2. Sample Representativity\n\n")
+    f.write("This section evaluates whether the synthetic samples adequately represent ")
+    f.write("the full reward space across different market scenarios.\n\n")
+    f.write("### 2.1 Position Distribution\n\n")
+    f.write(_series_to_md(representativity_stats["pos_counts"], value_name="count", ndigits=0))
+    f.write("### 2.2 Action Distribution\n\n")
+    f.write(_series_to_md(representativity_stats["act_counts"], value_name="count", ndigits=0))
+    f.write("### 2.3 Critical Regime Coverage\n\n")
+    f.write("| Regime | Coverage |\n")
+    f.write("|--------|----------|\n")
+    f.write(f"| PnL > target | {representativity_stats['pnl_above_target']:.1%} |\n")
+    f.write(f"| PnL near target (±20%) | {representativity_stats['pnl_near_target']:.1%} |\n")
+    f.write(
+        f"| Duration overage (>1.0) | {representativity_stats['duration_overage_share']:.1%} |\n"
+    )
+    f.write(f"| Extreme PnL (\\|pnl\\|≥0.14) | {representativity_stats['pnl_extreme']:.1%} |\n")
+    f.write("\n")
+    f.write("### 2.4 Component Activation Rates\n\n")
+    f.write("| Component | Activation Rate |\n")
+    f.write("|-----------|----------------|\n")
+    f.write(f"| Idle penalty | {representativity_stats['idle_activated']:.1%} |\n")
+    f.write(f"| Hold penalty | {representativity_stats['hold_activated']:.1%} |\n")
+    f.write(f"| Exit reward | {representativity_stats['exit_activated']:.1%} |\n")
+    f.write("\n")
+
+
+def _write_component_analysis(f: Any, ctx: _ReportContext) -> None:
+    """Section 3: reward component relationships and PBRS analysis."""
+    df = ctx.df
+    reward_params = ctx.reward_params
+    classification_metadata_available = ctx.classification_metadata_available
+    classification_metadata_valid = ctx.classification_metadata_valid
+    raw_exit_potential_mode = ctx.raw_exit_potential_mode
+    relationship_stats = ctx.relationship_stats
+
+    # Section 3: Reward Component Relationships
+    f.write(_MD_SEPARATOR)
+    f.write("## 3. Reward Component Analysis\n\n")
+    f.write("Analysis of how reward components behave under different conditions.\n\n")
+
+    f.write("### 3.1 Idle Penalty vs Duration\n\n")
+    if relationship_stats["idle_stats"].empty:
+        f.write("_No idle samples present._\n\n")
+    else:
+        idle_df = relationship_stats["idle_stats"].copy()
+        if idle_df.index.name is None:
+            idle_df.index.name = "bin"
+        f.write(_df_to_md(idle_df, index_name=idle_df.index.name, ndigits=6))
+
+    f.write("### 3.2 Hold Penalty vs Trade Duration\n\n")
+    if relationship_stats["hold_stats"].empty:
+        f.write("_No hold samples present._\n\n")
+    else:
+        hold_df = relationship_stats["hold_stats"].copy()
+        if hold_df.index.name is None:
+            hold_df.index.name = "bin"
+        f.write(_df_to_md(hold_df, index_name=hold_df.index.name, ndigits=6))
+
+    f.write("### 3.3 Exit Reward vs PnL\n\n")
+    if relationship_stats["exit_stats"].empty:
+        f.write("_No exit samples present._\n\n")
+    else:
+        exit_df = relationship_stats["exit_stats"].copy()
+        if exit_df.index.name is None:
+            exit_df.index.name = "bin"
+        f.write(_df_to_md(exit_df, index_name=exit_df.index.name, ndigits=6))
+
+    f.write("### 3.4 Correlation Matrix\n\n")
+    f.write("Pearson correlation coefficients between key metrics:\n\n")
+    corr_df = relationship_stats["correlation"].copy()
+    if corr_df.index.name is None:
+        corr_df.index.name = "feature"
+    f.write(_df_to_md(corr_df, index_name=corr_df.index.name, ndigits=4))
+    _dropped = relationship_stats.get("correlation_dropped") or []
+    if _dropped:
+        dropped_strs: list[str] = [str(x) for x in _dropped]
+        f.write("\n_Constant features removed: " + ", ".join(dropped_strs) + "._\n\n")
+
+    # Section 3.5: PBRS Analysis
+    f.write("### 3.5 PBRS (Potential-Based Reward Shaping) Analysis\n\n")
+
+    # Check if PBRS components are present in the data
+    pbrs_components = [
+        "reward_shaping",
+        "reward_entry_additive",
+        "reward_exit_additive",
+    ]
+    pbrs_present = all(col in df.columns for col in pbrs_components)
+    ctx.invariance_status = None
+
+    if pbrs_present:
+        # PBRS activation rates
+        pbrs_activation = {}
+        for comp in pbrs_components:
+            pbrs_activation[comp.replace("reward_", "")] = (df[comp] != 0).mean()
+
+        f.write("**PBRS Component Activation Rates:**\n\n")
+        f.write("| Component | Activation Rate | Description |\n")
+        f.write("|-----------|-----------------|-------------|\n")
+        f.write(
+            f"| Shaping (Φ) | {pbrs_activation['shaping']:.1%} | Potential-based reward shaping |\n"
+        )
+        f.write(
+            f"| Entry Additive | {pbrs_activation['entry_additive']:.1%} | Non-PBRS entry reward |\n"
+        )
+        f.write(
+            f"| Exit Additive | {pbrs_activation['exit_additive']:.1%} | Non-PBRS exit reward |\n"
+        )
+        f.write("\n")
+
+        # PBRS statistics
+        f.write("**PBRS Component Statistics:**\n\n")
+        pbrs_stats = df[pbrs_components].describe(percentiles=[0.1, 0.25, 0.5, 0.75, 0.9])
+        pbrs_stats_df = pbrs_stats.round(6).T  # Transpose to make it DataFrame-compatible
+        pbrs_stats_df.index.name = "component"
+        f.write(_df_to_md(pbrs_stats_df, index_name="component", ndigits=6))
+
+        # PBRS metrics
+        pbrs_tracing_cols = ["reward_base", "reward_pbrs_delta", "reward_invariance_correction"]
+        if all(col in df.columns for col in pbrs_tracing_cols):
+            f.write("**PBRS Metrics:**\n\n")
+            f.write("Internal decomposition of reward shaping for diagnostic analysis:\n\n")
+
+            # Calculate key metrics
+            mean_base = df["reward_base"].mean()
+            std_base = df["reward_base"].std()
+            mean_pbrs = df["reward_pbrs_delta"].mean()
+            std_pbrs = df["reward_pbrs_delta"].std()
+            mean_inv_corr = df["reward_invariance_correction"].mean()
+            std_inv_corr = df["reward_invariance_correction"].std()
+            max_inv_corr = df["reward_invariance_correction"].abs().max()
+
+            # Calculate ratio of |pbrs_delta| / |base_reward| (only where base_reward != 0)
+            base_nonzero = df[df["reward_base"].abs() > 1e-10]
+            if len(base_nonzero) > 0:
+                pbrs_to_base_ratio = (
+                    base_nonzero["reward_pbrs_delta"].abs() / base_nonzero["reward_base"].abs()
+                ).mean()
+            else:
+                pbrs_to_base_ratio = 0.0
+
+            f.write("| Metric | Value | Description |\n")
+            f.write("|--------|-------|-------------|\n")
+            f.write(f"| Mean Base Reward | {mean_base:.6f} | Average reward before PBRS |\n")
+            f.write(f"| Std Base Reward | {std_base:.6f} | Variability of base reward |\n")
+            f.write(f"| Mean PBRS Delta | {mean_pbrs:.6f} | Average γ·Φ(s') - Φ(s) |\n")
+            f.write(f"| Std PBRS Delta | {std_pbrs:.6f} | Variability of PBRS delta |\n")
+            f.write(
+                f"| Mean Invariance Correction | {mean_inv_corr:.6f} | Average reward_shaping - pbrs_delta |\n"
+            )
+            f.write(
+                f"| Std Invariance Correction | {std_inv_corr:.6f} | Variability of correction |\n"
+            )
+            f.write(
+                f"| Max \\|Invariance Correction\\| | {max_inv_corr:.6e} | Peak deviation from pure PBRS |\n"
+            )
+            f.write(
+                f"| Mean \\|PBRS\\| / \\|Base\\| Ratio | {pbrs_to_base_ratio:.4f} | Shaping magnitude vs base reward |\n"
+            )
+            f.write("\n")
+
+        # PBRS invariance check
+        total_shaping = df["reward_shaping"].sum()
+        entry_add_total = df.get("reward_entry_additive", pd.Series([0])).sum()
+        exit_add_total = df.get("reward_exit_additive", pd.Series([0])).sum()
+
+        # Get configuration for proper invariance assessment
+        if classification_metadata_available:
+            exit_potential_mode: str | None = (
+                raw_exit_potential_mode
+                if isinstance(raw_exit_potential_mode, str)
+                else repr(raw_exit_potential_mode)
+            )
+            entry_additive_enabled_raw: bool | None = _get_bool_param(
+                reward_params, "entry_additive_enabled", False
+            )
+            exit_additive_enabled_raw: bool | None = _get_bool_param(
+                reward_params, "exit_additive_enabled", False
+            )
+            if classification_metadata_valid:
+                (
+                    entry_additive_effective,
+                    exit_additive_effective,
+                    additives_suppressed,
+                ) = _resolve_additive_enablement(
+                    exit_potential_mode,
+                    entry_additive_enabled_raw,
+                    exit_additive_enabled_raw,
+                )
+            else:
+                entry_additive_effective = False
+                exit_additive_effective = False
+                additives_suppressed = False
+        else:
+            exit_potential_mode = None
+            entry_additive_enabled_raw = None
+            exit_additive_enabled_raw = None
+            entry_additive_effective = False
+            exit_additive_effective = False
+            additives_suppressed = False
+
+        evidence = (
+            verify_pbrs_trajectory(df, _get_potential_gamma(reward_params))
+            if classification_metadata_available
+            else {
+                "verified": False,
+                "reason": "Trajectory verification skipped without reward configuration evidence",
+            }
+        )
+        canonical_configuration = classification_metadata_valid and (
+            exit_potential_mode in ("canonical", "non_canonical")
+            and not (entry_additive_effective or exit_additive_effective)
+        )
+        observed_additive_issues = []
+        for column in ("reward_entry_additive", "reward_exit_additive"):
+            if column not in df.columns:
+                observed_additive_issues.append(f"{column} is missing")
+                continue
+            observed = pd.to_numeric(df[column], errors="coerce").to_numpy(dtype=float)
+            if not np.isfinite(observed).all():
+                observed_additive_issues.append(f"{column} contains non-finite values")
+            elif not np.allclose(observed, 0.0, atol=PBRS_INVARIANCE_TOL, rtol=0):
+                observed_additive_issues.append(f"{column} contains non-zero values")
+        canonical_observations = not observed_additive_issues
+
+        if not classification_metadata_available or not classification_metadata_valid:
+            ctx.invariance_status = "Not verified"
+        elif not canonical_configuration:
+            ctx.invariance_status = "Non-canonical: not verified"
+        elif evidence["verified"] and canonical_observations:
+            ctx.invariance_status = "Canonical: observed PBRS verified"
+        else:
+            ctx.invariance_status = "Not verified"
+
+        invariance_note = evidence["reason"] + ". Raw shaping sums do not certify invariance."
+        if not classification_metadata_available:
+            invariance_note += " Reward configuration evidence is missing or incomplete."
+        elif not classification_metadata_valid:
+            invariance_note += (
+                " Reward configuration evidence is invalid: "
+                f"invalid exit_potential_mode={raw_exit_potential_mode!r}."
+            )
+        elif not canonical_configuration:
+            reasons = []
+            if exit_potential_mode not in ("canonical", "non_canonical"):
+                reasons.append(f"exit_potential_mode='{exit_potential_mode}'")
+            if entry_additive_effective or exit_additive_effective:
+                additive_types = []
+                if entry_additive_effective:
+                    additive_types.append("entry")
+                if exit_additive_effective:
+                    additive_types.append("exit")
+                reasons.append(f"additives={additive_types}")
+            invariance_note += f" Modified for flexibility: {', '.join(reasons)}"
+        elif observed_additive_issues:
+            invariance_note += (
+                " Observed additive components invalid: "
+                + "; ".join(observed_additive_issues)
+                + "."
+            )
+        elif additives_suppressed:
+            invariance_note += " Additives are suppressed in canonical mode."
+        # Summarize PBRS invariance
+        f.write("**PBRS Invariance Summary:**\n\n")
+        f.write("| Field | Value |\n")
+        f.write("|-------|-------|\n")
+        f.write(f"| Invariance Status | {ctx.invariance_status} |\n")
+        f.write(f"| Analysis Note | {invariance_note} |\n")
+        f.write(
+            f"| Exit Potential Mode | {exit_potential_mode if exit_potential_mode is not None else 'unknown'} |\n"
+        )
+        f.write(
+            f"| Entry Additive Enabled | {bool(entry_additive_enabled_raw) if entry_additive_enabled_raw is not None else 'unknown'} |\n"
+        )
+        f.write(
+            f"| Exit Additive Enabled | {bool(exit_additive_enabled_raw) if exit_additive_enabled_raw is not None else 'unknown'} |\n"
+        )
+        f.write(
+            f"| Entry Additive Effective | {bool(entry_additive_effective) if classification_metadata_valid else 'unknown'} |\n"
+        )
+        f.write(
+            f"| Exit Additive Effective | {bool(exit_additive_effective) if classification_metadata_valid else 'unknown'} |\n"
+        )
+        f.write(f"| Σ Shaping Reward | {total_shaping:.6f} |\n")
+        f.write(f"| Abs Σ Shaping Reward | {abs(total_shaping):.6e} |\n")
+        f.write(f"| Σ Entry Additive | {entry_add_total:.6f} |\n")
+        f.write(f"| Σ Exit Additive | {exit_add_total:.6f} |\n\n")
+
+    else:
+        f.write("_PBRS components not present in this analysis._\n\n")
+
+
+def _write_feature_importance(f: Any, ctx: _ReportContext) -> None:
+    """Section 4: feature importance analysis."""
+    df = ctx.df
+    skip_feature_analysis = ctx.skip_feature_analysis
+    skip_partial_dependence = ctx.skip_partial_dependence
+    importance_df = ctx.importance_df
+    analysis_stats = ctx.analysis_stats
+    computed_partial_dependence = ctx.computed_partial_dependence
+
+    # Section 4: Feature Importance Analysis
+    f.write(_MD_SEPARATOR)
+    f.write("## 4. Feature Importance\n\n")
+    if skip_feature_analysis or len(df) < 4:
+        reason = []
+        if skip_feature_analysis:
+            reason.append("flag --skip_feature_analysis set")
+        if len(df) < 4:
+            reason.append("insufficient samples <4")
+        f.write("Feature Importance - (skipped)\n\n")
+        if skip_partial_dependence:
+            f.write(
+                "_Note: --skip_partial_dependence is redundant when feature analysis is skipped._\n\n"
+            )
+    else:
+        if importance_df is None or analysis_stats is None:
+            f.write(
+                "_Feature analysis unavailable (scikit-learn not installed); placeholder artifacts generated._\n\n"
+            )
+        else:
+            f.write(
+                "Random Forest within-trajectory descriptive analysis, not independent generalization evidence.\n\n"
+            )
+            f.write("**Model:** Random Forest Regressor (400 trees)  \n")
+            f.write(f"**R² Score:** {analysis_stats['r2_score']:.4f}\n\n")
+
+            f.write("### 4.1 Top 10 Features by Importance\n\n")
+            top_imp = importance_df.head(10).copy().reset_index(drop=True)
+            # Render as markdown without index column
+            header = "| feature | importance_mean | importance_std |\n"
+            sep = "|---------|------------------|----------------|\n"
+            rows: list[str] = []
+            for _, r in top_imp.iterrows():
+                rows.append(
+                    f"| {r['feature']} | {_fmt_val(r['importance_mean'], 6)} | {_fmt_val(r['importance_std'], 6)} |"
+                )
+            f.write(header + sep + "\n".join(rows) + "\n\n")
+            f.write("**Exported Data:**\n")
+            f.write("- Full feature importance: `feature_importance.csv`\n")
+            if computed_partial_dependence:
+                f.write("- Computed partial dependence curves: `partial_dependence_*.csv`\n\n")
+            elif skip_partial_dependence:
+                f.write(
+                    "- Partial dependence: header-only placeholders (--skip_partial_dependence)\n\n"
+                )
+            else:
+                f.write("- Partial dependence: no computed curves available\n\n")
+
+
+def _write_statistical_analysis(f: Any, ctx: _ReportContext) -> None:
+    """Section 5: hypothesis tests, CIs, diagnostics, distribution shift."""
+    independent_observations = ctx.independent_observations
+    hypothesis_tests = ctx.hypothesis_tests
+    bootstrap_ci = ctx.bootstrap_ci
+    dist_diagnostics = ctx.dist_diagnostics
+    distribution_shift = ctx.distribution_shift
+    distribution_shift_unavailable = ctx.distribution_shift_unavailable
+    bootstrap_resamples = ctx.bootstrap_resamples
+
+    # Section 5: Statistical Analysis
+    if hypothesis_tests or bootstrap_ci or dist_diagnostics or distribution_shift:
+        f.write(_MD_SEPARATOR)
+        f.write("## 5. Statistical Analysis\n\n")
+        if not independent_observations:
+            f.write(
+                "Descriptive trajectory analysis: inferential tests, p-values and confidence intervals are suppressed because independent observations were not declared.\n\n"
+            )
+
+        if hypothesis_tests:
+            f.write("### 5.1 Hypothesis Tests\n\n")
+            for name, result in hypothesis_tests.items():
+                f.write(f"#### {name.replace('_', ' ').title()}\n\n")
+                if not result["applicable"]:
+                    f.write(
+                        "N/A (undefined test statistic); excluded from the correction family.\n\n"
+                    )
+                    continue
+                f.write("| Metric | Value |\n|--------|-------|\n")
+                for key, value in result.items():
+                    f.write(f"| {key} | {_fmt_val(value)} |\n")
+                f.write("\n")
+
+        # Bootstrap CI
+        if bootstrap_ci:
+            f.write("### 5.2 Confidence Intervals\n\n")
+            f.write(
+                f"Bootstrap confidence intervals (95%, {bootstrap_resamples:,} resamples) for key metrics:\n\n"
+            )
+            f.write("| Metric | Mean | 95% CI Lower | 95% CI Upper | Width |\n")
+            f.write("|--------|------|--------------|--------------|-------|\n")
+            for metric, (mean, ci_low, ci_high) in bootstrap_ci.items():
+                width = ci_high - ci_low
+                f.write(f"| {metric} | {mean:.6f} | {ci_low:.6f} | {ci_high:.6f} | {width:.6f} |\n")
+            f.write("\n")
+
+        # Distribution diagnostics
+        if dist_diagnostics:
+            f.write("### 5.3 Distribution Diagnostics\n\n")
+            f.write(
+                "Moments and descriptive Q-Q fit; normality tests require independent observations.\n\n"
+            )
+            for col in ["reward", "pnl", "trade_duration", "idle_duration"]:
+                if f"{col}_mean" in dist_diagnostics:
+                    f.write(f"#### {col.replace('_', ' ').title()}\n\n")
+                    f.write("| Metric | Value |\n")
+                    f.write("|--------|-------|\n")
+                    f.write(f"| Mean | {dist_diagnostics[f'{col}_mean']:.4f} |\n")
+                    f.write(f"| Std Dev | {dist_diagnostics[f'{col}_std']:.4f} |\n")
+                    for label, suffix in (("Skewness", "skewness"), ("Kurtosis", "kurtosis")):
+                        value = dist_diagnostics[f"{col}_{suffix}"]
+                        rendered = (
+                            "N/A (constant distribution)" if value is None else f"{value:.4f}"
+                        )
+                        f.write(f"| {label} | {rendered} |\n")
+                    if dist_diagnostics.get(f"{col}_constant", False):
+                        f.write("| Normality Tests | N/A (constant distribution) |\n")
+                        f.write("| Q-Q Plot R² | N/A (constant distribution) |\n")
+                    if f"{col}_shapiro_pval" in dist_diagnostics:
+                        is_normal = (
+                            "✅ Yes" if dist_diagnostics[f"{col}_is_normal_shapiro"] else "❌ No"
+                        )
+                        f.write(
+                            f"| Normal? (Shapiro-Wilk) | {is_normal} (p={dist_diagnostics[f'{col}_shapiro_pval']:.4e}) |\n"
+                        )
+                    # Anderson-Darling diagnostics
+                    if f"{col}_anderson_stat" in dist_diagnostics:
+                        f.write(
+                            f"| Anderson-Darling stat | {dist_diagnostics[f'{col}_anderson_stat']:.4f} |\n"
+                        )
+                        f.write(
+                            f"| Anderson 5% critical | {dist_diagnostics[f'{col}_anderson_critical_5pct']:.4f} |\n"
+                        )
+                        is_normal_anderson = (
+                            "✅ Yes"
+                            if dist_diagnostics.get(f"{col}_is_normal_anderson", False)
+                            else "❌ No"
+                        )
+                        f.write(f"| Normal? (Anderson-Darling) | {is_normal_anderson} |\n")
+                    if f"{col}_qq_r_squared" in dist_diagnostics:
+                        f.write(
+                            f"| Q-Q Plot R² | {dist_diagnostics[f'{col}_qq_r_squared']:.4f} |\n"
+                        )
+                    f.write("\n")
+
+        # Distribution shift (if real data provided)
+        if distribution_shift:
+            f.write("### 5.4 Distribution Shift Analysis\n\n")
+            f.write("Comparison between synthetic and real data distributions:\n\n")
+            f.write("| Feature | KL Div | JS Dist | Wasserstein | KS Stat | KS p-value |\n")
+            f.write("|---------|--------|---------|-------------|---------|------------|\n")
+
+            for feature in _DISTRIBUTION_SHIFT_FEATURES:
+                kl = distribution_shift.get(f"{feature}_kl_divergence", np.nan)
+                js = distribution_shift.get(f"{feature}_js_distance", np.nan)
+                ws = distribution_shift.get(f"{feature}_wasserstein", np.nan)
+                ks_stat = distribution_shift.get(f"{feature}_ks_statistic", np.nan)
+                ks_p = distribution_shift.get(f"{feature}_ks_pvalue")
+                ks_p_text = "N/A" if ks_p is None else f"{ks_p:.4g}"
+
+                f.write(
+                    f"| {feature} | {kl:.4f} | {js:.4f} | {ws:.4f} | {ks_stat:.4f} | {ks_p_text} |\n"
+                )
+            f.write("\n")
+            f.write("**Interpretation Guide:**\n\n")
+            f.write("| Metric | Threshold | Meaning |\n")
+            f.write("|--------|-----------|--------|\n")
+            f.write("| KL Divergence | < 0.3 | ✅ Yes: Good representativeness |\n")
+            f.write("| JS Distance | < 0.2 | ✅ Yes: Similar distributions |\n")
+            if independent_observations:
+                f.write(
+                    "| KS p-value | > 0.05 | Does not reject equality; not proof of equivalence |\n\n"
+                )
+        else:
+            # Placeholder keeps numbering stable and explicit
+            f.write("### 5.4 Distribution Shift Analysis\n\n")
+            f.write(f"_Not performed ({distribution_shift_unavailable})._\n\n")
+
+
+def _write_report_footer(f: Any, ctx: _ReportContext) -> None:
+    """Summary and generated-files footer."""
+    df = ctx.df
+    skip_feature_analysis = ctx.skip_feature_analysis
+    independent_observations = ctx.independent_observations
+    distribution_shift = ctx.distribution_shift
+    distribution_shift_unavailable = ctx.distribution_shift_unavailable
+    importance_df = ctx.importance_df
+    analysis_stats = ctx.analysis_stats
+    partial_dependence_placeholders = ctx.partial_dependence_placeholders
+    computed_partial_dependence = ctx.computed_partial_dependence
+
+    # Footer
+    f.write(_MD_SEPARATOR)
+    f.write("## Summary\n\n")
+    f.write("This comprehensive report includes:\n\n")
+    f.write("1. **Global Statistics** - Overall reward distributions and component activation\n")
+    f.write("2. **Sample Representativity** - Coverage of critical market scenarios\n")
+    f.write(
+        "3. **Component Analysis** - Relationships between rewards and conditions (including PBRS)\n"
+    )
+    if skip_feature_analysis or len(df) < 4:
+        f.write("4. **Feature Importance** - (skipped) Machine learning analysis of key drivers\n")
+    else:
+        f.write("4. **Feature Importance** - Machine learning analysis of key drivers\n")
+    f.write(
+        "5. **Statistical Analysis** - "
+        + (
+            "Independent-observation tests and confidence intervals\n"
+            if independent_observations
+            else "Descriptive diagnostics only; inference suppressed\n"
+        )
+    )
+    if distribution_shift:
+        f.write("6. **Distribution Shift** - Comparison with real trading data\n")
+    else:
+        f.write(f"6. **Distribution Shift** - Not performed ({distribution_shift_unavailable})\n")
+    if ctx.invariance_status is not None:
+        f.write("7. **PBRS Invariance** - " + ctx.invariance_status + "\n")
+    f.write("\n")
+    f.write("**Generated Files:**\n")
+    if not skip_feature_analysis and len(df) >= 4:
+        if importance_df is None or importance_df.empty:
+            f.write(
+                "- `feature_importance.csv` - Header-only placeholder; feature analysis unavailable\n"
+            )
+        elif (
+            analysis_stats is not None
+            and analysis_stats["model_fitted"]
+            and np.isfinite(importance_df["importance_mean"]).all()
+            and np.isfinite(importance_df["importance_std"]).all()
+        ):
+            f.write("- `feature_importance.csv` - Complete feature importance rankings\n")
+        else:
+            f.write(
+                "- `feature_importance.csv` - Importance estimates unavailable; feature rows retained\n"
+            )
+    if partial_dependence_placeholders:
+        f.write("- `partial_dependence_*.csv` - Header-only placeholders; no computed curves\n")
+    elif computed_partial_dependence:
+        f.write("- `partial_dependence_*.csv` - Computed curves for available features\n")
 
 
 def write_complete_statistical_analysis(
@@ -4299,20 +5440,39 @@ def write_complete_statistical_analysis(
     real_df: pd.DataFrame | None = None,
     *,
     independent_observations: bool = False,
-    adjust_method: str = ADJUST_METHODS[0],
-    stats_seed: int | None = None,
-    strict_diagnostics: bool = False,
-    bootstrap_resamples: int = 10000,
-    skip_partial_dependence: bool = False,
-    skip_feature_analysis: bool = False,
-    rf_n_jobs: int = -1,
-    perm_n_jobs: int = -1,
+    options: _StatisticalReportOptions | None = None,
+    **legacy_kwargs: Any,
 ) -> None:
-    """Generate a single comprehensive statistical analysis report."""
+    """Generate a single comprehensive statistical analysis report.
+
+    Legacy keyword arguments (``adjust_method``, ``stats_seed``,
+    ``strict_diagnostics``, ``bootstrap_resamples``, ``skip_partial_dependence``,
+    ``skip_feature_analysis``, ``rf_n_jobs``, ``perm_n_jobs``) remain accepted
+    for API compatibility and take precedence over ``options``.
+    """
+    opts = options if options is not None else _StatisticalReportOptions()
+    if legacy_kwargs:
+        unknown = set(legacy_kwargs) - {
+            f.name for f in dataclasses.fields(_StatisticalReportOptions)
+        }
+        if unknown:
+            raise TypeError(
+                f"write_complete_statistical_analysis() got unexpected keyword argument(s): "
+                f"{', '.join(sorted(unknown))}"
+            )
+        opts = dataclasses.replace(opts, **legacy_kwargs)
+    adjust_method = opts.adjust_method
+    stats_seed = opts.stats_seed
+    strict_diagnostics = opts.strict_diagnostics
+    bootstrap_resamples = opts.bootstrap_resamples
+    skip_partial_dependence = opts.skip_partial_dependence
+    skip_feature_analysis = opts.skip_feature_analysis
+    rf_n_jobs = opts.rf_n_jobs
+    perm_n_jobs = opts.perm_n_jobs
     output_dir = _resolve_operator_path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     # These names belong to this report; leave all other user files untouched.
-    (output_dir / "feature_importance.csv").unlink(missing_ok=True)
+    (output_dir / _FEATURE_IMPORTANCE_CSV).unlink(missing_ok=True)
     for feature in ("trade_duration", "idle_duration", "pnl"):
         (output_dir / f"partial_dependence_{feature}.csv").unlink(missing_ok=True)
     report_path = output_dir / "statistical_analysis.md"
@@ -4338,797 +5498,90 @@ def write_complete_statistical_analysis(
     )
     max_trade_duration_candles = _get_int_param(reward_params, "max_trade_duration_candles")
 
-    # Helpers: consistent Markdown table renderers
-    def _fmt_val(v: Any, ndigits: int = 6) -> str:
-        try:
-            if isinstance(v, numbers.Integral):
-                return str(Decimal(int(v)))
-            elif isinstance(v, numbers.Real):
-                fv = float(v)
-                if math.isnan(fv):
-                    return "NaN"
-                return f"{fv:.{ndigits}f}"
-            return str(v)
-        except Exception:
-            return str(v)
-
-    def _series_to_md(series: pd.Series, value_name: str = "value", ndigits: int = 6) -> str:
-        lines = [f"| Metric | {value_name} |", "|--------|-----------|"]
-        for k, v in series.items():
-            lines.append(f"| {k} | {_fmt_val(v, ndigits)} |")
-        return "\n".join(lines) + "\n\n"
-
-    def _df_to_md(df: pd.DataFrame, index_name: str = "index", ndigits: int = 6) -> str:
-        if df.empty:
-            return "_No data._\n\n"
-        # Prepare header
-        cols = list(df.columns)
-        header = "| " + index_name + " | " + " | ".join(cols) + " |\n"
-        sep = "|" + "-" * (len(index_name) + 2)
-        for c in cols:
-            sep += "|" + "-" * (len(str(c)) + 2)
-        sep += "|\n"
-        # Rows
-        rows: list[str] = []
-        for idx, row in df.iterrows():
-            vals = [_fmt_val(row[c], ndigits) for c in cols]
-            rows.append("| " + str(idx) + " | " + " | ".join(vals) + " |")
-        return header + sep + "\n".join(rows) + "\n\n"
-
     # Compute all statistics
     summary_stats = _compute_summary_stats(df)
     relationship_stats = _compute_relationship_stats(df)
     representativity_stats = _compute_representativity_stats(df, profit_aim, risk_reward_ratio)
 
     # Model analysis: skip if requested or not enough samples
-    importance_df = None
-    analysis_stats = None
-    partial_deps = {}
-    partial_dependence_placeholders = False
-    if skip_feature_analysis or len(df) < 4:
-        print("CLI: Skipping feature analysis; insufficient samples or flag set")
-        # Feature importance is unavailable when analysis is skipped.
-        # Create minimal partial dependence placeholders only if feature analysis was NOT explicitly skipped
-        if not skip_feature_analysis and not skip_partial_dependence:
-            partial_dependence_placeholders = True
-            for feature in ["trade_duration", "idle_duration", "pnl"]:
-                (output_dir / f"partial_dependence_{feature}.csv").write_text(
-                    f"{feature},partial_dependence\n", encoding="utf-8"
-                )
-    else:
-        try:
-            importance_df, analysis_stats, partial_deps, _model = _perform_feature_analysis(
-                df,
-                seed,
-                skip_partial_dependence=skip_partial_dependence,
-                rf_n_jobs=rf_n_jobs if isinstance(rf_n_jobs, int) else 1,
-                perm_n_jobs=perm_n_jobs if isinstance(perm_n_jobs, int) else 1,
-            )
-            # Save feature importance CSV
-            importance_df.to_csv(output_dir / "feature_importance.csv", index=False)
-            # Save partial dependence CSVs
-            if not skip_partial_dependence:
-                for feature, pd_df in partial_deps.items():
-                    pd_df.to_csv(
-                        output_dir / f"partial_dependence_{feature}.csv",
-                        index=False,
-                    )
-            else:
-                # Create empty files to keep outputs stable
-                partial_dependence_placeholders = True
-                for feature in ["trade_duration", "idle_duration", "pnl"]:
-                    (output_dir / f"partial_dependence_{feature}.csv").write_text(
-                        f"{feature},partial_dependence\n", encoding="utf-8"
-                    )
-        except ImportError:
-            print("CLI: Skipping feature analysis; scikit-learn unavailable")
-            partial_dependence_placeholders = True
-            (output_dir / "feature_importance.csv").write_text(
-                "feature,importance_mean,importance_std\n", encoding="utf-8"
-            )
-            for feature in ["trade_duration", "idle_duration", "pnl"]:
-                (output_dir / f"partial_dependence_{feature}.csv").write_text(
-                    f"{feature},partial_dependence\n", encoding="utf-8"
-                )
-    computed_partial_dependence = any(not pd_df.empty for pd_df in partial_deps.values())
-
-    # Enhanced statistics
-    test_seed = (
-        stats_seed if isinstance(stats_seed, int) else (seed if isinstance(seed, int) else 42)
-    )
-    hypothesis_tests = (
-        statistical_hypothesis_tests(
-            df, independent_observations=True, adjust_method=adjust_method, seed=test_seed
-        )
-        if independent_observations
-        else {}
-    )
-    metrics_for_ci = [
-        "reward",
-        "reward_idle",
-        "reward_hold",
-        "reward_exit",
-        "pnl",
-    ]
-    # Include PBRS-related metrics when present
-    extra_ci_cols = [
-        col
-        for col in ["reward_shaping", "reward_entry_additive", "reward_exit_additive"]
-        if col in df.columns
-    ]
-    metrics_for_ci.extend(extra_ci_cols)
-    bootstrap_ci = (
-        bootstrap_confidence_intervals(
+    importance_df, analysis_stats, partial_deps, partial_dependence_placeholders = (
+        _run_feature_analysis(
             df,
-            metrics_for_ci,
-            independent_observations=True,
-            n_bootstrap=int(bootstrap_resamples),
-            seed=test_seed,
-            strict_diagnostics=strict_diagnostics,
+            output_dir,
+            seed,
+            skip_feature_analysis=skip_feature_analysis,
+            skip_partial_dependence=skip_partial_dependence,
+            rf_n_jobs=rf_n_jobs,
+            perm_n_jobs=perm_n_jobs,
         )
-        if independent_observations
-        else {}
     )
-    dist_diagnostics = distribution_diagnostics(
+    computed_partial_dependence = any(not pd_df.empty for pd_df in partial_deps.values())
+    # Enhanced statistics
+    (
+        hypothesis_tests,
+        bootstrap_ci,
+        dist_diagnostics,
+        distribution_shift,
+        distribution_shift_unavailable,
+    ) = _compute_enhanced_statistics(
         df,
-        seed=test_seed,
-        strict_diagnostics=strict_diagnostics,
+        real_df,
+        seed=seed,
         independent_observations=independent_observations,
+        adjust_method=adjust_method,
+        stats_seed=stats_seed,
+        strict_diagnostics=strict_diagnostics,
+        bootstrap_resamples=bootstrap_resamples,
     )
 
-    distribution_shift = None
-    if real_df is not None:
-        distribution_shift = compute_distribution_shift_metrics(
-            df, real_df, independent_observations=independent_observations
-        )
-    distribution_shift_unavailable = (
-        "no real episodes provided" if real_df is None else "no comparable finite observations"
+    ctx = _ReportContext(
+        df=df,
+        seed=seed,
+        profit_aim=profit_aim,
+        risk_reward_ratio=risk_reward_ratio,
+        real_df=real_df,
+        independent_observations=independent_observations,
+        adjust_method=adjust_method,
+        stats_seed=stats_seed,
+        strict_diagnostics=strict_diagnostics,
+        bootstrap_resamples=bootstrap_resamples,
+        skip_partial_dependence=skip_partial_dependence,
+        skip_feature_analysis=skip_feature_analysis,
+        rf_n_jobs=rf_n_jobs,
+        perm_n_jobs=perm_n_jobs,
+        reward_params=reward_params,
+        classification_metadata_available=classification_metadata_available,
+        classification_metadata_valid=classification_metadata_valid,
+        raw_exit_potential_mode=raw_exit_potential_mode,
+        max_trade_duration_candles=max_trade_duration_candles,
+        summary_stats=summary_stats,
+        relationship_stats=relationship_stats,
+        representativity_stats=representativity_stats,
+        importance_df=importance_df,
+        analysis_stats=analysis_stats,
+        partial_deps=partial_deps,
+        partial_dependence_placeholders=partial_dependence_placeholders,
+        computed_partial_dependence=computed_partial_dependence,
+        hypothesis_tests=hypothesis_tests,
+        bootstrap_ci=bootstrap_ci,
+        dist_diagnostics=dist_diagnostics,
+        distribution_shift=distribution_shift,
+        distribution_shift_unavailable=distribution_shift_unavailable,
     )
-
-    if (
-        real_df is not None
-        and not distribution_shift
-        and any(
-            np.isfinite(df[feature].to_numpy(dtype=float, na_value=np.nan)).any()
-            and np.isfinite(real_df[feature].to_numpy(dtype=float, na_value=np.nan)).any()
-            for feature in _DISTRIBUTION_SHIFT_FEATURES
-        )
-    ):
-        distribution_shift_unavailable = (
-            "insufficient finite observations; "
-            f"at least {_MIN_DISTRIBUTION_SHIFT_OBSERVATIONS} per dataset and feature required"
-        )
-
     # Write comprehensive report
     with report_path.open("w", encoding="utf-8") as f:
-        # Header
-        f.write("# Reward Space Analysis Report\n\n")
-        f.write("### Run Configuration\n\n")
-        f.write("| Key | Value |\n")
-        f.write("|-----|-------|\n")
-        f.write(f"| Generated | {pd.Timestamp.now().strftime('%Y-%m-%d %H:%M:%S')} |\n")
-        f.write(f"| Total Samples | {len(df):,} |\n")
-        f.write(f"| Random Seed | {seed} |\n")
-        # Blank separator to visually group core simulation vs PBRS parameters
-        f.write("|  |  |\n")
-        # Core PBRS parameters exposed in run configuration if present
-        exit_mode = (
-            _get_str_param(reward_params, "exit_potential_mode")
-            if "exit_potential_mode" in reward_params
-            else "unknown"
-        )
-        potential_gamma: float | str = (
-            _get_potential_gamma(reward_params) if "potential_gamma" in reward_params else "unknown"
-        )
-        f.write(f"| exit_potential_mode | {exit_mode} |\n")
-        f.write(f"| potential_gamma | {potential_gamma} |\n")
-        # Additional configuration details
-        f.write(f"| max_trade_duration_candles | {Decimal(max_trade_duration_candles)} |\n")
-        max_idle_duration_candles = get_max_idle_duration_candles(
-            reward_params, max_trade_duration_candles=max_trade_duration_candles
-        )
-        f.write(f"| max_idle_duration_candles | {Decimal(max_idle_duration_candles)} |\n")
-        f.write(f"| strict_diagnostics | {strict_diagnostics} |\n")
-        f.write(f"| skip_feature_analysis | {skip_feature_analysis} |\n")
-        f.write(f"| skip_partial_dependence | {skip_partial_dependence} |\n")
-        f.write(f"| rf_n_jobs | {rf_n_jobs} |\n")
-        f.write(f"| perm_n_jobs | {perm_n_jobs} |\n")
-        if independent_observations:
-            f.write(f"| bootstrap_resamples | {bootstrap_resamples} |\n")
-            f.write(f"| pvalue_adjust_method | {adjust_method} |\n")
-        f.write("|  |  |\n")
+        _write_report_header(f, ctx)
 
-        overrides_pairs: list[str] = []
-        if reward_params:
-            for k, default_v in DEFAULT_MODEL_REWARD_PARAMETERS.items():
-                if k in ("exit_potential_mode", "potential_gamma"):
-                    continue  # already printed explicitly
-                try:
-                    if k in reward_params and reward_params[k] != default_v:
-                        value = reward_params[k]
-                        rendered = (
-                            str(Decimal(int(value)))
-                            if isinstance(value, numbers.Integral) and not isinstance(value, bool)
-                            else str(value)
-                        )
-                        overrides_pairs.append(f"{k}={rendered}")
-                except Exception:
-                    continue
-        if overrides_pairs:
-            f.write(f"| Overrides | {', '.join(sorted(overrides_pairs))} |\n")
-        else:
-            f.write("| Overrides | (none) |\n")
-        f.write("\n")
+        _write_global_statistics(f, ctx)
+        _write_representativity(f, ctx)
 
-        f.write("---\n\n")
+        _write_component_analysis(f, ctx)
 
-        # Section 1: Global Statistics
-        f.write("## 1. Global Statistics\n\n")
+        _write_feature_importance(f, ctx)
 
-        f.write("### 1.1 Reward Distribution\n\n")
-        f.write(_series_to_md(summary_stats["global_stats"], value_name="reward", ndigits=6))
+        _write_statistical_analysis(f, ctx)
 
-        f.write("### 1.2 Reward Statistics by Action\n\n")
-        action_df = summary_stats["action_summary"].copy()
-        # Cast index to int for cleaner display (0,1,2,3,4)
-        action_df.index = action_df.index.astype(int)
-        if action_df.index.name is None:
-            action_df.index.name = "action"
-        f.write(_df_to_md(action_df, index_name=action_df.index.name, ndigits=6))
-
-        f.write("### 1.3 Component Activation Rates\n\n")
-        f.write("Percentage of samples where each reward component is non-zero:\n\n")
-        comp_share = summary_stats["component_share"].copy()
-        formatted_rows: list[str] = [
-            "| Component | Activation Rate |",
-            "|-----------|----------------|",
-        ]
-        # Enforce deterministic logical ordering of components if present
-        preferred_order = [
-            "reward_invalid",
-            "reward_idle",
-            "reward_hold",
-            "reward_exit",
-            "reward_shaping",
-            "reward_entry_additive",
-            "reward_exit_additive",
-        ]
-        for comp in preferred_order:
-            if comp in comp_share.index:
-                val = comp_share.loc[comp]
-                formatted_rows.append(f"| {comp} | {val:.1%} |")
-        f.write("\n".join(formatted_rows) + "\n\n")
-
-        f.write("### 1.4 Component Value Ranges\n\n")
-        bounds_df = summary_stats["component_bounds"].copy()
-        if bounds_df.index.name is None:
-            bounds_df.index.name = "component"
-        f.write(_df_to_md(bounds_df, index_name=bounds_df.index.name, ndigits=6))
-
-        # Section 2: Representativity Analysis
-        f.write("---\n\n")
-        f.write("## 2. Sample Representativity\n\n")
-        f.write("This section evaluates whether the synthetic samples adequately represent ")
-        f.write("the full reward space across different market scenarios.\n\n")
-
-        f.write("### 2.1 Position Distribution\n\n")
-        f.write(
-            _series_to_md(
-                representativity_stats["pos_counts"],
-                value_name="count",
-                ndigits=0,
-            )
-        )
-
-        f.write("### 2.2 Action Distribution\n\n")
-        f.write(
-            _series_to_md(
-                representativity_stats["act_counts"],
-                value_name="count",
-                ndigits=0,
-            )
-        )
-
-        f.write("### 2.3 Critical Regime Coverage\n\n")
-        f.write("| Regime | Coverage |\n")
-        f.write("|--------|----------|\n")
-        f.write(f"| PnL > target | {representativity_stats['pnl_above_target']:.1%} |\n")
-        f.write(f"| PnL near target (±20%) | {representativity_stats['pnl_near_target']:.1%} |\n")
-        f.write(
-            f"| Duration overage (>1.0) | {representativity_stats['duration_overage_share']:.1%} |\n"
-        )
-        f.write(f"| Extreme PnL (\\|pnl\\|≥0.14) | {representativity_stats['pnl_extreme']:.1%} |\n")
-        f.write("\n")
-
-        f.write("### 2.4 Component Activation Rates\n\n")
-        f.write("| Component | Activation Rate |\n")
-        f.write("|-----------|----------------|\n")
-        f.write(f"| Idle penalty | {representativity_stats['idle_activated']:.1%} |\n")
-        f.write(f"| Hold penalty | {representativity_stats['hold_activated']:.1%} |\n")
-        f.write(f"| Exit reward | {representativity_stats['exit_activated']:.1%} |\n")
-        f.write("\n")
-
-        # Section 3: Reward Component Relationships
-        f.write("---\n\n")
-        f.write("## 3. Reward Component Analysis\n\n")
-        f.write("Analysis of how reward components behave under different conditions.\n\n")
-
-        f.write("### 3.1 Idle Penalty vs Duration\n\n")
-        if relationship_stats["idle_stats"].empty:
-            f.write("_No idle samples present._\n\n")
-        else:
-            idle_df = relationship_stats["idle_stats"].copy()
-            if idle_df.index.name is None:
-                idle_df.index.name = "bin"
-            f.write(_df_to_md(idle_df, index_name=idle_df.index.name, ndigits=6))
-
-        f.write("### 3.2 Hold Penalty vs Trade Duration\n\n")
-        if relationship_stats["hold_stats"].empty:
-            f.write("_No hold samples present._\n\n")
-        else:
-            hold_df = relationship_stats["hold_stats"].copy()
-            if hold_df.index.name is None:
-                hold_df.index.name = "bin"
-            f.write(_df_to_md(hold_df, index_name=hold_df.index.name, ndigits=6))
-
-        f.write("### 3.3 Exit Reward vs PnL\n\n")
-        if relationship_stats["exit_stats"].empty:
-            f.write("_No exit samples present._\n\n")
-        else:
-            exit_df = relationship_stats["exit_stats"].copy()
-            if exit_df.index.name is None:
-                exit_df.index.name = "bin"
-            f.write(_df_to_md(exit_df, index_name=exit_df.index.name, ndigits=6))
-
-        f.write("### 3.4 Correlation Matrix\n\n")
-        f.write("Pearson correlation coefficients between key metrics:\n\n")
-        corr_df = relationship_stats["correlation"].copy()
-        if corr_df.index.name is None:
-            corr_df.index.name = "feature"
-        f.write(_df_to_md(corr_df, index_name=corr_df.index.name, ndigits=4))
-        _dropped = relationship_stats.get("correlation_dropped") or []
-        if _dropped:
-            dropped_strs: list[str] = [str(x) for x in _dropped]
-            f.write("\n_Constant features removed: " + ", ".join(dropped_strs) + "._\n\n")
-
-        # Section 3.5: PBRS Analysis
-        f.write("### 3.5 PBRS (Potential-Based Reward Shaping) Analysis\n\n")
-
-        # Check if PBRS components are present in the data
-        pbrs_components = [
-            "reward_shaping",
-            "reward_entry_additive",
-            "reward_exit_additive",
-        ]
-        pbrs_present = all(col in df.columns for col in pbrs_components)
-        invariance_status: str | None = None
-
-        if pbrs_present:
-            # PBRS activation rates
-            pbrs_activation = {}
-            for comp in pbrs_components:
-                pbrs_activation[comp.replace("reward_", "")] = (df[comp] != 0).mean()
-
-            f.write("**PBRS Component Activation Rates:**\n\n")
-            f.write("| Component | Activation Rate | Description |\n")
-            f.write("|-----------|-----------------|-------------|\n")
-            f.write(
-                f"| Shaping (Φ) | {pbrs_activation['shaping']:.1%} | Potential-based reward shaping |\n"
-            )
-            f.write(
-                f"| Entry Additive | {pbrs_activation['entry_additive']:.1%} | Non-PBRS entry reward |\n"
-            )
-            f.write(
-                f"| Exit Additive | {pbrs_activation['exit_additive']:.1%} | Non-PBRS exit reward |\n"
-            )
-            f.write("\n")
-
-            # PBRS statistics
-            f.write("**PBRS Component Statistics:**\n\n")
-            pbrs_stats = df[pbrs_components].describe(percentiles=[0.1, 0.25, 0.5, 0.75, 0.9])
-            pbrs_stats_df = pbrs_stats.round(6).T  # Transpose to make it DataFrame-compatible
-            pbrs_stats_df.index.name = "component"
-            f.write(_df_to_md(pbrs_stats_df, index_name="component", ndigits=6))
-
-            # PBRS metrics
-            pbrs_tracing_cols = ["reward_base", "reward_pbrs_delta", "reward_invariance_correction"]
-            if all(col in df.columns for col in pbrs_tracing_cols):
-                f.write("**PBRS Metrics:**\n\n")
-                f.write("Internal decomposition of reward shaping for diagnostic analysis:\n\n")
-
-                # Calculate key metrics
-                mean_base = df["reward_base"].mean()
-                std_base = df["reward_base"].std()
-                mean_pbrs = df["reward_pbrs_delta"].mean()
-                std_pbrs = df["reward_pbrs_delta"].std()
-                mean_inv_corr = df["reward_invariance_correction"].mean()
-                std_inv_corr = df["reward_invariance_correction"].std()
-                max_inv_corr = df["reward_invariance_correction"].abs().max()
-
-                # Calculate ratio of |pbrs_delta| / |base_reward| (only where base_reward != 0)
-                base_nonzero = df[df["reward_base"].abs() > 1e-10]
-                if len(base_nonzero) > 0:
-                    pbrs_to_base_ratio = (
-                        base_nonzero["reward_pbrs_delta"].abs() / base_nonzero["reward_base"].abs()
-                    ).mean()
-                else:
-                    pbrs_to_base_ratio = 0.0
-
-                f.write("| Metric | Value | Description |\n")
-                f.write("|--------|-------|-------------|\n")
-                f.write(f"| Mean Base Reward | {mean_base:.6f} | Average reward before PBRS |\n")
-                f.write(f"| Std Base Reward | {std_base:.6f} | Variability of base reward |\n")
-                f.write(f"| Mean PBRS Delta | {mean_pbrs:.6f} | Average γ·Φ(s') - Φ(s) |\n")
-                f.write(f"| Std PBRS Delta | {std_pbrs:.6f} | Variability of PBRS delta |\n")
-                f.write(
-                    f"| Mean Invariance Correction | {mean_inv_corr:.6f} | Average reward_shaping - pbrs_delta |\n"
-                )
-                f.write(
-                    f"| Std Invariance Correction | {std_inv_corr:.6f} | Variability of correction |\n"
-                )
-                f.write(
-                    f"| Max \\|Invariance Correction\\| | {max_inv_corr:.6e} | Peak deviation from pure PBRS |\n"
-                )
-                f.write(
-                    f"| Mean \\|PBRS\\| / \\|Base\\| Ratio | {pbrs_to_base_ratio:.4f} | Shaping magnitude vs base reward |\n"
-                )
-                f.write("\n")
-
-            # PBRS invariance check
-            total_shaping = df["reward_shaping"].sum()
-            entry_add_total = df.get("reward_entry_additive", pd.Series([0])).sum()
-            exit_add_total = df.get("reward_exit_additive", pd.Series([0])).sum()
-
-            # Get configuration for proper invariance assessment
-            if classification_metadata_available:
-                exit_potential_mode: str | None = (
-                    raw_exit_potential_mode
-                    if isinstance(raw_exit_potential_mode, str)
-                    else repr(raw_exit_potential_mode)
-                )
-                entry_additive_enabled_raw: bool | None = _get_bool_param(
-                    reward_params, "entry_additive_enabled", False
-                )
-                exit_additive_enabled_raw: bool | None = _get_bool_param(
-                    reward_params, "exit_additive_enabled", False
-                )
-                if classification_metadata_valid:
-                    (
-                        entry_additive_effective,
-                        exit_additive_effective,
-                        additives_suppressed,
-                    ) = _resolve_additive_enablement(
-                        exit_potential_mode,
-                        entry_additive_enabled_raw,
-                        exit_additive_enabled_raw,
-                    )
-                else:
-                    entry_additive_effective = False
-                    exit_additive_effective = False
-                    additives_suppressed = False
-            else:
-                exit_potential_mode = None
-                entry_additive_enabled_raw = None
-                exit_additive_enabled_raw = None
-                entry_additive_effective = False
-                exit_additive_effective = False
-                additives_suppressed = False
-
-            evidence = (
-                verify_pbrs_trajectory(df, _get_potential_gamma(reward_params))
-                if classification_metadata_available
-                else {
-                    "verified": False,
-                    "reason": "Trajectory verification skipped without reward configuration evidence",
-                }
-            )
-            canonical_configuration = classification_metadata_valid and (
-                exit_potential_mode in ("canonical", "non_canonical")
-                and not (entry_additive_effective or exit_additive_effective)
-            )
-            observed_additive_issues = []
-            for column in ("reward_entry_additive", "reward_exit_additive"):
-                if column not in df.columns:
-                    observed_additive_issues.append(f"{column} is missing")
-                    continue
-                observed = pd.to_numeric(df[column], errors="coerce").to_numpy(dtype=float)
-                if not np.isfinite(observed).all():
-                    observed_additive_issues.append(f"{column} contains non-finite values")
-                elif not np.allclose(observed, 0.0, atol=PBRS_INVARIANCE_TOL, rtol=0):
-                    observed_additive_issues.append(f"{column} contains non-zero values")
-            canonical_observations = not observed_additive_issues
-
-            if not classification_metadata_available or not classification_metadata_valid:
-                invariance_status = "Not verified"
-            elif not canonical_configuration:
-                invariance_status = "Non-canonical: not verified"
-            elif evidence["verified"] and canonical_observations:
-                invariance_status = "Canonical: observed PBRS verified"
-            else:
-                invariance_status = "Not verified"
-
-            invariance_note = evidence["reason"] + ". Raw shaping sums do not certify invariance."
-            if not classification_metadata_available:
-                invariance_note += " Reward configuration evidence is missing or incomplete."
-            elif not classification_metadata_valid:
-                invariance_note += (
-                    " Reward configuration evidence is invalid: "
-                    f"invalid exit_potential_mode={raw_exit_potential_mode!r}."
-                )
-            elif not canonical_configuration:
-                reasons = []
-                if exit_potential_mode not in ("canonical", "non_canonical"):
-                    reasons.append(f"exit_potential_mode='{exit_potential_mode}'")
-                if entry_additive_effective or exit_additive_effective:
-                    additive_types = []
-                    if entry_additive_effective:
-                        additive_types.append("entry")
-                    if exit_additive_effective:
-                        additive_types.append("exit")
-                    reasons.append(f"additives={additive_types}")
-                invariance_note += f" Modified for flexibility: {', '.join(reasons)}"
-            elif observed_additive_issues:
-                invariance_note += (
-                    " Observed additive components invalid: "
-                    + "; ".join(observed_additive_issues)
-                    + "."
-                )
-            elif additives_suppressed:
-                invariance_note += " Additives are suppressed in canonical mode."
-            # Summarize PBRS invariance
-            f.write("**PBRS Invariance Summary:**\n\n")
-            f.write("| Field | Value |\n")
-            f.write("|-------|-------|\n")
-            f.write(f"| Invariance Status | {invariance_status} |\n")
-            f.write(f"| Analysis Note | {invariance_note} |\n")
-            f.write(
-                f"| Exit Potential Mode | {exit_potential_mode if exit_potential_mode is not None else 'unknown'} |\n"
-            )
-            f.write(
-                f"| Entry Additive Enabled | {bool(entry_additive_enabled_raw) if entry_additive_enabled_raw is not None else 'unknown'} |\n"
-            )
-            f.write(
-                f"| Exit Additive Enabled | {bool(exit_additive_enabled_raw) if exit_additive_enabled_raw is not None else 'unknown'} |\n"
-            )
-            f.write(
-                f"| Entry Additive Effective | {bool(entry_additive_effective) if classification_metadata_valid else 'unknown'} |\n"
-            )
-            f.write(
-                f"| Exit Additive Effective | {bool(exit_additive_effective) if classification_metadata_valid else 'unknown'} |\n"
-            )
-            f.write(f"| Σ Shaping Reward | {total_shaping:.6f} |\n")
-            f.write(f"| Abs Σ Shaping Reward | {abs(total_shaping):.6e} |\n")
-            f.write(f"| Σ Entry Additive | {entry_add_total:.6f} |\n")
-            f.write(f"| Σ Exit Additive | {exit_add_total:.6f} |\n\n")
-
-        else:
-            f.write("_PBRS components not present in this analysis._\n\n")
-
-        # Section 4: Feature Importance Analysis
-        f.write("---\n\n")
-        f.write("## 4. Feature Importance\n\n")
-        if skip_feature_analysis or len(df) < 4:
-            reason = []
-            if skip_feature_analysis:
-                reason.append("flag --skip_feature_analysis set")
-            if len(df) < 4:
-                reason.append("insufficient samples <4")
-            f.write("Feature Importance - (skipped)\n\n")
-            if skip_partial_dependence:
-                f.write(
-                    "_Note: --skip_partial_dependence is redundant when feature analysis is skipped._\n\n"
-                )
-        else:
-            if importance_df is None or analysis_stats is None:
-                f.write(
-                    "_Feature analysis unavailable (scikit-learn not installed); placeholder artifacts generated._\n\n"
-                )
-            else:
-                f.write(
-                    "Random Forest within-trajectory descriptive analysis, not independent generalization evidence.\n\n"
-                )
-                f.write("**Model:** Random Forest Regressor (400 trees)  \n")
-                f.write(f"**R² Score:** {analysis_stats['r2_score']:.4f}\n\n")
-
-                f.write("### 4.1 Top 10 Features by Importance\n\n")
-                top_imp = importance_df.head(10).copy().reset_index(drop=True)
-                # Render as markdown without index column
-                header = "| feature | importance_mean | importance_std |\n"
-                sep = "|---------|------------------|----------------|\n"
-                rows: list[str] = []
-                for _, r in top_imp.iterrows():
-                    rows.append(
-                        f"| {r['feature']} | {_fmt_val(r['importance_mean'], 6)} | {_fmt_val(r['importance_std'], 6)} |"
-                    )
-                f.write(header + sep + "\n".join(rows) + "\n\n")
-                f.write("**Exported Data:**\n")
-                f.write("- Full feature importance: `feature_importance.csv`\n")
-                if computed_partial_dependence:
-                    f.write("- Computed partial dependence curves: `partial_dependence_*.csv`\n\n")
-                elif skip_partial_dependence:
-                    f.write(
-                        "- Partial dependence: header-only placeholders (--skip_partial_dependence)\n\n"
-                    )
-                else:
-                    f.write("- Partial dependence: no computed curves available\n\n")
-
-        # Section 5: Statistical Analysis
-        if hypothesis_tests or bootstrap_ci or dist_diagnostics or distribution_shift:
-            f.write("---\n\n")
-            f.write("## 5. Statistical Analysis\n\n")
-            if not independent_observations:
-                f.write(
-                    "Descriptive trajectory analysis: inferential tests, p-values and confidence intervals are suppressed because independent observations were not declared.\n\n"
-                )
-
-            if hypothesis_tests:
-                f.write("### 5.1 Hypothesis Tests\n\n")
-                for name, result in hypothesis_tests.items():
-                    f.write(f"#### {name.replace('_', ' ').title()}\n\n")
-                    if not result["applicable"]:
-                        f.write(
-                            "N/A (undefined test statistic); excluded from the correction family.\n\n"
-                        )
-                        continue
-                    f.write("| Metric | Value |\n|--------|-------|\n")
-                    for key, value in result.items():
-                        f.write(f"| {key} | {_fmt_val(value)} |\n")
-                    f.write("\n")
-
-            # Bootstrap CI
-            if bootstrap_ci:
-                f.write("### 5.2 Confidence Intervals\n\n")
-                f.write(
-                    f"Bootstrap confidence intervals (95%, {bootstrap_resamples:,} resamples) for key metrics:\n\n"
-                )
-                f.write("| Metric | Mean | 95% CI Lower | 95% CI Upper | Width |\n")
-                f.write("|--------|------|--------------|--------------|-------|\n")
-                for metric, (mean, ci_low, ci_high) in bootstrap_ci.items():
-                    width = ci_high - ci_low
-                    f.write(
-                        f"| {metric} | {mean:.6f} | {ci_low:.6f} | {ci_high:.6f} | {width:.6f} |\n"
-                    )
-                f.write("\n")
-
-            # Distribution diagnostics
-            if dist_diagnostics:
-                f.write("### 5.3 Distribution Diagnostics\n\n")
-                f.write(
-                    "Moments and descriptive Q-Q fit; normality tests require independent observations.\n\n"
-                )
-                for col in ["reward", "pnl", "trade_duration", "idle_duration"]:
-                    if f"{col}_mean" in dist_diagnostics:
-                        f.write(f"#### {col.replace('_', ' ').title()}\n\n")
-                        f.write("| Metric | Value |\n")
-                        f.write("|--------|-------|\n")
-                        f.write(f"| Mean | {dist_diagnostics[f'{col}_mean']:.4f} |\n")
-                        f.write(f"| Std Dev | {dist_diagnostics[f'{col}_std']:.4f} |\n")
-                        for label, suffix in (("Skewness", "skewness"), ("Kurtosis", "kurtosis")):
-                            value = dist_diagnostics[f"{col}_{suffix}"]
-                            rendered = (
-                                "N/A (constant distribution)" if value is None else f"{value:.4f}"
-                            )
-                            f.write(f"| {label} | {rendered} |\n")
-                        if dist_diagnostics.get(f"{col}_constant", False):
-                            f.write("| Normality Tests | N/A (constant distribution) |\n")
-                            f.write("| Q-Q Plot R² | N/A (constant distribution) |\n")
-                        if f"{col}_shapiro_pval" in dist_diagnostics:
-                            is_normal = (
-                                "✅ Yes"
-                                if dist_diagnostics[f"{col}_is_normal_shapiro"]
-                                else "❌ No"
-                            )
-                            f.write(
-                                f"| Normal? (Shapiro-Wilk) | {is_normal} (p={dist_diagnostics[f'{col}_shapiro_pval']:.4e}) |\n"
-                            )
-                        # Anderson-Darling diagnostics
-                        if f"{col}_anderson_stat" in dist_diagnostics:
-                            f.write(
-                                f"| Anderson-Darling stat | {dist_diagnostics[f'{col}_anderson_stat']:.4f} |\n"
-                            )
-                            f.write(
-                                f"| Anderson 5% critical | {dist_diagnostics[f'{col}_anderson_critical_5pct']:.4f} |\n"
-                            )
-                            is_normal_anderson = (
-                                "✅ Yes"
-                                if dist_diagnostics.get(f"{col}_is_normal_anderson", False)
-                                else "❌ No"
-                            )
-                            f.write(f"| Normal? (Anderson-Darling) | {is_normal_anderson} |\n")
-                        if f"{col}_qq_r_squared" in dist_diagnostics:
-                            f.write(
-                                f"| Q-Q Plot R² | {dist_diagnostics[f'{col}_qq_r_squared']:.4f} |\n"
-                            )
-                        f.write("\n")
-
-            # Distribution shift (if real data provided)
-            if distribution_shift:
-                f.write("### 5.4 Distribution Shift Analysis\n\n")
-                f.write("Comparison between synthetic and real data distributions:\n\n")
-                f.write("| Feature | KL Div | JS Dist | Wasserstein | KS Stat | KS p-value |\n")
-                f.write("|---------|--------|---------|-------------|---------|------------|\n")
-
-                for feature in _DISTRIBUTION_SHIFT_FEATURES:
-                    kl = distribution_shift.get(f"{feature}_kl_divergence", np.nan)
-                    js = distribution_shift.get(f"{feature}_js_distance", np.nan)
-                    ws = distribution_shift.get(f"{feature}_wasserstein", np.nan)
-                    ks_stat = distribution_shift.get(f"{feature}_ks_statistic", np.nan)
-                    ks_p = distribution_shift.get(f"{feature}_ks_pvalue")
-                    ks_p_text = "N/A" if ks_p is None else f"{ks_p:.4g}"
-
-                    f.write(
-                        f"| {feature} | {kl:.4f} | {js:.4f} | {ws:.4f} | {ks_stat:.4f} | {ks_p_text} |\n"
-                    )
-                f.write("\n")
-                f.write("**Interpretation Guide:**\n\n")
-                f.write("| Metric | Threshold | Meaning |\n")
-                f.write("|--------|-----------|--------|\n")
-                f.write("| KL Divergence | < 0.3 | ✅ Yes: Good representativeness |\n")
-                f.write("| JS Distance | < 0.2 | ✅ Yes: Similar distributions |\n")
-                if independent_observations:
-                    f.write(
-                        "| KS p-value | > 0.05 | Does not reject equality; not proof of equivalence |\n\n"
-                    )
-            else:
-                # Placeholder keeps numbering stable and explicit
-                f.write("### 5.4 Distribution Shift Analysis\n\n")
-                f.write(f"_Not performed ({distribution_shift_unavailable})._\n\n")
-
-        # Footer
-        f.write("---\n\n")
-        f.write("## Summary\n\n")
-        f.write("This comprehensive report includes:\n\n")
-        f.write(
-            "1. **Global Statistics** - Overall reward distributions and component activation\n"
-        )
-        f.write("2. **Sample Representativity** - Coverage of critical market scenarios\n")
-        f.write(
-            "3. **Component Analysis** - Relationships between rewards and conditions (including PBRS)\n"
-        )
-        if skip_feature_analysis or len(df) < 4:
-            f.write(
-                "4. **Feature Importance** - (skipped) Machine learning analysis of key drivers\n"
-            )
-        else:
-            f.write("4. **Feature Importance** - Machine learning analysis of key drivers\n")
-        f.write(
-            "5. **Statistical Analysis** - "
-            + (
-                "Independent-observation tests and confidence intervals\n"
-                if independent_observations
-                else "Descriptive diagnostics only; inference suppressed\n"
-            )
-        )
-        if distribution_shift:
-            f.write("6. **Distribution Shift** - Comparison with real trading data\n")
-        else:
-            f.write(
-                f"6. **Distribution Shift** - Not performed ({distribution_shift_unavailable})\n"
-            )
-        if invariance_status is not None:
-            f.write("7. **PBRS Invariance** - " + invariance_status + "\n")
-        f.write("\n")
-        f.write("**Generated Files:**\n")
-        if not skip_feature_analysis and len(df) >= 4:
-            if importance_df is None or importance_df.empty:
-                f.write(
-                    "- `feature_importance.csv` - Header-only placeholder; feature analysis unavailable\n"
-                )
-            elif (
-                analysis_stats is not None
-                and analysis_stats["model_fitted"]
-                and np.isfinite(importance_df["importance_mean"]).all()
-                and np.isfinite(importance_df["importance_std"]).all()
-            ):
-                f.write("- `feature_importance.csv` - Complete feature importance rankings\n")
-            else:
-                f.write(
-                    "- `feature_importance.csv` - Importance estimates unavailable; feature rows retained\n"
-                )
-        if partial_dependence_placeholders:
-            f.write("- `partial_dependence_*.csv` - Header-only placeholders; no computed curves\n")
-        elif computed_partial_dependence:
-            f.write("- `partial_dependence_*.csv` - Computed curves for available features\n")
+        _write_report_footer(f, ctx)
 
 
 def main() -> None:
@@ -5245,11 +5698,13 @@ def main() -> None:
         risk_reward_ratio=risk_reward_ratio,
         seed=args.seed,
         real_df=real_df,
-        strict_diagnostics=bool(getattr(args, "strict_diagnostics", False)),
-        skip_partial_dependence=bool(getattr(args, "skip_partial_dependence", False)),
-        skip_feature_analysis=bool(getattr(args, "skip_feature_analysis", False)),
-        rf_n_jobs=int(getattr(args, "rf_n_jobs", -1)),
-        perm_n_jobs=int(getattr(args, "perm_n_jobs", -1)),
+        options=_StatisticalReportOptions(
+            strict_diagnostics=bool(getattr(args, "strict_diagnostics", False)),
+            skip_partial_dependence=bool(getattr(args, "skip_partial_dependence", False)),
+            skip_feature_analysis=bool(getattr(args, "skip_feature_analysis", False)),
+            rf_n_jobs=int(getattr(args, "rf_n_jobs", -1)),
+            perm_n_jobs=int(getattr(args, "perm_n_jobs", -1)),
+        ),
     )
     print(f"CLI: Statistical analysis saved to {args.out_dir / 'statistical_analysis.md'}")
     # Generate manifest summarizing key metrics

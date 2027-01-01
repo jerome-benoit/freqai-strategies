@@ -25,6 +25,7 @@ from reward_space_analysis import (
     _get_int_param,
     _get_str_param,
     _sample_action,
+    _StatisticalReportOptions,
     build_argument_parser,
     get_max_idle_duration_candles,
     parse_overrides,
@@ -114,7 +115,7 @@ class TestAPIAndHelpers(RewardSpaceTestBase):
             PARAMS.PROFIT_AIM,
             PARAMS.RISK_REWARD_RATIO,
             42,
-            skip_feature_analysis=True,
+            options=_StatisticalReportOptions(skip_feature_analysis=True),
         )
         report = (self.output_path / "statistical_analysis.md").read_text()
         configuration = {
@@ -430,7 +431,7 @@ class TestAPIAndHelpers(RewardSpaceTestBase):
         self.assertEqual(_get_float_param(params, "test_float", 0.0), 1.5)
         self.assertEqual(_get_float_param(params, "test_int", 0.0), 2.0)
         val_str = _get_float_param(params, "test_str", 0.0)
-        self.assertTrue(isinstance(val_str, float))
+        self.assertIsInstance(val_str, float)
         self.assertTrue(math.isnan(val_str))
         self.assertEqual(_get_float_param(params, "missing", 3.14), 3.14)
 

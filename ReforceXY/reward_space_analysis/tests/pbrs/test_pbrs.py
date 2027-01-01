@@ -22,6 +22,7 @@ from reward_space_analysis import (
     _compute_hold_potential,
     _compute_unrealized_pnl_estimate,
     _get_potential_gamma,
+    _StatisticalReportOptions,
     apply_potential_shaping,
     simulate_samples,
     validate_reward_parameters,
@@ -259,7 +260,7 @@ class TestSimulationParity(RewardSpaceTestBase):
             ).all()
         )
         stretched = df["idle_duration"] / params["max_idle_duration_candles"]
-        self.assertTrue((df["idle_ratio"] - stretched).abs().max() < TOLERANCE.IDENTITY_STRICT)
+        self.assertLess((df["idle_ratio"] - stretched).abs().max(), TOLERANCE.IDENTITY_STRICT)
         self.assertTrue((df["idle_ratio"] > 1.0).any())
 
     def test_simulate_durations_match_runtime_step(self):
@@ -787,9 +788,11 @@ class TestSimulationParity(RewardSpaceTestBase):
             profit_aim=PARAMS.PROFIT_AIM,
             risk_reward_ratio=PARAMS.RISK_REWARD_RATIO,
             seed=SEEDS.BASE,
-            skip_feature_analysis=True,
-            skip_partial_dependence=True,
-            bootstrap_resamples=SCENARIOS.BOOTSTRAP_MINIMAL_ITERATIONS,
+            options=_StatisticalReportOptions(
+                skip_feature_analysis=True,
+                skip_partial_dependence=True,
+                bootstrap_resamples=SCENARIOS.BOOTSTRAP_MINIMAL_ITERATIONS,
+            ),
         )
         content = (out_dir / "statistical_analysis.md").read_text(encoding="utf-8")
         self.assertIn("| Invariance Status | Not verified |", content)
@@ -823,9 +826,11 @@ class TestSimulationParity(RewardSpaceTestBase):
             profit_aim=PARAMS.PROFIT_AIM,
             risk_reward_ratio=PARAMS.RISK_REWARD_RATIO,
             seed=SEEDS.BASE,
-            skip_feature_analysis=True,
-            skip_partial_dependence=True,
-            bootstrap_resamples=SCENARIOS.BOOTSTRAP_MINIMAL_ITERATIONS,
+            options=_StatisticalReportOptions(
+                skip_feature_analysis=True,
+                skip_partial_dependence=True,
+                bootstrap_resamples=SCENARIOS.BOOTSTRAP_MINIMAL_ITERATIONS,
+            ),
         )
         content = (out_dir / "statistical_analysis.md").read_text(encoding="utf-8")
         self.assertIn("| Invariance Status | Not verified |", content)
@@ -861,9 +866,11 @@ class TestSimulationParity(RewardSpaceTestBase):
             profit_aim=PARAMS.PROFIT_AIM,
             risk_reward_ratio=PARAMS.RISK_REWARD_RATIO,
             seed=SEEDS.BASE,
-            skip_feature_analysis=True,
-            skip_partial_dependence=True,
-            bootstrap_resamples=SCENARIOS.SAMPLE_SIZE_SMALL,
+            options=_StatisticalReportOptions(
+                skip_feature_analysis=True,
+                skip_partial_dependence=True,
+                bootstrap_resamples=SCENARIOS.SAMPLE_SIZE_SMALL,
+            ),
         )
         content = (out_dir / "statistical_analysis.md").read_text(encoding="utf-8")
         self.assertRegex(content, r"\| Invariance Status \| [^\n]*Non-canonical")
@@ -2147,9 +2154,11 @@ class TestPBRS(RewardSpaceTestBase):
             profit_aim=PARAMS.PROFIT_AIM,
             risk_reward_ratio=PARAMS.RISK_REWARD_RATIO,
             seed=SEEDS.BASE,
-            skip_feature_analysis=True,
-            skip_partial_dependence=True,
-            bootstrap_resamples=SCENARIOS.BOOTSTRAP_MINIMAL_ITERATIONS,
+            options=_StatisticalReportOptions(
+                skip_feature_analysis=True,
+                skip_partial_dependence=True,
+                bootstrap_resamples=SCENARIOS.BOOTSTRAP_MINIMAL_ITERATIONS,
+            ),
         )
         report_path = out_dir / "statistical_analysis.md"
         self.assertTrue(report_path.exists(), "Report file missing for canonical near-zero test")
@@ -2213,9 +2222,11 @@ class TestPBRS(RewardSpaceTestBase):
             profit_aim=PARAMS.PROFIT_AIM,
             risk_reward_ratio=PARAMS.RISK_REWARD_RATIO,
             seed=SEEDS.BASE,
-            skip_feature_analysis=True,
-            skip_partial_dependence=True,
-            bootstrap_resamples=SCENARIOS.BOOTSTRAP_MINIMAL_ITERATIONS,
+            options=_StatisticalReportOptions(
+                skip_feature_analysis=True,
+                skip_partial_dependence=True,
+                bootstrap_resamples=SCENARIOS.BOOTSTRAP_MINIMAL_ITERATIONS,
+            ),
         )
         report_path = out_dir / "statistical_analysis.md"
         self.assertTrue(report_path.exists(), "Report file missing for canonical additives test")
@@ -2276,9 +2287,11 @@ class TestPBRS(RewardSpaceTestBase):
             profit_aim=PARAMS.PROFIT_AIM,
             risk_reward_ratio=PARAMS.RISK_REWARD_RATIO,
             seed=SEEDS.SMOKE_TEST,
-            skip_feature_analysis=True,
-            skip_partial_dependence=True,
-            bootstrap_resamples=SCENARIOS.BOOTSTRAP_MINIMAL_ITERATIONS,
+            options=_StatisticalReportOptions(
+                skip_feature_analysis=True,
+                skip_partial_dependence=True,
+                bootstrap_resamples=SCENARIOS.BOOTSTRAP_MINIMAL_ITERATIONS,
+            ),
         )
         content = (out_dir / "statistical_analysis.md").read_text(encoding="utf-8")
         assert_pbrs_invariance_report_classification(
@@ -2336,9 +2349,11 @@ class TestPBRS(RewardSpaceTestBase):
             profit_aim=PARAMS.PROFIT_AIM,
             risk_reward_ratio=PARAMS.RISK_REWARD_RATIO,
             seed=SEEDS.SMOKE_TEST,
-            skip_feature_analysis=True,
-            skip_partial_dependence=True,
-            bootstrap_resamples=SCENARIOS.BOOTSTRAP_MINIMAL_ITERATIONS,
+            options=_StatisticalReportOptions(
+                skip_feature_analysis=True,
+                skip_partial_dependence=True,
+                bootstrap_resamples=SCENARIOS.BOOTSTRAP_MINIMAL_ITERATIONS,
+            ),
         )
         content = (out_dir / "statistical_analysis.md").read_text(encoding="utf-8")
         assert_pbrs_invariance_report_classification(
@@ -2395,9 +2410,11 @@ class TestPBRS(RewardSpaceTestBase):
             profit_aim=PARAMS.PROFIT_AIM,
             risk_reward_ratio=PARAMS.RISK_REWARD_RATIO,
             seed=SEEDS.BASE,
-            skip_feature_analysis=True,
-            skip_partial_dependence=True,
-            bootstrap_resamples=SCENARIOS.BOOTSTRAP_MINIMAL_ITERATIONS,
+            options=_StatisticalReportOptions(
+                skip_feature_analysis=True,
+                skip_partial_dependence=True,
+                bootstrap_resamples=SCENARIOS.BOOTSTRAP_MINIMAL_ITERATIONS,
+            ),
         )
         report_path = out_dir / "statistical_analysis.md"
         self.assertTrue(report_path.exists(), "Report file missing for canonical warning test")
@@ -2453,9 +2470,11 @@ class TestPBRS(RewardSpaceTestBase):
             profit_aim=PARAMS.PROFIT_AIM,
             risk_reward_ratio=PARAMS.RISK_REWARD_RATIO,
             seed=SEEDS.BASE,
-            skip_feature_analysis=True,
-            skip_partial_dependence=True,
-            bootstrap_resamples=SCENARIOS.BOOTSTRAP_MINIMAL_ITERATIONS,
+            options=_StatisticalReportOptions(
+                skip_feature_analysis=True,
+                skip_partial_dependence=True,
+                bootstrap_resamples=SCENARIOS.BOOTSTRAP_MINIMAL_ITERATIONS,
+            ),
         )
         report_path = out_dir / "statistical_analysis.md"
         self.assertTrue(
@@ -2512,9 +2531,11 @@ class TestPBRS(RewardSpaceTestBase):
             profit_aim=PARAMS.PROFIT_AIM,
             risk_reward_ratio=PARAMS.RISK_REWARD_RATIO,
             seed=SEEDS.BASE,
-            skip_feature_analysis=True,
-            skip_partial_dependence=True,
-            bootstrap_resamples=SCENARIOS.BOOTSTRAP_MINIMAL_ITERATIONS,
+            options=_StatisticalReportOptions(
+                skip_feature_analysis=True,
+                skip_partial_dependence=True,
+                bootstrap_resamples=SCENARIOS.BOOTSTRAP_MINIMAL_ITERATIONS,
+            ),
         )
         report_path = out_dir / "statistical_analysis.md"
         self.assertTrue(
@@ -2526,73 +2547,72 @@ class TestPBRS(RewardSpaceTestBase):
         )
         self.assertIn("| Exit Potential Mode | retain_previous |", content)
 
-    # Owns invariant: pbrs-absence-shift-placeholder-118
-    def test_pbrs_absence_and_distribution_shift_placeholder(self):
-        """Report generation without PBRS columns triggers absence + shift placeholder."""
 
-        n = 90
-        rng = np.random.default_rng(SEEDS.CANONICAL_SWEEP)
-        df = pd.DataFrame(
-            {
-                "reward": rng.normal(0.05, 0.02, n),
-                "reward_idle": np.concatenate(
-                    [
-                        rng.normal(-0.01, 0.003, n // 2),
-                        np.zeros(n - n // 2),
-                    ]
-                ),
-                "reward_hold": rng.normal(0.0, 0.01, n),
-                "reward_exit": rng.normal(0.04, 0.015, n),
-                "pnl": rng.normal(0.0, 0.05, n),
-                "trade_duration": rng.uniform(5, 25, n),
-                "idle_duration": rng.uniform(1, 20, n),
-                "position": rng.choice([0.0, 0.5, 1.0], n),
-                "action": rng.integers(0, 3, n),
-                "reward_invalid": np.zeros(n),
-                "duration_ratio": rng.uniform(0.2, 1.0, n),
-                "idle_ratio": rng.uniform(0.0, 0.8, n),
-            }
+# Owns invariant: pbrs-absence-shift-placeholder-118
+def test_pbrs_absence_and_distribution_shift_placeholder(tmp_path, monkeypatch):
+    """Report generation without PBRS columns triggers absence + shift placeholder."""
+
+    n = 90
+    rng = np.random.default_rng(SEEDS.CANONICAL_SWEEP)
+    df = pd.DataFrame(
+        {
+            "reward": rng.normal(0.05, 0.02, n),
+            "reward_idle": np.concatenate(
+                [
+                    rng.normal(-0.01, 0.003, n // 2),
+                    np.zeros(n - n // 2),
+                ]
+            ),
+            "reward_hold": rng.normal(0.0, 0.01, n),
+            "reward_exit": rng.normal(0.04, 0.015, n),
+            "pnl": rng.normal(0.0, 0.05, n),
+            "trade_duration": rng.uniform(5, 25, n),
+            "idle_duration": rng.uniform(1, 20, n),
+            "position": rng.choice([0.0, 0.5, 1.0], n),
+            "action": rng.integers(0, 3, n),
+            "reward_invalid": np.zeros(n),
+            "duration_ratio": rng.uniform(0.2, 1.0, n),
+            "idle_ratio": rng.uniform(0.0, 0.8, n),
+        }
+    )
+    out_dir = tmp_path / "pbrs_absence_and_shift_placeholder"
+
+    def _minimal_summary_stats(_df):
+        comp_share = pd.Series([], dtype=float)
+        action_summary = pd.DataFrame(
+            columns=pd.Index(["count", "mean", "std", "min", "max"]),
+            index=pd.Index([], name="action"),
         )
-        out_dir = self.output_path / "pbrs_absence_and_shift_placeholder"
-        original_compute_summary_stats = reward_space_analysis._compute_summary_stats
+        component_bounds = pd.DataFrame(
+            columns=pd.Index(["component_min", "component_mean", "component_max"]),
+            index=pd.Index([], name="component"),
+        )
+        global_stats = pd.Series([], dtype=float)
+        return {
+            "global_stats": global_stats,
+            "action_summary": action_summary,
+            "component_share": comp_share,
+            "component_bounds": component_bounds,
+        }
 
-        def _minimal_summary_stats(_df):
-            comp_share = pd.Series([], dtype=float)
-            action_summary = pd.DataFrame(
-                columns=pd.Index(["count", "mean", "std", "min", "max"]),
-                index=pd.Index([], name="action"),
-            )
-            component_bounds = pd.DataFrame(
-                columns=pd.Index(["component_min", "component_mean", "component_max"]),
-                index=pd.Index([], name="component"),
-            )
-            global_stats = pd.Series([], dtype=float)
-            return {
-                "global_stats": global_stats,
-                "action_summary": action_summary,
-                "component_share": comp_share,
-                "component_bounds": component_bounds,
-            }
-
-        reward_space_analysis._compute_summary_stats = _minimal_summary_stats
-        try:
-            write_complete_statistical_analysis(
-                df,
-                output_dir=out_dir,
-                profit_aim=PARAMS.PROFIT_AIM,
-                risk_reward_ratio=PARAMS.RISK_REWARD_RATIO,
-                seed=SEEDS.BASE,
-                skip_feature_analysis=True,
-                skip_partial_dependence=True,
-                bootstrap_resamples=SCENARIOS.BOOTSTRAP_MINIMAL_ITERATIONS // 2,
-            )
-        finally:
-            reward_space_analysis._compute_summary_stats = original_compute_summary_stats
-        report_path = out_dir / "statistical_analysis.md"
-        self.assertTrue(report_path.exists(), "Report file missing for PBRS absence test")
-        content = report_path.read_text(encoding="utf-8")
-        self.assertIn("_PBRS components not present in this analysis._", content)
-        self.assertIn("_Not performed (no real episodes provided)._", content)
+    monkeypatch.setattr(reward_space_analysis, "_compute_summary_stats", _minimal_summary_stats)
+    write_complete_statistical_analysis(
+        df,
+        output_dir=out_dir,
+        profit_aim=PARAMS.PROFIT_AIM,
+        risk_reward_ratio=PARAMS.RISK_REWARD_RATIO,
+        seed=SEEDS.BASE,
+        options=_StatisticalReportOptions(
+            skip_feature_analysis=True,
+            skip_partial_dependence=True,
+            bootstrap_resamples=SCENARIOS.BOOTSTRAP_MINIMAL_ITERATIONS // 2,
+        ),
+    )
+    report_path = out_dir / "statistical_analysis.md"
+    assert report_path.exists(), "Report file missing for PBRS absence test"
+    content = report_path.read_text(encoding="utf-8")
+    assert "_PBRS components not present in this analysis._" in content
+    assert "_Not performed (no real episodes provided)._" in content
 
 
 if __name__ == "__main__":
