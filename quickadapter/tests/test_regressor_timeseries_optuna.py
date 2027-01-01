@@ -135,8 +135,10 @@ class TestTimeseriesSplitEdges(QaTestCase):
     def test_reverse_order_swaps_train_and_test(self):
         reverse, _reverse_logs = self.run_split(split_model(reverse=True, gap=0))
         baseline, _baseline_logs = self.run_split(split_model(gap=0))
-        self.assertEqual(len(reverse["slot0"]), len(baseline["slot3"]))
-        self.assertEqual(len(reverse["slot3"]), len(baseline["slot0"]))
+        pd.testing.assert_frame_equal(reverse["slot0"], baseline["slot1"])
+        pd.testing.assert_frame_equal(reverse["slot1"], baseline["slot0"])
+        pd.testing.assert_series_equal(reverse["slot2"], baseline["slot3"])
+        pd.testing.assert_series_equal(reverse["slot3"], baseline["slot2"])
 
     def test_fraction_test_size_matches_row_count(self):
         result, _logs = self.run_split(split_model(test_size=0.25, gap=0))
@@ -395,8 +397,9 @@ class TestOptunaOptimiseEdges(unittest.TestCase):
         self.assertTrue(any("completed" in record["msg"] for record in logs.records))
 
     def test_multi_objective_persists_best_results(self):
-        study_out, logs, model = self.optimise(single=False, study=self.FakeStudy())
-        self.assertIsNotNone(study_out)
+        study = self.FakeStudy()
+        study_out, logs, model = self.optimise(single=False, study=study)
+        self.assertIs(study_out, study)
         model.set_optuna_values.assert_called_once_with("BTC/USDT", "hp", (1.0, 2.0))
         model.set_optuna_params.assert_called_once_with("BTC/USDT", "hp", {"x": 1, "y": 2})
         self.assertTrue(any("completed" in record["msg"] for record in logs.records))
@@ -447,17 +450,17 @@ class TestOptunaOptimiseEdges(unittest.TestCase):
         )
 
     def test_live_save_happens_when_selection_matches(self):
-        study_out, _logs, model = self.optimise(
-            study=self.FakeStudy(), live=True, namespace="label"
-        )
-        self.assertIsNotNone(study_out)
+        study = self.FakeStudy()
+        study_out, _logs, model = self.optimise(study=study, live=True, namespace="label")
+        self.assertIs(study_out, study)
         model.optuna_save_best_params.assert_called_once()
 
     def test_live_save_is_skipped_when_selection_is_incompatible(self):
+        study = self.FakeStudy()
         study_out, logs, model = self.optimise(
-            study=self.FakeStudy(), live=True, selection_metadata="stale", namespace="label"
+            study=study, live=True, selection_metadata="stale", namespace="label"
         )
-        self.assertIsNotNone(study_out)
+        self.assertIs(study_out, study)
         model.optuna_save_best_params.assert_not_called()
         self.assertTrue(any("not persisted" in record["msg"] for record in logs.records))
 

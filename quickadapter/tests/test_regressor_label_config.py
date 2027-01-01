@@ -1140,8 +1140,14 @@ class TestModelConfigurationLogContract(QaTestCase):
         messages = [
             message for _, message in QuickAdapterRegressorV3._thresholding_prediction_lines(base)
         ]
-        self.assertFalse(any("soft_extremum_alpha" in message for message in messages))
-        self.assertFalse(any("keep_fraction" in message for message in messages))
+        self.assertEqual(
+            messages,
+            [
+                "    selection_method: partition",
+                "    threshold_method: median",
+                "    outlier_quantile: 0.95",
+            ],
+        )
 
     def test_label_parameter_lines_emit_warnings_in_pair_order(self):
         with temporary_directory() as temp:

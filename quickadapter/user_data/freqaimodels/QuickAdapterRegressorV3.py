@@ -1870,11 +1870,13 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
 
         # Resolve the label config only once the activation lines are on record.
         optuna = self._resolve_optuna_summary(optuna)
-        QuickAdapterRegressorV3._log_label_method_config(optuna["label_config"])
-
-        # Detail lines are logged only when HPO is effectively active; validation
-        # of the configured label schema above stays unconditional.
-        detail_lines = self._optuna_label_detail_log_lines(optuna) if self._optuna_hyperopt else []
+        # Label method details are logged only when HPO is active; resolving and
+        # validating the configured schema above stays unconditional.
+        if self._optuna_hyperopt:
+            QuickAdapterRegressorV3._log_label_method_config(optuna["label_config"])
+            detail_lines = self._optuna_label_detail_log_lines(optuna)
+        else:
+            detail_lines = []
         for helper in (
             lambda: detail_lines,
             self._label_pipeline_log_lines,
@@ -2067,26 +2069,23 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         }
 
     def _optuna_label_detail_log_lines(self, context: dict[str, Any]) -> list[tuple[int, str]]:
-        """Build label weight and label p-order lines after the method config."""
+        """Build label detail lines; the caller invokes this only when HPO is active."""
         lines: list[tuple[int, str]] = []
         label_config = context["label_config"]
         formatted_label_weights = context["formatted_label_weights"]
         label_p_order = context["label_p_order"]
-        if self._optuna_hyperopt:
-            if formatted_label_weights is not None:
-                lines.append(
-                    (logging.INFO, f"  label_weights: [{', '.join(formatted_label_weights)}]")
+        if formatted_label_weights is not None:
+            lines.append((logging.INFO, f"  label_weights: [{', '.join(formatted_label_weights)}]"))
+        else:
+            lines.append(
+                (
+                    logging.INFO,
+                    "  label_weights: [1.0, ...] * n_objectives, l1 normalized (default)",
                 )
-            else:
-                lines.append(
-                    (
-                        logging.INFO,
-                        "  label_weights: [1.0, ...] * n_objectives, l1 normalized (default)",
-                    )
-                )
+            )
         if label_p_order is not None:
             lines.append((logging.INFO, f"  label_p_order: {format_number(label_p_order)}"))
-        elif self._optuna_hyperopt:
+        else:
             distance_metric = label_config["distance_metric"]
             if distance_metric in {
                 QuickAdapterRegressorV3._METRIC_MINKOWSKI,
@@ -2630,7 +2629,9 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         ) -> pd.DataFrame:
             result = append(predictions, status, backtest)
             produced = current.__dict__.get("_quickadapter_prediction_produced")
-            return self._backtest_appended_result(result, backtest, produced, pair)
+            return QuickAdapterRegressorV3._backtest_appended_result(
+                result, backtest, produced, pair
+            )
 
         @wraps(fill)
         def filled(current: FreqaiDataKitchen, frame: pd.DataFrame) -> None:
@@ -2762,8 +2763,9 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             and np.array_equal(actual.to_numpy(), expected.to_numpy())
         )
 
+    @staticmethod
     def _backtest_appended_result(
-        self, result: pd.DataFrame, backtest: pd.DataFrame, produced: Any, pair: str
+        result: pd.DataFrame, backtest: pd.DataFrame, produced: Any, pair: str
     ) -> pd.DataFrame:
         """Attach provenance and diagnostics to appended backtest predictions."""
         if produced is None:
@@ -3602,16 +3604,18 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         validation_features: Any,
         row_positions: pd.Series,
         known_at_lookahead: pd.Series[Any] | None,
-        label_horizon_candles: int,
+        label_horizon_candles: int | Callable[[], int],
     ) -> Any:
         """Inner-train rows whose information is available at the holdout start."""
         first_validation_position = int(row_positions.loc[validation_features.index].min())
         train_positions = row_positions.loc[train_features.index]
         if known_at_lookahead is None:
-            return (
-                train_positions.to_numpy(dtype=np.int64)
-                < first_validation_position - label_horizon_candles
+            horizon = (
+                label_horizon_candles()
+                if callable(label_horizon_candles)
+                else label_horizon_candles
             )
+            return train_positions.to_numpy(dtype=np.int64) < first_validation_position - horizon
         return known_at_lookahead.loc[train_features.index].to_numpy(dtype=np.int64) < (
             first_validation_position - train_positions.to_numpy(dtype=np.int64)
         )
@@ -3696,12 +3700,13 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             known_at_lookahead = QuickAdapterRegressorV3._known_at_lookahead(
                 data_dictionary["train_features"], unfiltered_df
             )
+            # Resolve the horizon lazily: per-row lookahead makes it unnecessary.
             keep_mask = QuickAdapterRegressorV3._causal_validation_keep_mask(
                 train_features,
                 validation_features,
                 row_positions,
                 known_at_lookahead,
-                self._label_horizon_candles(pair),
+                lambda: self._label_horizon_candles(pair),
             )
             train_features = train_features.loc[keep_mask]
             train_labels = train_labels.loc[keep_mask]
@@ -4631,7 +4636,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                     QuickAdapterRegressorV3._DI_CUTOFF_DEFAULT,
                 )
 
-        self._live_label_moments(dk, pair, pred_df, warmed_up)
+        QuickAdapterRegressorV3._live_label_moments(dk, pair, pred_df, warmed_up)
 
         label_params = self.get_optuna_params(pair, _OPTUNA_NAMESPACES.label)
         dk.data["extra_returns_per_train"]["label_period_candles"] = label_params.get(
@@ -4753,8 +4758,8 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             sample_std if np.isfinite(sample_std) else 0.0,
         )
 
+    @staticmethod
     def _live_label_moments(
-        self,
         dk: FreqaiDataKitchen,
         pair: str,
         pred_df: pd.DataFrame,
@@ -5961,6 +5966,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                         "falling back to uniform weights",
                         objective_indices.tolist(),
                         label_weights_array.tolist(),
+                        stacklevel=2,
                     )
                     label_weights = None
                 else:
@@ -6593,14 +6599,13 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
     def _optuna_study_setup(
         storage: Any,
         mismatch_preserved: bool,
-        exception_message: str | None,
         warning_message: str | None,
     ) -> dict[str, Any]:
         """Bundle the study preparation outcome for the calling log statements."""
         return {
             "storage": storage,
             "mismatch_preserved": mismatch_preserved,
-            "exception_message": exception_message,
+            "exception_message": None,
             "warning_message": warning_message,
             "exc_info": None,
         }
@@ -6640,10 +6645,10 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         # cutoff's in-memory best, which stays causal as it predates the current cutoff.
         if continuous:
             QuickAdapterRegressorV3.optuna_delete_study(pair, namespace, study_name, storage)
-            return QuickAdapterRegressorV3._optuna_study_setup(storage, False, None, None)
+            return QuickAdapterRegressorV3._optuna_study_setup(storage, False, None)
 
         if study_marker is None:
-            return QuickAdapterRegressorV3._optuna_study_setup(storage, False, None, None)
+            return QuickAdapterRegressorV3._optuna_study_setup(storage, False, None)
 
         try:
             existing_study = QuickAdapterRegressorV3.optuna_load_study(study_name, storage)
@@ -6664,7 +6669,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             }
 
         if existing_study is None or study_marker.is_compatible(existing_marker):
-            return QuickAdapterRegressorV3._optuna_study_setup(storage, False, None, None)
+            return QuickAdapterRegressorV3._optuna_study_setup(storage, False, None)
 
         reset_study = study_marker.reset_on_mismatch
         warning = (
@@ -6674,15 +6679,15 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             f"{'resetting' if reset_study else 'preserving'} study"
         )
         if not reset_study:
-            return QuickAdapterRegressorV3._optuna_study_setup(storage, True, None, warning)
+            return QuickAdapterRegressorV3._optuna_study_setup(storage, True, warning)
 
         # Log the mismatch before deletion so a failed reset cannot report
         # "resetting study" after the deletion failure. stacklevel=2 keeps the
         # record attributed to the caller, as before the extraction.
         logger.warning(warning, stacklevel=2)
         if not QuickAdapterRegressorV3.optuna_delete_study(pair, namespace, study_name, storage):
-            return QuickAdapterRegressorV3._optuna_study_setup(None, False, None, None)
-        return QuickAdapterRegressorV3._optuna_study_setup(storage, False, None, None)
+            return QuickAdapterRegressorV3._optuna_study_setup(None, False, None)
+        return QuickAdapterRegressorV3._optuna_study_setup(storage, False, None)
 
     def optuna_create_study(
         self,

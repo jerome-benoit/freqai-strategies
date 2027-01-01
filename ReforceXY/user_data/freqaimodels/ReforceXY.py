@@ -1661,6 +1661,7 @@ class ReforceXY(BaseReinforcementLearningModel):
                 logger.info(
                     "Config [global]: learning rate linear schedule enabled, initial=%.6f",
                     lr,
+                    stacklevel=2,
                 )
         # "PPO"
         if not self.hyperopt and ReforceXY._MODEL_TYPES[0] in self.model_type and self.cr_schedule:
@@ -1673,6 +1674,7 @@ class ReforceXY(BaseReinforcementLearningModel):
                 logger.info(
                     "Config [global]: clip range linear schedule enabled, initial=%.2f",
                     cr,
+                    stacklevel=2,
                 )
 
     def _apply_dqn_gradient_defaults(self, model_params: dict[str, Any]) -> None:
@@ -1698,6 +1700,7 @@ class ReforceXY(BaseReinforcementLearningModel):
             net_arch,
             default,
             ", ".join(ReforceXY._NET_ARCH_SIZES),
+            stacklevel=3,
         )
         return default
 
@@ -1726,6 +1729,7 @@ class ReforceXY(BaseReinforcementLearningModel):
             type(net_arch).__name__,
             {"pi": default_net_arch, "vf": default_net_arch},
             ", ".join(ReforceXY._NET_ARCH_SIZES),
+            stacklevel=2,
         )
         return {"pi": default_net_arch, "vf": default_net_arch}
 
@@ -1745,6 +1749,7 @@ class ReforceXY(BaseReinforcementLearningModel):
             type(net_arch).__name__,
             default_net_arch,
             ", ".join(ReforceXY._NET_ARCH_SIZES),
+            stacklevel=2,
         )
         return default_net_arch
 
@@ -1923,9 +1928,8 @@ class ReforceXY(BaseReinforcementLearningModel):
             callbacks.append(self.optuna_eval_callback)
         return callbacks
 
-    def _deployment_artifact_covers_cutoff(
-        self, previous: Any, as_of_ts: int | None, pair: str
-    ) -> bool:
+    @staticmethod
+    def _deployment_artifact_covers_cutoff(previous: Any, as_of_ts: int | None, pair: str) -> bool:
         """True when the persisted metadata proves the artifact covers the cutoff."""
         # The drawer timestamp may advance without saving a new policy.
         # Bound the actual artifact before loading policy, pipeline or replay.
@@ -2015,7 +2019,9 @@ class ReforceXY(BaseReinforcementLearningModel):
         previous = self.dd.pair_dict.get(pair, {})
         if model is None and not previous.get("model_filename"):
             return None
-        if not self.live and not self._deployment_artifact_covers_cutoff(previous, as_of_ts, pair):
+        if not self.live and not ReforceXY._deployment_artifact_covers_cutoff(
+            previous, as_of_ts, pair
+        ):
             return None
         try:
             model, metadata, feature_pipeline = self._load_persisted_artifacts(
@@ -2273,6 +2279,7 @@ class ReforceXY(BaseReinforcementLearningModel):
             logger.error(
                 "Hyperopt [%s]: optimization failed, using default model params",
                 dk.pair,
+                stacklevel=2,
             )
             return self.get_model_params()
         return best_params
@@ -2947,7 +2954,9 @@ class ReforceXY(BaseReinforcementLearningModel):
             journal_path.touch()
         try:
             return build_storage(journal_path)
-        except ReforceXY._JOURNAL_RECOVERABLE_ERRORS as exc:  # NOSONAR Exception-subclass tuple
+        except (
+            ReforceXY._JOURNAL_RECOVERABLE_ERRORS
+        ) as exc:  # NOSONAR(S5708) Exception-subclass tuple
             quarantined_path = ReforceXY._quarantine_journal(journal_path, exc)
             if quarantined_path is None:
                 raise
@@ -4529,7 +4538,9 @@ class MyRLEnv(Base5ActionRLEnv):
         return is_entry, is_exit, is_hold
 
     def _reset_pbrs_state(self, prev_potential: float) -> tuple[float, float, float]:
-        logger.debug("PBRS [%s]: all PBRS features disabled, returning zeros", self.id)
+        logger.debug(
+            "PBRS [%s]: all PBRS features disabled, returning zeros", self.id, stacklevel=2
+        )
         self._last_prev_potential = float(prev_potential)
         self._last_next_potential = float(prev_potential)
         self._last_entry_additive = 0.0
@@ -4986,7 +4997,7 @@ class MyRLEnv(Base5ActionRLEnv):
         )
 
         efficiency_coefficient = 1.0
-        if efficiency_weight != 0.0 and not np.isclose(pnl, 0.0):  # NOSONAR exact zero guard
+        if efficiency_weight != 0.0 and not np.isclose(pnl, 0.0):  # NOSONAR(S1244) exact zero guard
             max_pnl = max(self.get_max_unrealized_profit(), pnl)
             min_pnl = min(self.get_min_unrealized_profit(), pnl)
             range_pnl = max_pnl - min_pnl
@@ -5878,7 +5889,7 @@ class InfoMetricsCallback(TensorboardCallback):
             exclude=("stdout", "log", "json", "csv"),
         )
 
-    def _on_step(self) -> bool:  # NOSONAR metrics-only callback always continues training
+    def _on_step(self) -> bool:  # NOSONAR(S3516) metrics-only callback always continues training
         if self.throttle > 1 and (self.num_timesteps % self.throttle) != 0:
             return True
 
@@ -6017,6 +6028,7 @@ class MaskableTrialEvalCallback(MaskableEvalCallback):
                 self.num_timesteps,
                 e,
                 exc_info=True,
+                stacklevel=2,
             )
             self.is_pruned = True
             return None
@@ -6028,6 +6040,7 @@ class MaskableTrialEvalCallback(MaskableEvalCallback):
                 self.trial.number,
                 self.eval_idx,
                 self.num_timesteps,
+                stacklevel=2,
             )
             self.is_pruned = True
             return None
@@ -6046,6 +6059,7 @@ class MaskableTrialEvalCallback(MaskableEvalCallback):
                 self.num_timesteps,
                 e,
                 exc_info=True,
+                stacklevel=2,
             )
             self.is_pruned = True
             return False
@@ -6064,6 +6078,7 @@ class MaskableTrialEvalCallback(MaskableEvalCallback):
                 self.num_timesteps,
                 e,
                 exc_info=True,
+                stacklevel=2,
             )
             best_mean_reward = np.nan
 
@@ -6085,6 +6100,7 @@ class MaskableTrialEvalCallback(MaskableEvalCallback):
                     self.trial.number,
                     self.eval_idx,
                     self.num_timesteps,
+                    stacklevel=2,
                 )
         except Exception as e:
             logger.exception(
@@ -6094,6 +6110,7 @@ class MaskableTrialEvalCallback(MaskableEvalCallback):
                 self.eval_idx,
                 self.num_timesteps,
                 e,
+                stacklevel=2,
             )
 
     def _check_trial_pruning(self, last_mean_reward: float) -> bool:
@@ -6107,6 +6124,7 @@ class MaskableTrialEvalCallback(MaskableEvalCallback):
                     self.eval_idx,
                     self.num_timesteps,
                     last_mean_reward,
+                    stacklevel=2,
                 )
                 self.is_pruned = True
                 return False
@@ -6119,6 +6137,7 @@ class MaskableTrialEvalCallback(MaskableEvalCallback):
                 self.num_timesteps,
                 e,
                 exc_info=True,
+                stacklevel=2,
             )
             self.is_pruned = True
             return False

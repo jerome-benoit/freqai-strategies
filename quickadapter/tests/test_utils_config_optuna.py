@@ -103,22 +103,18 @@ class TestMigrateConfigEdges(QaTestCase):
         self.assertEqual(config, {"unrelated": {"value": 1}})
 
     def test_predicate_rows_warn_only_on_match_without_moving_values(self):
-        sentinel = object()
-        for old_path, _new_path, predicate, _guidance in (
-            row for row in CONFIG_DEPRECATIONS if row[2] is not None
-        ):
-            candidates = (0, 1, False, True, "", "x", None, 2.5)
-            matching = next((value for value in candidates if predicate(value)), sentinel)
-            nonmatching = next((value for value in candidates if not predicate(value)), sentinel)
-            for value, expect_warning in ((matching, True), (nonmatching, False)):
-                if value is sentinel:
-                    continue
-                with self.subTest(old_path=old_path, value=value):
-                    config = config_with(old_path, value)
-                    logger = mock_logger()
-                    migrate_config(config, logger)
-                    self.assertEqual(value_at(config, old_path), value)
-                    self.assertEqual(logger.warning.called, expect_warning)
+        cases = (
+            ("freqai.feature_parameters.causal_mode", False, True),
+            ("freqai.feature_parameters.causal_mode", 0, False),
+            ("freqai.feature_parameters.causal_mode", True, False),
+        )
+        for old_path, value, expect_warning in cases:
+            with self.subTest(old_path=old_path, value=value):
+                config = config_with(old_path, value)
+                logger = mock_logger()
+                migrate_config(config, logger)
+                self.assertEqual(value_at(config, old_path), value)
+                self.assertEqual(logger.warning.call_count, int(expect_warning))
 
 
 class TestOptunaBestParamsEdges(unittest.TestCase):
