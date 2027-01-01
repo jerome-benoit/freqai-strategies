@@ -6,6 +6,7 @@ from unittest import mock
 
 import pandas as pd
 import QuickAdapterV3 as strategy_module
+from qa_support import QaTestCase
 from QuickAdapterV3 import QuickAdapterV3
 
 PAIR = "BTC/USDT"
@@ -67,7 +68,7 @@ def plot(model, trades, dataframe=None):
         )
 
 
-class TestPlotAnnotations(unittest.TestCase):
+class TestPlotAnnotations(QaTestCase):
     def test_partial_take_profit_lines_are_built(self):
         annotations = plot(strategy(), [FakeTrade(state=None)])
         by_label = {annotation["label"]: annotation for annotation in annotations}

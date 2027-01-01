@@ -1,11 +1,11 @@
 """Configuration validation helpers for the regressor constructor."""
 
-import unittest
+from qa_support import QaTestCase
 
 from quickadapter.user_data.freqaimodels.QuickAdapterRegressorV3 import QuickAdapterRegressorV3
 
 
-class ModelConfigurationValidationTest(unittest.TestCase):
+class ModelConfigurationValidationTest(QaTestCase):
     def test_valid_configuration_is_accepted(self):
         result = QuickAdapterRegressorV3._validate_model_configuration(
             ["BTC/USDT"], {"identifier": "quickadapter"}
