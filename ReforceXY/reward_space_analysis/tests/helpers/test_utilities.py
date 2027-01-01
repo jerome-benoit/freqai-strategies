@@ -8,7 +8,12 @@ from pathlib import Path
 
 import pandas as pd
 
-from reward_space_analysis import load_real_episodes
+from reward_space_analysis import (
+    _resolve_operator_path,
+    _restricted_loads,
+    _RestrictedUnpickler,
+    load_real_episodes,
+)
 
 from ..constants import TOLERANCE
 from ..test_base import RewardSpaceTestBase
@@ -16,6 +21,86 @@ from ..test_base import RewardSpaceTestBase
 
 class TestLoadRealEpisodes(RewardSpaceTestBase):
     """Unit tests for load_real_episodes."""
+
+    def test_malicious_pickle_payload_is_rejected(self):
+        """A pickle that would execute a callable must not be deserialized."""
+
+        class _Explode:
+            def __reduce__(self):
+                import os
+
+                return (os.system, ("touch /tmp/reward_son_security_pwned",))
+
+        p = Path(self.temp_dir) / "evil.pkl"
+        with p.open("wb") as fh:
+            pickle.dump(_Explode(), fh)
+        with self.assertRaises(ValueError):
+            load_real_episodes(p)
+        self.assertFalse(Path("/tmp/reward_son_security_pwned").exists())
+
+    def test_restricted_loads_accepts_data_containers(self):
+        """DataFrame, dict and list payloads round-trip through the restriction."""
+        df = pd.DataFrame({"pnl": [0.01], "trade_duration": [10]})
+        self.assertEqual(
+            _restricted_loads(pickle.dumps({"transitions": df}))["transitions"].shape, (1, 2)
+        )
+        self.assertEqual(_restricted_loads(pickle.dumps([{"pnl": 1.0}])), [{"pnl": 1.0}])
+
+    def test_restricted_loads_rejects_pandas_callables(self):
+        """pandas callables such as read_pickle are not allowlisted."""
+        with self.assertRaises(pickle.UnpicklingError):
+            _restricted_loads(b"cpandas\nread_pickle\n(S'things.pkl'\ntR.")
+
+    def test_restricted_loads_protocol2_bytes_roundtrip(self):
+        """Protocol 2 bytes values load through the _codecs.encode primitive."""
+        records = [{"pnl": 0.01, "episode_id": b"ep-1"}]
+        loaded = _restricted_loads(pickle.dumps(records, protocol=2))
+        self.assertEqual(loaded, records)
+
+    def test_restricted_loads_indexed_frames_roundtrip(self):
+        """Datetime and MultiIndex frames round-trip through the restriction."""
+        df = pd.DataFrame(
+            {"pnl": [0.01, -0.02]},
+            index=pd.MultiIndex.from_tuples([(0, "a"), (1, "b")], names=["g", "k"]),
+        )
+        loaded = _restricted_loads(pickle.dumps(df))
+        pd.testing.assert_frame_equal(loaded, df)
+        dated = pd.DataFrame(
+            {"pnl": [0.01]}, index=pd.date_range("2024-01-01", periods=1, freq="h")
+        )
+        pd.testing.assert_frame_equal(_restricted_loads(pickle.dumps(dated)), dated)
+
+    def test_restricted_loads_nullable_arrays_roundtrip(self):
+        """Nullable Int64/Float64/boolean frames round-trip through the restriction."""
+        df = pd.DataFrame(
+            {
+                "count": pd.array([1, None], dtype="Int64"),
+                "score": pd.array([0.5, None], dtype="Float64"),
+                "flag": pd.array([True, None], dtype="boolean"),
+            }
+        )
+        pd.testing.assert_frame_equal(_restricted_loads(pickle.dumps(df)), df)
+
+    def test_restricted_unpickler_accepts_historical_globals(self):
+        """Older pandas module paths resolve to the same data classes."""
+        import io
+
+        unpickler = _RestrictedUnpickler(io.BytesIO(b""))
+        self.assertIs(unpickler.find_class("pandas.core.frame", "DataFrame"), pd.DataFrame)
+        self.assertIs(unpickler.find_class("pandas.core.series", "Series"), pd.Series)
+        self.assertIs(unpickler.find_class("pandas.core.indexes.base", "Index"), pd.Index)
+        self.assertIs(
+            unpickler.find_class("pandas.core.indexes.range", "RangeIndex"), pd.RangeIndex
+        )
+
+    def test_relative_path_escape_is_rejected(self):
+        """A relative path escaping the working directory is rejected."""
+        with self.assertRaises(ValueError):
+            _resolve_operator_path(Path("..") / "escape.pkl")
+        self.assertEqual(
+            _resolve_operator_path(Path("sub") / "file.pkl"),
+            (Path.cwd() / "sub" / "file.pkl").resolve(),
+        )
 
     def test_repeated_transitions_preserve_multiplicity(self):
         """Repeated values can be distinct transitions and must retain empirical weight."""
