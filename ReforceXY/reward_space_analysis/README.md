@@ -225,7 +225,10 @@ One row demonstrates loading only: it cannot support a meaningful distribution
 comparison or PBRS trajectory verification. For operational comparison, use
 trusted recorded transitions with adequate history and the relevant optional
 trajectory fields. The Python-only `enforce_columns=False` loader option fills
-missing columns with NaN; it provides no protection against malicious pickle.
+missing columns with NaN. Only load pickle files from trusted sources:
+pickle payloads are loaded through a restricted unpickler limited to
+audited data-reconstruction globals (pandas, NumPy, plain Python
+collections), which is hardening, not a complete security boundary.
 
 ---
 

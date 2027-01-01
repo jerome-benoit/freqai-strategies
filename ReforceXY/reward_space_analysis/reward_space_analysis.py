@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import hashlib
+import io
 import json
 import math
 import numbers
@@ -2615,6 +2616,216 @@ def _perform_feature_analysis(
     return importance_df, analysis_stats, partial_deps, model
 
 
+# Pickle payloads are data only: allow exactly the data-reconstruction
+# globals pandas and NumPy use to rebuild frames, arrays and scalars,
+# plus plain Python containers. Anything else (including pandas or
+# NumPy callables such as read_pickle) is rejected.
+_PICKLE_ALLOWED_GLOBALS: Final = frozenset(
+    {
+        # Plain containers and legacy aliases (protocols 0-1).
+        ("builtins", "dict"),
+        ("builtins", "list"),
+        ("builtins", "tuple"),
+        ("builtins", "set"),
+        ("builtins", "frozenset"),
+        ("builtins", "slice"),
+        ("builtins", "complex"),
+        ("builtins", "range"),
+        ("builtins", "bytes"),
+        ("builtins", "bytearray"),
+        ("builtins", "str"),
+        ("builtins", "int"),
+        ("builtins", "float"),
+        ("builtins", "bool"),
+        ("builtins", "object"),
+        ("__builtin__", "dict"),
+        ("__builtin__", "list"),
+        ("__builtin__", "tuple"),
+        ("__builtin__", "set"),
+        ("__builtin__", "frozenset"),
+        ("__builtin__", "slice"),
+        ("__builtin__", "complex"),
+        ("__builtin__", "range"),
+        ("__builtin__", "bytes"),
+        ("__builtin__", "bytearray"),
+        ("__builtin__", "str"),
+        ("__builtin__", "int"),
+        ("__builtin__", "float"),
+        ("__builtin__", "bool"),
+        ("__builtin__", "object"),
+        ("copyreg", "__newobj__"),
+        ("copyreg", "_reconstructor"),
+        ("copy_reg", "__newobj__"),
+        ("copy_reg", "_reconstructor"),
+        ("_codecs", "encode"),
+        # Collections, dates and decimals.
+        ("collections", "OrderedDict"),
+        ("collections", "Counter"),
+        ("collections", "defaultdict"),
+        ("collections", "deque"),
+        ("datetime", "date"),
+        ("datetime", "time"),
+        ("datetime", "datetime"),
+        ("datetime", "timedelta"),
+        ("datetime", "timezone"),
+        ("decimal", "Decimal"),
+        # NumPy arrays, dtypes and scalars.
+        ("numpy", "dtype"),
+        ("numpy", "ndarray"),
+        ("numpy", "bool_"),
+        ("numpy", "int8"),
+        ("numpy", "int16"),
+        ("numpy", "int32"),
+        ("numpy", "int64"),
+        ("numpy", "uint8"),
+        ("numpy", "uint16"),
+        ("numpy", "uint32"),
+        ("numpy", "uint64"),
+        ("numpy", "float16"),
+        ("numpy", "float32"),
+        ("numpy", "float64"),
+        ("numpy", "complex64"),
+        ("numpy", "complex128"),
+        ("numpy", "object_"),
+        ("numpy", "str_"),
+        ("numpy", "bytes_"),
+        ("numpy._core.multiarray", "_reconstruct"),
+        ("numpy._core.multiarray", "scalar"),
+        ("numpy._core.numeric", "_frombuffer"),
+        ("numpy.core.multiarray", "_reconstruct"),
+        ("numpy.core.multiarray", "scalar"),
+        ("numpy.core.numeric", "_frombuffer"),
+        # pandas frames, series, indexes and array reconstructors.
+        ("pandas", "DataFrame"),
+        ("pandas", "Series"),
+        ("pandas", "Index"),
+        ("pandas", "RangeIndex"),
+        ("pandas", "DatetimeIndex"),
+        ("pandas", "TimedeltaIndex"),
+        ("pandas", "PeriodIndex"),
+        ("pandas", "MultiIndex"),
+        ("pandas", "IntervalIndex"),
+        ("pandas", "CategoricalIndex"),
+        ("pandas", "StringDtype"),
+        ("pandas", "Int64Dtype"),
+        ("pandas", "Int32Dtype"),
+        ("pandas", "Int16Dtype"),
+        ("pandas", "Int8Dtype"),
+        ("pandas", "UInt64Dtype"),
+        ("pandas", "UInt32Dtype"),
+        ("pandas", "UInt16Dtype"),
+        ("pandas", "UInt8Dtype"),
+        ("pandas", "Float64Dtype"),
+        ("pandas", "Float32Dtype"),
+        ("pandas", "BooleanDtype"),
+        ("pandas._libs.tslibs.offsets", "Hour"),
+        ("pandas._libs.tslibs.offsets", "Minute"),
+        ("pandas._libs.tslibs.offsets", "Second"),
+        ("pandas._libs.tslibs.offsets", "Millisecond"),
+        ("pandas._libs.tslibs.offsets", "Microsecond"),
+        ("pandas._libs.tslibs.offsets", "Nanosecond"),
+        ("pandas._libs.tslibs.offsets", "Day"),
+        ("pandas._libs.tslibs.offsets", "Week"),
+        ("pandas._libs.tslibs.offsets", "MonthBegin"),
+        ("pandas._libs.tslibs.offsets", "MonthEnd"),
+        ("pandas._libs.tslibs.offsets", "QuarterBegin"),
+        ("pandas._libs.tslibs.offsets", "QuarterEnd"),
+        ("pandas._libs.tslibs.offsets", "YearBegin"),
+        ("pandas._libs.tslibs.offsets", "YearEnd"),
+        ("pandas._libs.tslibs.offsets", "BDay"),
+        ("pandas._libs.tslibs.offsets", "BusinessDay"),
+        ("pandas._libs.tslibs.offsets", "DateOffset"),
+        ("pandas._libs.tslibs.offsets", "BusinessMonthBegin"),
+        ("pandas._libs.tslibs.offsets", "BusinessMonthEnd"),
+        ("pandas._libs.tslibs.offsets", "BusinessQuarterBegin"),
+        ("pandas._libs.tslibs.offsets", "BusinessQuarterEnd"),
+        ("pandas._libs.tslibs.offsets", "BusinessYearBegin"),
+        ("pandas._libs.tslibs.offsets", "BusinessYearEnd"),
+        ("pandas._libs.tslibs.offsets", "CustomBusinessDay"),
+        ("pandas._libs.tslibs.offsets", "CustomBusinessMonthBegin"),
+        ("pandas._libs.tslibs.offsets", "CustomBusinessMonthEnd"),
+        ("pandas._libs.tslibs.offsets", "CustomBusinessQuarterBegin"),
+        ("pandas._libs.tslibs.offsets", "CustomBusinessQuarterEnd"),
+        ("pandas._libs.tslibs.offsets", "CustomBusinessYearBegin"),
+        ("pandas._libs.tslibs.offsets", "CustomBusinessYearEnd"),
+        ("pandas._libs.arrays", "__pyx_unpickle_NDArrayBacked"),
+        ("pandas._libs.internals", "_unpickle_block"),
+        ("pandas.arrays", "DatetimeArray"),
+        ("pandas.arrays", "StringArray"),
+        ("pandas.arrays", "IntegerArray"),
+        ("pandas.arrays", "FloatingArray"),
+        ("pandas.arrays", "BooleanArray"),
+        ("pandas.core.indexes.base", "_new_Index"),
+        ("pandas.core.indexes.datetimes", "_new_DatetimeIndex"),
+        ("pandas.core.indexes.datetimes", "DatetimeIndex"),
+        ("pandas.core.indexes.timedeltas", "_new_TimedeltaIndex"),
+        ("pandas.core.indexes.period", "_new_PeriodIndex"),
+        ("pandas.core.indexes.multi", "_new_MultiIndex"),
+        ("pandas.core.indexes.interval", "_new_IntervalIndex"),
+        ("pandas.core.indexes.category", "_new_CategoricalIndex"),
+        ("pandas.core.indexes.timedeltas", "TimedeltaIndex"),
+        ("pandas.core.indexes.period", "PeriodIndex"),
+        ("pandas.core.indexes.multi", "MultiIndex"),
+        ("pandas.core.indexes.interval", "IntervalIndex"),
+        ("pandas.core.indexes.category", "CategoricalIndex"),
+        ("pandas.core.arrays.categorical", "Categorical"),
+        ("pandas.core.arrays.period", "PeriodArray"),
+        ("pandas.core.arrays.interval", "IntervalArray"),
+        ("pandas.core.arrays.integer", "IntegerArray"),
+        ("pandas.core.arrays.floating", "FloatingArray"),
+        ("pandas.core.arrays.boolean", "BooleanArray"),
+        ("pandas.core.arrays.numpy_", "NumpyExtensionArray"),
+        ("pandas.core.dtypes.dtypes", "Int64Dtype"),
+        ("pandas.core.dtypes.dtypes", "Int32Dtype"),
+        ("pandas.core.dtypes.dtypes", "Int16Dtype"),
+        ("pandas.core.dtypes.dtypes", "Int8Dtype"),
+        ("pandas.core.dtypes.dtypes", "UInt64Dtype"),
+        ("pandas.core.dtypes.dtypes", "UInt32Dtype"),
+        ("pandas.core.dtypes.dtypes", "UInt16Dtype"),
+        ("pandas.core.dtypes.dtypes", "UInt8Dtype"),
+        ("pandas.core.dtypes.dtypes", "Float64Dtype"),
+        ("pandas.core.dtypes.dtypes", "Float32Dtype"),
+        ("pandas.core.dtypes.dtypes", "BooleanDtype"),
+        ("pandas.core.dtypes.dtypes", "StringDtype"),
+        ("pandas.core.frame", "DataFrame"),
+        ("pandas.core.series", "Series"),
+        ("pandas.core.indexes.base", "Index"),
+        ("pandas.core.indexes.range", "RangeIndex"),
+        ("pandas.core.internals.managers", "BlockManager"),
+        ("pandas.core.internals.managers", "SingleBlockManager"),
+    }
+)
+
+
+class _RestrictedUnpickler(pickle.Unpickler):
+    """Unpickler that only reconstructs allowlisted data globals."""
+
+    def find_class(self, module: str, name: str) -> Any:
+        if (module, name) in _PICKLE_ALLOWED_GLOBALS:
+            return super().find_class(module, name)
+        raise pickle.UnpicklingError(f"forbidden pickle global: {module}.{name}")
+
+
+def _restricted_loads(serialized: bytes) -> Any:
+    """Deserialize bytes with the restricted unpickler."""
+    return _RestrictedUnpickler(io.BytesIO(serialized)).load()
+
+
+def _resolve_operator_path(path: Path) -> Path:
+    """Resolve an operator-supplied path, rejecting relative escapes.
+
+    Absolute paths are explicit operator intent and pass through. Relative
+    paths must stay inside the working directory after resolution, so a
+    `..` escape cannot redirect file access outside it.
+    """
+    if path.is_absolute():
+        return path.resolve()
+    resolved = path.resolve()
+    if not resolved.is_relative_to(Path.cwd().resolve()):
+        raise ValueError(f"path escapes the working directory: {path!r}")
+    return resolved
+
+
 def load_real_episodes(
     path: Path,
     *,
@@ -2640,8 +2851,11 @@ def load_real_episodes(
     """
 
     try:
-        serialized = path.read_bytes() if artifact_bytes is None else artifact_bytes
-        episodes_data = pickle.loads(serialized)
+        if artifact_bytes is None:
+            serialized = _resolve_operator_path(path).read_bytes()
+        else:
+            serialized = artifact_bytes
+        episodes_data = _restricted_loads(serialized)
     except Exception as exc:
         raise ValueError(f"Data: failed to unpickle '{path}': {exc!r}") from exc
 
@@ -4095,6 +4309,7 @@ def write_complete_statistical_analysis(
     perm_n_jobs: int = -1,
 ) -> None:
     """Generate a single comprehensive statistical analysis report."""
+    output_dir = _resolve_operator_path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     # These names belong to this report; leave all other user files untouched.
     (output_dir / "feature_importance.csv").unlink(missing_ok=True)
@@ -4919,6 +5134,8 @@ def write_complete_statistical_analysis(
 def main() -> None:
     parser = build_argument_parser()
     args = parser.parse_args()
+    # Validate the output directory before any artifact is written.
+    args.out_dir = _resolve_operator_path(args.out_dir)
 
     params = dict(DEFAULT_MODEL_REWARD_PARAMETERS)
     # Merge CLI tunables first (only those explicitly provided)
@@ -4961,7 +5178,7 @@ def main() -> None:
     if args.real_episodes is not None:
         # Fail before any artifact is written for an explicitly requested file.
         print(f"CLI: Loading real episodes from {args.real_episodes}")
-        real_episode_bytes = args.real_episodes.read_bytes()
+        real_episode_bytes = _resolve_operator_path(args.real_episodes).read_bytes()
         real_df = load_real_episodes(args.real_episodes, artifact_bytes=real_episode_bytes)
         real_episodes_sha256 = hashlib.sha256(real_episode_bytes).hexdigest()
 
