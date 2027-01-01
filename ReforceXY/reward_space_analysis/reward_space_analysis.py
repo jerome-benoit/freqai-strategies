@@ -5441,9 +5441,26 @@ def write_complete_statistical_analysis(
     *,
     independent_observations: bool = False,
     options: _StatisticalReportOptions | None = None,
+    **legacy_kwargs: Any,
 ) -> None:
-    """Generate a single comprehensive statistical analysis report."""
+    """Generate a single comprehensive statistical analysis report.
+
+    Legacy keyword arguments (``adjust_method``, ``stats_seed``,
+    ``strict_diagnostics``, ``bootstrap_resamples``, ``skip_partial_dependence``,
+    ``skip_feature_analysis``, ``rf_n_jobs``, ``perm_n_jobs``) remain accepted
+    for API compatibility and take precedence over ``options``.
+    """
     opts = options if options is not None else _StatisticalReportOptions()
+    if legacy_kwargs:
+        unknown = set(legacy_kwargs) - {
+            f.name for f in dataclasses.fields(_StatisticalReportOptions)
+        }
+        if unknown:
+            raise TypeError(
+                f"write_complete_statistical_analysis() got unexpected keyword argument(s): "
+                f"{', '.join(sorted(unknown))}"
+            )
+        opts = dataclasses.replace(opts, **legacy_kwargs)
     adjust_method = opts.adjust_method
     stats_seed = opts.stats_seed
     strict_diagnostics = opts.strict_diagnostics
