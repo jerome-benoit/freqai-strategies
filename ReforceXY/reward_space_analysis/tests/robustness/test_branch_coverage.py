@@ -102,7 +102,7 @@ def test_get_exit_factor_negative_plateau_grace_warning():
         position=Positions.Neutral,
         action=Actions.Neutral,
     )
-    with pytest.warns(RewardDiagnosticsWarning):
+    with pytest.warns(RewardDiagnosticsWarning, match="exit_plateau_grace"):
         factor = _get_exit_factor(
             base_factor=10.0,
             pnl=pnl,
@@ -112,7 +112,8 @@ def test_get_exit_factor_negative_plateau_grace_warning():
             params=params,
             risk_reward_ratio=PARAMS.RISK_REWARD_RATIO,
         )
-    assert factor >= 0.0
+    assert math.isfinite(factor)
+    assert factor > 0.0
 
 
 @pytest.mark.robustness
@@ -140,7 +141,7 @@ def test_get_exit_factor_negative_linear_slope_warning():
         position=Positions.Neutral,
         action=Actions.Neutral,
     )
-    with pytest.warns(RewardDiagnosticsWarning):
+    with pytest.warns(RewardDiagnosticsWarning, match="exit_linear_slope"):
         factor = _get_exit_factor(
             base_factor=10.0,
             pnl=pnl,
@@ -150,7 +151,8 @@ def test_get_exit_factor_negative_linear_slope_warning():
             params=params,
             risk_reward_ratio=PARAMS.RISK_REWARD_RATIO,
         )
-    assert factor >= 0.0
+    assert math.isfinite(factor)
+    assert factor > 0.0
 
 
 @pytest.mark.robustness

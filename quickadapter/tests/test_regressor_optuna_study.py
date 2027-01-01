@@ -1187,7 +1187,7 @@ class JournalCorruptionRetryTest(QaTestCase):
             self.assertIn("corrupt", quarantined[0].read_text())
 
 
-class StudyArgumentAndStorageEdges(unittest.TestCase):
+class StudyArgumentAndStorageEdges(QaTestCase):
     def test_direction_arguments_are_validated(self):
         single, label = QuickAdapterRegressorV3._validate_study_directions(
             None, [optuna.study.StudyDirection.MINIMIZE, optuna.study.StudyDirection.MAXIMIZE]

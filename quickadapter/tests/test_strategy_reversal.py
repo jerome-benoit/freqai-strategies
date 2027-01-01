@@ -355,7 +355,7 @@ class ReversalConfirmationTest(QaTestCase):
         self.assertAlmostEqual(state["calls"][2]["max"], 0.25)
 
 
-class ReversalInputValidationTest(unittest.TestCase):
+class ReversalInputValidationTest(QaTestCase):
     def test_negative_lookback_is_rejected(self):
         self.assertIsNone(
             QuickAdapterV3._reversal_validated_inputs(

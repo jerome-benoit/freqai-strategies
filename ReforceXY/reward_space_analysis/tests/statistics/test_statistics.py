@@ -141,10 +141,11 @@ class TestStatistics(RewardSpaceTestBase):
         df = self.make_stats_df(n=50, seed=SEEDS.BASE)
         with self.assertRaises(ValueError):
             _binned_stats(df, "idle_duration", "reward_idle", [0.0])  # single edge invalid
-        # Control: valid case should not raise and produce frame
+        # Control: valid case should not raise and produce one row per bin edge interval.
         result = _binned_stats(df, "idle_duration", "reward_idle", [0.0, 10.0, 20.0])
         self.assertIsInstance(result, pd.DataFrame)
-        self.assertGreaterEqual(len(result), 1)
+        self.assertEqual(len(result), 2)
+        self.assertEqual(result["count"].sum(), len(df))
 
     def test_statistics_correlation_dropped_constant_columns(self):
         """Invariant 111: constant columns are listed in correlation_dropped and excluded."""

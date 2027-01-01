@@ -117,7 +117,7 @@ class TestMigrateConfigEdges(QaTestCase):
                 self.assertEqual(logger.warning.call_count, int(expect_warning))
 
 
-class TestOptunaBestParamsEdges(unittest.TestCase):
+class TestOptunaBestParamsEdges(QaTestCase):
     def setUp(self):
         self._temp = tempfile.TemporaryDirectory()
         self.root = Path(self._temp.name)

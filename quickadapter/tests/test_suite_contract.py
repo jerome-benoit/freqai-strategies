@@ -47,6 +47,26 @@ def _source_files_under(root: Path) -> list[tuple[str, Path]]:
 
 
 class SuiteContractTest(QaTestCase):
+    def test_only_the_restore_observer_bypasses_the_shared_base_case(self):
+        # `cls.__module__ == module.__name__` is the attribution rule that separates a class
+        # defined here from one merely imported here: without it, `from unittest import
+        # TestCase` or a re-exported base would be reported as a bypass.
+        offenders = set()
+        for name, _ in _source_files_under(TESTS_ROOT):
+            for cls in vars(sys.modules[name]).values():
+                if not isinstance(cls, type) or cls.__module__ != name:
+                    continue
+                if not issubclass(cls, unittest.TestCase):
+                    continue
+                if not issubclass(cls, QaTestCase):
+                    offenders.add(f"{name}.{cls.__qualname__}")
+        self.assertEqual(
+            sorted(offenders),
+            [],
+            "every TestCase must derive from QaTestCase, or the process globals it "
+            "restores leak between tests",
+        )
+
     def test_a_every_source_file_has_a_loaded_module(self):
         registered = _source_files_under(MEASURED_SOURCE)
         for src, expected in zip(_SOURCES, PRODUCTION_NAMES, strict=True):

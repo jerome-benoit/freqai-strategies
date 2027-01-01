@@ -298,26 +298,19 @@ def _align_historic_predictions(history: pd.DataFrame, dataframe: pd.DataFrame) 
     return aligned
 
 
-def _resolve_dedup_patch_targets() -> tuple[
-    tuple[str, ...], tuple[Any, ...], list[bool], Any | None
-]:
+def _resolve_dedup_patch_targets(
+    names: tuple[str, ...],
+) -> tuple[tuple[str, ...], tuple[Any, ...], list[bool], Any | None]:
     """Resolve the drawer methods to patch and whether each still needs patching.
 
-    Owns the target names; an async drawer method would break the synchronous
-    write path, so the patch refuses it before touching the drawer class.
+    An async drawer method would break the synchronous write path, so the
+    patch refuses it before touching the drawer class.
     """
-    names = (
-        "set_initial_return_values",
-        "append_model_predictions",
-        "attach_return_values_to_return_dataframe",
-    )
-    originals = [getattr(FreqaiDataDrawer, name) for name in names]
-    # Freqtrade 2026.7 has no per-frame disk-repair hook; reuse the lookup.
+    # Freqtrade 2026.7 has no per-frame disk-repair hook.
     original_repair = getattr(FreqaiDataDrawer, "_repair_historic_predictions", None)
     if original_repair is not None:
         names += ("_repair_historic_predictions",)
-        originals.append(original_repair)
-    originals = tuple(originals)
+    originals = tuple(getattr(FreqaiDataDrawer, name) for name in names)
     pending = []
     for original in originals:
         current = unwrap(
@@ -336,7 +329,12 @@ def _install_date_pred_dedup_patch() -> None:
     align the returned candles after writes. Both model copies of this global
     patch must have identical behavior regardless of import order.
     """
-    names, originals, pending, original_repair = _resolve_dedup_patch_targets()
+    names = (
+        "set_initial_return_values",
+        "append_model_predictions",
+        "attach_return_values_to_return_dataframe",
+    )
+    names, originals, pending, original_repair = _resolve_dedup_patch_targets(names)
     if not any(pending):
         return
     original_set_initial, original_append, original_attach = originals[:3]
