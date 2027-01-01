@@ -733,14 +733,24 @@ def _aggregate_tensorboard_metrics(
             category_totals = aggregated_tensorboard_metrics[category]
             category_counts = aggregated_tensorboard_metric_counts[category]
             for metric, value in metrics.items():
-                total, count = _sum_tensorboard_metric(category_totals.get(metric, 0.0), value)
-                if count == 0:
-                    if category_counts.get(metric, 0) == 0:
-                        category_totals[metric] = value
-                    continue
-                category_totals[metric] = total
-                category_counts[metric] = category_counts.get(metric, 0) + count
+                _accumulate_tensorboard_metric(category_totals, category_counts, metric, value)
     return dict(aggregated_tensorboard_metrics), dict(aggregated_tensorboard_metric_counts)
+
+
+def _accumulate_tensorboard_metric(
+    category_totals: dict[str, Any],
+    category_counts: dict[str, int],
+    metric: str,
+    value: Any,
+) -> None:
+    """Fold one tensorboard value into its category totals and finite count."""
+    total, count = _sum_tensorboard_metric(category_totals.get(metric, 0.0), value)
+    if count == 0:
+        if category_counts.get(metric, 0) == 0:
+            category_totals[metric] = value
+        return
+    category_totals[metric] = total
+    category_counts[metric] = category_counts.get(metric, 0) + count
 
 
 def _sum_tensorboard_metric(current: Any, value: Any) -> tuple[Any, int]:

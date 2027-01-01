@@ -109,18 +109,20 @@ class TestLabelMethodConfigDispatch(unittest.TestCase):
 
     def test_invalid_density_inputs(self) -> None:
         density = "knn"
+        model = _stub(
+            label_method=density,
+            label_density_aggregation=QuickAdapterRegressorV3._DENSITY_AGG_QUANTILE,
+            label_density_n_neighbors=0,
+        )
         with self.assertRaisesRegex(ValueError, "label_density_n_neighbors"):
-            _stub(
-                label_method=density,
-                label_density_aggregation=QuickAdapterRegressorV3._DENSITY_AGG_QUANTILE,
-                label_density_n_neighbors=0,
-            )._resolve_label_method_config(density)
+            model._resolve_label_method_config(density)
+        model = _stub(
+            label_method=density,
+            label_density_aggregation="not-an-aggregation",
+            label_density_n_neighbors=4,
+        )
         with self.assertRaisesRegex(ValueError, "label_density_aggregation"):
-            _stub(
-                label_method=density,
-                label_density_aggregation="not-an-aggregation",
-                label_density_n_neighbors=4,
-            )._resolve_label_method_config(density)
+            model._resolve_label_method_config(density)
 
 
 class TestOptunaLabelCandleCycle(unittest.TestCase):
