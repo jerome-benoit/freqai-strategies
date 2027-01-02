@@ -417,6 +417,9 @@ DensityMethod = Literal["knn", "medoid"]
 SelectionMethod = DistanceMethod | ClusterMethod | DensityMethod
 ValidationMode = Literal["warn", "raise", "none"]
 _VALIDATION_MODES: Final[tuple[ValidationMode, ...]] = get_args(ValidationMode)
+_VALIDATION_WARN: Final[ValidationMode] = _VALIDATION_MODES[0]  # "warn"
+_VALIDATION_RAISE: Final[ValidationMode] = _VALIDATION_MODES[1]  # "raise"
+_VALIDATION_NONE: Final[ValidationMode] = _VALIDATION_MODES[2]  # "none"
 SplitFn = Callable[[pd.DataFrame, pd.DataFrame, "SampleWeightInputs", pd.DataFrame], dict[str, Any]]
 
 
@@ -722,11 +725,6 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         _DISTANCE_METRICS[14]: 3.0,  # "cubic_mean"
     }
     _POWER_MEAN_METRICS_SET: Final[frozenset[str]] = frozenset(_POWER_MEAN_MAP)
-
-    MIN_LABEL_PERIOD_CANDLES_DEFAULT: Final[int] = DEFAULT_MIN_LABEL_PERIOD_CANDLES
-    MAX_LABEL_PERIOD_CANDLES_DEFAULT: Final[int] = DEFAULT_MAX_LABEL_PERIOD_CANDLES
-    MIN_LABEL_NATR_MULTIPLIER_DEFAULT: Final[float] = DEFAULT_MIN_LABEL_NATR_MULTIPLIER
-    MAX_LABEL_NATR_MULTIPLIER_DEFAULT: Final[float] = DEFAULT_MAX_LABEL_NATR_MULTIPLIER
 
     LABEL_METHOD_DEFAULT: Final[str] = _SELECTION_METHODS[0]  # "compromise_programming"
 
@@ -1184,9 +1182,9 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             msg = f"Invalid {ctx} value {value!r}: {constraint}"
         else:
             return scalar
-        if mode == _VALIDATION_MODES[2]:  # "none"
+        if mode == _VALIDATION_NONE:  # "none"
             return None
-        if mode == _VALIDATION_MODES[1]:  # "raise"
+        if mode == _VALIDATION_RAISE:  # "raise"
             raise ValueError(msg)
         logger.warning(f"{msg}, using default")
         return None
@@ -1196,7 +1194,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         p: float | None,
         *,
         ctx: str,
-        mode: ValidationMode = _VALIDATION_MODES[1],  # "raise"
+        mode: ValidationMode = _VALIDATION_RAISE,  # "raise"
     ) -> float | None:
         return QuickAdapterRegressorV3._validate_scalar(
             p, ctx=ctx, mode=mode, predicate=lambda v: v > 0, constraint="must be > 0"
@@ -1207,7 +1205,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         distance_metric: str,
         weights: NDArray[np.floating] | None = None,
         p: float | None = None,
-        mode: ValidationMode = _VALIDATION_MODES[2],  # "none"
+        mode: ValidationMode = _VALIDATION_NONE,  # "none"
         metric_ctx: str = "distance_metric",
         p_ctx: str = "p",
         *,
@@ -1252,7 +1250,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         q: float | None,
         *,
         ctx: str,
-        mode: ValidationMode = _VALIDATION_MODES[1],  # "raise"
+        mode: ValidationMode = _VALIDATION_RAISE,  # "raise"
     ) -> float | None:
         return QuickAdapterRegressorV3._validate_scalar(
             q,
@@ -1267,7 +1265,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         p: float | None,
         *,
         ctx: str,
-        mode: ValidationMode = _VALIDATION_MODES[1],  # "raise"
+        mode: ValidationMode = _VALIDATION_RAISE,  # "raise"
     ) -> float | None:
         return QuickAdapterRegressorV3._validate_scalar(p, ctx=ctx, mode=mode)
 
@@ -1276,16 +1274,16 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         metric: str,
         *,
         ctx: str,
-        mode: ValidationMode = _VALIDATION_MODES[0],  # "warn"
+        mode: ValidationMode = _VALIDATION_WARN,  # "warn"
     ) -> str | None:
         if metric not in QuickAdapterRegressorV3._UNSUPPORTED_WEIGHTS_METRICS_SET:
             return metric
 
-        if mode == _VALIDATION_MODES[2]:  # "none"
+        if mode == _VALIDATION_NONE:  # "none"
             return None
 
         msg = f"Invalid {ctx} value {metric!r}: does not support custom weights"
-        if mode == _VALIDATION_MODES[1]:  # "raise"
+        if mode == _VALIDATION_RAISE:  # "raise"
             raise ValueError(msg)
         logger.warning(f"{msg}, using uniform weights")
         return None
@@ -1326,7 +1324,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         n_objectives: int,
         *,
         ctx: str,
-        mode: ValidationMode = _VALIDATION_MODES[1],  # "raise"
+        mode: ValidationMode = _VALIDATION_RAISE,  # "raise"
     ) -> NDArray[np.floating]:
         if weights is None:
             return np.full(n_objectives, 1.0 / n_objectives)
@@ -1337,9 +1335,9 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         if normalized is not None:
             return normalized
 
-        if mode == _VALIDATION_MODES[1]:  # "raise"
+        if mode == _VALIDATION_RAISE:  # "raise"
             raise ValueError(error)
-        if mode == _VALIDATION_MODES[0]:  # "warn"
+        if mode == _VALIDATION_WARN:  # "warn"
             logger.warning(f"{error}, using uniform weights")
         return np.full(n_objectives, 1.0 / n_objectives)
 
@@ -1350,17 +1348,17 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         valid_options: tuple[str, ...],
         *,
         ctx: str,
-        mode: ValidationMode = _VALIDATION_MODES[1],  # "raise"
+        mode: ValidationMode = _VALIDATION_RAISE,  # "raise"
         default: str | None = None,
     ) -> str | None:
         if isinstance(value, str) and value in valid_set:
             return value
 
-        if mode == _VALIDATION_MODES[2]:  # "none"
+        if mode == _VALIDATION_NONE:  # "none"
             return default
 
         msg = enum_error_message(ctx, value, valid_options)
-        if mode == _VALIDATION_MODES[1]:  # "raise"
+        if mode == _VALIDATION_RAISE:  # "raise"
             raise ValueError(msg)
         logger.warning(f"{msg}, using {default!r}")
         return default
@@ -1372,7 +1370,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         ctx: str,
         default: str,
         aggregate_allowed: bool,
-        mode: ValidationMode = _VALIDATION_MODES[0],  # "warn"
+        mode: ValidationMode = _VALIDATION_WARN,  # "warn"
     ) -> str:
         if aggregate_allowed:
             valid_metrics = QuickAdapterRegressorV3._LABEL_SELECTION_DISTANCE_METRICS_SET
@@ -1403,7 +1401,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         label_p_order: float | None,
         *,
         ctx: str,
-        mode: ValidationMode = _VALIDATION_MODES[1],  # "raise"
+        mode: ValidationMode = _VALIDATION_RAISE,  # "raise"
     ) -> float | None:
         p = (
             label_p_order
@@ -1423,7 +1421,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         distance_metric = QuickAdapterRegressorV3._validate_label_selection_metric(
             distance_metric,
             ctx="label_distance_metric",
-            mode=_VALIDATION_MODES[0],  # "warn"
+            mode=_VALIDATION_WARN,  # "warn"
             default=QuickAdapterRegressorV3.LABEL_DISTANCE_METRIC_DEFAULT,
             aggregate_allowed=True,
         )
@@ -1438,7 +1436,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         distance_metric = QuickAdapterRegressorV3._validate_label_selection_metric(
             distance_metric,
             ctx="label_cluster_metric",
-            mode=_VALIDATION_MODES[0],  # "warn"
+            mode=_VALIDATION_WARN,  # "warn"
             default=QuickAdapterRegressorV3.LABEL_CLUSTER_METRIC_DEFAULT,
             aggregate_allowed=False,
         )
@@ -1482,7 +1480,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         distance_metric = QuickAdapterRegressorV3._validate_label_selection_metric(
             distance_metric,
             ctx="label_density_metric",
-            mode=_VALIDATION_MODES[0],  # "warn"
+            mode=_VALIDATION_WARN,  # "warn"
             default=density_metric_default,
             aggregate_allowed=False,
         )
@@ -1544,7 +1542,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             QuickAdapterRegressorV3._SELECTION_METHODS_SET,
             QuickAdapterRegressorV3._SELECTION_METHODS,
             ctx="label_method",
-            mode=_VALIDATION_MODES[1],  # "raise"
+            mode=_VALIDATION_RAISE,  # "raise"
         )
 
         category = QuickAdapterRegressorV3._get_selection_category(label_method)
@@ -1595,7 +1593,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         label_p_order = QuickAdapterRegressorV3._validate_scalar(
             label_p_order,
             ctx="label_p_order",
-            mode=_VALIDATION_MODES[1],  # "raise"
+            mode=_VALIDATION_RAISE,  # "raise"
         )
         return {
             "schema_version": _OPTUNA_LABEL_SELECTION_SCHEMA_VERSION,
@@ -1667,28 +1665,28 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
     def _min_label_period_candles(self) -> int:
         return self.ft_params.get(
             "min_label_period_candles",
-            QuickAdapterRegressorV3.MIN_LABEL_PERIOD_CANDLES_DEFAULT,
+            DEFAULT_MIN_LABEL_PERIOD_CANDLES,
         )
 
     @property
     def _max_label_period_candles(self) -> int:
         return self.ft_params.get(
             "max_label_period_candles",
-            QuickAdapterRegressorV3.MAX_LABEL_PERIOD_CANDLES_DEFAULT,
+            DEFAULT_MAX_LABEL_PERIOD_CANDLES,
         )
 
     @property
     def _min_label_natr_multiplier(self) -> float:
         return self.ft_params.get(
             "min_label_natr_multiplier",
-            QuickAdapterRegressorV3.MIN_LABEL_NATR_MULTIPLIER_DEFAULT,
+            DEFAULT_MIN_LABEL_NATR_MULTIPLIER,
         )
 
     @property
     def _max_label_natr_multiplier(self) -> float:
         return self.ft_params.get(
             "max_label_natr_multiplier",
-            QuickAdapterRegressorV3.MAX_LABEL_NATR_MULTIPLIER_DEFAULT,
+            DEFAULT_MAX_LABEL_NATR_MULTIPLIER,
         )
 
     @cached_property
@@ -2894,7 +2892,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             QuickAdapterRegressorV3._SCALER_TYPES_SET,
             QuickAdapterRegressorV3._SCALER_TYPES,
             ctx="scaler",
-            mode=_VALIDATION_MODES[1],  # "raise"
+            mode=_VALIDATION_RAISE,  # "raise"
         )
 
         feature_range = self.ft_params.get("range", QuickAdapterRegressorV3.RANGE_DEFAULT)
@@ -3100,26 +3098,26 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                 test_label_weights,
             ) = test_group
 
-        if feat_dict.get("reverse_train_test_order", False):
-            (
-                train_features,
-                test_features,
-                train_labels,
-                test_labels,
-                train_base_weights,
-                test_base_weights,
-                train_label_weights,
-                test_label_weights,
-            ) = QuickAdapterRegressorV3._reverse_train_test_order(
-                train_features,
-                test_features,
-                train_labels,
-                test_labels,
-                train_base_weights,
-                test_base_weights,
-                train_label_weights,
-                test_label_weights,
-            )
+        (
+            train_features,
+            test_features,
+            train_labels,
+            test_labels,
+            train_base_weights,
+            test_base_weights,
+            train_label_weights,
+            test_label_weights,
+        ) = QuickAdapterRegressorV3._maybe_reverse_train_test_order(
+            feat_dict,
+            train_features,
+            test_features,
+            train_labels,
+            test_labels,
+            train_base_weights,
+            test_base_weights,
+            train_label_weights,
+            test_label_weights,
+        )
 
         train_weights = QuickAdapterRegressorV3._compose_train_weights_with_support(
             train_base_weights,
@@ -4128,6 +4126,41 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             train_label_weights,
         )
 
+    @staticmethod
+    def _maybe_reverse_train_test_order(
+        feat_dict: dict[str, Any],
+        train_features: Any,
+        test_features: Any,
+        train_labels: Any,
+        test_labels: Any,
+        train_base_weights: Any,
+        test_base_weights: Any,
+        train_label_weights: Any,
+        test_label_weights: Any,
+    ) -> tuple[Any, ...]:
+        """Swap the train/test sides when ``reverse_train_test_order`` is set."""
+        if not feat_dict.get("reverse_train_test_order", False):
+            return (
+                train_features,
+                test_features,
+                train_labels,
+                test_labels,
+                train_base_weights,
+                test_base_weights,
+                train_label_weights,
+                test_label_weights,
+            )
+        return QuickAdapterRegressorV3._reverse_train_test_order(
+            train_features,
+            test_features,
+            train_labels,
+            test_labels,
+            train_base_weights,
+            test_base_weights,
+            train_label_weights,
+            test_label_weights,
+        )
+
     def _make_timeseries_split_datasets(
         self,
         filtered_dataframe: pd.DataFrame,
@@ -4232,26 +4265,26 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             else:
                 _log_known_at_none_once(dk.pair, "timeseries_split causal guard")
 
-        if feat_dict.get("reverse_train_test_order", False):
-            (
-                train_features,
-                test_features,
-                train_labels,
-                test_labels,
-                train_base_weights,
-                test_base_weights,
-                train_label_weights,
-                test_label_weights,
-            ) = QuickAdapterRegressorV3._reverse_train_test_order(
-                train_features,
-                test_features,
-                train_labels,
-                test_labels,
-                train_base_weights,
-                test_base_weights,
-                train_label_weights,
-                test_label_weights,
-            )
+        (
+            train_features,
+            test_features,
+            train_labels,
+            test_labels,
+            train_base_weights,
+            test_base_weights,
+            train_label_weights,
+            test_label_weights,
+        ) = QuickAdapterRegressorV3._maybe_reverse_train_test_order(
+            feat_dict,
+            train_features,
+            test_features,
+            train_labels,
+            test_labels,
+            train_base_weights,
+            test_base_weights,
+            train_label_weights,
+            test_label_weights,
+        )
 
         train_weights = QuickAdapterRegressorV3._compose_train_weights_with_support(
             train_base_weights,
@@ -5194,7 +5227,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         *,
         weights: NDArray[np.floating] | None = None,
         p: float | None = None,
-        mode: ValidationMode = _VALIDATION_MODES[2],  # "none"
+        mode: ValidationMode = _VALIDATION_NONE,  # "none"
         p_ctx: str = "p",
     ) -> NDArray[np.floating]:
         if distance_metric in QuickAdapterRegressorV3._POWER_MEAN_METRICS_SET:
@@ -5266,7 +5299,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                 distance_metric,
                 weights=weights,
                 p=p,
-                mode=_VALIDATION_MODES[0],  # "warn"
+                mode=_VALIDATION_WARN,  # "warn"
                 p_ctx="label_distance_p",
             )
             return np.abs(distances) if apply_abs else distances
@@ -5956,7 +5989,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                     label_weights_array,
                     original_n_objectives,
                     ctx="label_weights",
-                    mode=_VALIDATION_MODES[1],  # "raise"
+                    mode=_VALIDATION_RAISE,  # "raise"
                 )
                 sliced_weights = label_weights_array[objective_indices]
                 if not sliced_weights.any():
@@ -5975,7 +6008,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             label_weights,
             n_objectives,
             ctx="label_weights",
-            mode=_VALIDATION_MODES[1],  # "raise"
+            mode=_VALIDATION_RAISE,  # "raise"
         )
 
     @staticmethod
@@ -6104,14 +6137,14 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             distance_metric,
             self.ft_params.get("label_p_order"),
             ctx=f"label_p_order for {method}",
-            mode=_VALIDATION_MODES[2],  # "none"
+            mode=_VALIDATION_NONE,  # "none"
         )
         distance_kwargs = (
             QuickAdapterRegressorV3._prepare_distance_kwargs(
                 distance_metric,
                 weights=weights,
                 p=p,
-                mode=_VALIDATION_MODES[0],  # "warn"
+                mode=_VALIDATION_WARN,  # "warn"
                 metric_ctx=f"label_{category}_metric",
                 reference_matrix=normalized_matrix,
             )
@@ -6943,15 +6976,21 @@ def hp_objective(
     )
 
 
+def _finite_nanmedian_or_zero(values: Any) -> float:
+    """Median of finite values; 0.0 when the median is non-finite."""
+    median = np.nanmedian(np.asarray(values, dtype=float))
+    return float(median) if np.isfinite(median) else 0.0
+
+
 def label_objective(
     trial: optuna.trial.Trial,
     df: pd.DataFrame,
     fit_live_predictions_candles: int,
     candles_step: int,
-    min_label_period_candles: int = QuickAdapterRegressorV3.MIN_LABEL_PERIOD_CANDLES_DEFAULT,
-    max_label_period_candles: int = QuickAdapterRegressorV3.MAX_LABEL_PERIOD_CANDLES_DEFAULT,
-    min_label_natr_multiplier: float = QuickAdapterRegressorV3.MIN_LABEL_NATR_MULTIPLIER_DEFAULT,
-    max_label_natr_multiplier: float = QuickAdapterRegressorV3.MAX_LABEL_NATR_MULTIPLIER_DEFAULT,
+    min_label_period_candles: int = DEFAULT_MIN_LABEL_PERIOD_CANDLES,
+    max_label_period_candles: int = DEFAULT_MAX_LABEL_PERIOD_CANDLES,
+    min_label_natr_multiplier: float = DEFAULT_MIN_LABEL_NATR_MULTIPLIER,
+    max_label_natr_multiplier: float = DEFAULT_MAX_LABEL_NATR_MULTIPLIER,
 ) -> tuple[int, float, float, float, float, float, float]:
     min_label_period_candles, max_label_period_candles, candles_step = (
         get_min_max_label_period_candles(
@@ -7001,33 +7040,14 @@ def label_objective(
         logger=logger,
     )
 
-    median_amplitude = np.nanmedian(np.asarray(pivots_amplitudes, dtype=float))
-    if not np.isfinite(median_amplitude):
-        median_amplitude = 0.0
-
-    median_amplitude_threshold_ratio = np.nanmedian(
-        np.asarray(pivots_amplitude_threshold_ratios, dtype=float)
+    median_amplitude = _finite_nanmedian_or_zero(pivots_amplitudes)
+    median_amplitude_threshold_ratio = _finite_nanmedian_or_zero(pivots_amplitude_threshold_ratios)
+    median_volume_rate = _finite_nanmedian_or_zero(pivots_volume_rates)
+    median_speed = _finite_nanmedian_or_zero(pivots_speeds)
+    median_efficiency_ratio = _finite_nanmedian_or_zero(pivots_efficiency_ratios)
+    median_volume_weighted_efficiency_ratio = _finite_nanmedian_or_zero(
+        pivots_volume_weighted_efficiency_ratios
     )
-    if not np.isfinite(median_amplitude_threshold_ratio):
-        median_amplitude_threshold_ratio = 0.0
-
-    median_volume_rate = np.nanmedian(np.asarray(pivots_volume_rates, dtype=float))
-    if not np.isfinite(median_volume_rate):
-        median_volume_rate = 0.0
-
-    median_speed = np.nanmedian(np.asarray(pivots_speeds, dtype=float))
-    if not np.isfinite(median_speed):
-        median_speed = 0.0
-
-    median_efficiency_ratio = np.nanmedian(np.asarray(pivots_efficiency_ratios, dtype=float))
-    if not np.isfinite(median_efficiency_ratio):
-        median_efficiency_ratio = 0.0
-
-    median_volume_weighted_efficiency_ratio = np.nanmedian(
-        np.asarray(pivots_volume_weighted_efficiency_ratios, dtype=float)
-    )
-    if not np.isfinite(median_volume_weighted_efficiency_ratio):
-        median_volume_weighted_efficiency_ratio = 0.0
 
     return (
         len(pivots_indices),

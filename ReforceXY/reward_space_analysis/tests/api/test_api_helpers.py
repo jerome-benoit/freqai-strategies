@@ -231,6 +231,8 @@ class TestAPIAndHelpers(RewardSpaceTestBase):
             ["unrealized_pnl=true"],
             ["=5"],
             ["badpair"],
+            ["base_factor=inf"],
+            ["base_factor=nan"],
         ):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 parse_overrides(invalid)
@@ -245,21 +247,21 @@ class TestAPIAndHelpers(RewardSpaceTestBase):
         )
         self.assertGreater(len(df), 0)
         any_exit = df[df["reward_exit"] != 0].head(1)
-        if not any_exit.empty:
-            row = any_exit.iloc[0]
-            unrealized_pad = PARAMS.PNL_SMALL / 2
-            pnl = float(row["pnl"])
-            ctx = self.make_ctx(
-                pnl=pnl,
-                trade_duration=int(row["trade_duration"]),
-                idle_duration=int(row["idle_duration"]),
-                max_unrealized_profit=pnl + unrealized_pad,
-                min_unrealized_profit=pnl - unrealized_pad,
-                position=Positions.Long,
-                action=Actions.Long_exit,
-            )
-            breakdown = calculate_reward_with_defaults(ctx, self.DEFAULT_PARAMS)
-            self.assertFinite(breakdown.total)
+        self.assertFalse(any_exit.empty, "expected at least one exit row in simulated samples")
+        row = any_exit.iloc[0]
+        unrealized_pad = PARAMS.PNL_SMALL / 2
+        pnl = float(row["pnl"])
+        ctx = self.make_ctx(
+            pnl=pnl,
+            trade_duration=int(row["trade_duration"]),
+            idle_duration=int(row["idle_duration"]),
+            max_unrealized_profit=pnl + unrealized_pad,
+            min_unrealized_profit=pnl - unrealized_pad,
+            position=Positions.Long,
+            action=Actions.Long_exit,
+        )
+        breakdown = calculate_reward_with_defaults(ctx, self.DEFAULT_PARAMS)
+        self.assertFinite(breakdown.total)
 
     def test_simulate_samples_singleton_terminal_neutral_transition(self):
         """Return a valid terminal neutral row for a singleton simulation."""
@@ -536,6 +538,30 @@ class TestAPIAndHelpers(RewardSpaceTestBase):
         self.assertEqual(args.num_samples, SCENARIOS.SAMPLE_SIZE_SMALL)
         self.assertEqual(str(args.out_dir), "test_output")
 
+    def test_argument_parser_boolean_optional_actions(self):
+        """--no-action_masking / --no-strict_validation disable the default-on toggles."""
+        parser = build_argument_parser()
+        args = parser.parse_args(
+            [
+                "--num_samples",
+                str(SCENARIOS.SAMPLE_SIZE_SMALL),
+                "--out_dir",
+                "test_output",
+                "--no-action_masking",
+                "--no-strict_validation",
+                "--independent_observations",
+            ]
+        )
+        self.assertIs(args.action_masking, False)
+        self.assertIs(args.strict_validation, False)
+        self.assertIs(args.independent_observations, True)
+        defaults = parser.parse_args(
+            ["--num_samples", str(SCENARIOS.SAMPLE_SIZE_SMALL), "--out_dir", "test_output"]
+        )
+        self.assertIs(defaults.action_masking, True)
+        self.assertIs(defaults.strict_validation, True)
+        self.assertIs(defaults.independent_observations, False)
+
     def test_complete_statistical_analysis_writer(self):
         """Test write_complete_statistical_analysis function."""
         test_data = simulate_samples_with_defaults(
@@ -553,8 +579,10 @@ class TestAPIAndHelpers(RewardSpaceTestBase):
             )
             main_report = output_path / "statistical_analysis.md"
             self.assertTrue(main_report.exists(), "Main statistical analysis should be created")
+            self.assertIn("## 1.", main_report.read_text())
             feature_file = output_path / "feature_importance.csv"
             self.assertTrue(feature_file.exists(), "Feature importance should be created")
+            self.assertGreater(len(feature_file.read_text().splitlines()), 1)
 
 
 class TestPrivateFunctions(RewardSpaceTestBase):

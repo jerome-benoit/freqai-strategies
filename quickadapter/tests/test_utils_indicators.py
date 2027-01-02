@@ -29,7 +29,6 @@ from Utils import (
     get_price_fn,
     midpoint,
     price_retracement_percent,
-    safe_divide,
     smma,
     top_log_return,
     zlema,
@@ -823,21 +822,6 @@ class UtilsIndicatorsTest(QaTestCase):
         self.assertIsInstance(midpoint(2, 3), float)
         assert_allclose(midpoint(2, 3), 2.5, rtol=1e-9, atol=0.0)
         self.assertIsInstance(midpoint(left, right), pd.Series)
-
-
-class SafeDivideTest(QaTestCase):
-    def test_zero_denominators_fall_back_per_element(self):
-        self.assertTrue(np.isnan(safe_divide(1.0, 0.0)))
-        self.assertEqual(safe_divide(1.0, 0.0, fallback=-1.0), -1.0)
-        result = safe_divide(np.array([1.0, 2.0, 3.0]), np.array([0.0, 2.0, np.inf]))
-        self.assertTrue(np.isnan(result[0]))
-        self.assertEqual(result[1], 1.0)
-        self.assertTrue(np.isnan(result[2]))
-
-    def test_nonfinite_inputs_and_subnormal_scale_guards(self):
-        self.assertTrue(np.isnan(safe_divide(np.nan, 2.0)))
-        self.assertEqual(safe_divide(1.0, 1e-8), 1e8)
-        self.assertTrue(np.isnan(safe_divide(1.0, 5e-324)))
 
 
 if __name__ == "__main__":

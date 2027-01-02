@@ -24,7 +24,7 @@ from ..helpers import (
     run_relaxed_validation_adjustment_cases,
     run_strict_validation_failure_cases,
 )
-from ..test_base import make_ctx
+from ..test_base import RewardSpaceTestBase, make_ctx
 
 _raw_max_trade_duration = DEFAULT_MODEL_REWARD_PARAMETERS.get("max_trade_duration_candles")
 DEFAULT_MAX_TRADE_DURATION_CANDLES = (
@@ -376,7 +376,7 @@ def test_exit_factor_invariant_suite_grouped():
 
 
 @pytest.mark.robustness
-class FailSafelyGuardTest(_PyTestAdapter):
+class FailSafelyGuardTest(RewardSpaceTestBase):
     """Disabled / invalid / non-finite PBRS guards return exactly 0.0."""
 
     def test_hold_potential_disabled_returns_zero(self):

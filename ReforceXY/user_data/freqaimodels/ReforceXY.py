@@ -956,7 +956,10 @@ class ReforceXY(BaseReinforcementLearningModel):
     DEFAULT_BASE_FACTOR: Final[float] = 100.0
     DEFAULT_DISCOUNT_GAMMA: Final[float] = 0.95
     DEFAULT_SEED: Final[int] = 42
-    DEFAULT_OPTUNA_SEED: Final[int] = DEFAULT_SEED
+    DEFAULT_TEST_SIZE: Final[float] = 0.1
+    DEFAULT_OPTUNA_TIMEOUT_HOURS: Final[int] = 0
+    DEFAULT_OPTUNA_N_TRIALS: Final[int] = 100
+    DEFAULT_OPTUNA_N_STARTUP_TRIALS: Final[int] = 15
     DEFAULT_N_ENVS: Final[int] = 1
     DEFAULT_N_EVAL_ENVS: Final[int] = 1
     DEFAULT_FRAME_STACKING: Final[int] = 0
@@ -1019,6 +1022,9 @@ class ReforceXY(BaseReinforcementLearningModel):
         *_SCHEDULE_TYPES_KNOWN,
         "unknown",
     )
+    _SCHEDULE_LINEAR: Final[ScheduleTypeKnown] = _SCHEDULE_TYPES[0]  # "linear"
+    _SCHEDULE_CONSTANT: Final[ScheduleTypeKnown] = _SCHEDULE_TYPES[1]  # "constant"
+    _SCHEDULE_UNKNOWN: Final[ScheduleType] = _SCHEDULE_TYPES[2]  # "unknown"
     _EXIT_POTENTIAL_MODES: Final[tuple[ExitPotentialMode, ...]] = (
         "canonical",
         "non_canonical",
@@ -1067,6 +1073,8 @@ class ReforceXY(BaseReinforcementLearningModel):
     }
     _NET_ARCH_SIZES: Final[tuple[NetArchSize, ...]] = tuple(_NET_ARCH_WIDTHS)
     _STORAGE_BACKENDS: Final[tuple[StorageBackend, ...]] = ("sqlite", "file")
+    _STORAGE_SQLITE: Final[StorageBackend] = _STORAGE_BACKENDS[0]  # "sqlite"
+    _STORAGE_FILE: Final[StorageBackend] = _STORAGE_BACKENDS[1]  # "file"
     _SAMPLERS: Final[_OptunaSamplers] = _OptunaSamplers()
     _JOURNAL_TAIL_PROBE_BYTES: Final[int] = 64 * 1024
     _JOURNAL_OP_CODE_KEY: Final[str] = "op_code"
@@ -1146,11 +1154,17 @@ class ReforceXY(BaseReinforcementLearningModel):
         self.hyperopt: bool = (
             self.freqai_info.get("enabled", False)
             and self.rl_config_optuna.get("enabled", False)
-            and self.data_split_parameters.get("test_size", 0.1) > 0
+            and self.data_split_parameters.get("test_size", ReforceXY.DEFAULT_TEST_SIZE) > 0
         )
-        self.optuna_timeout_hours: float = self.rl_config_optuna.get("timeout_hours", 0)
-        self.optuna_n_trials: int = self.rl_config_optuna.get("n_trials", 100)
-        self.optuna_n_startup_trials: int = self.rl_config_optuna.get("n_startup_trials", 15)
+        self.optuna_timeout_hours: float = self.rl_config_optuna.get(
+            "timeout_hours", ReforceXY.DEFAULT_OPTUNA_TIMEOUT_HOURS
+        )
+        self.optuna_n_trials: int = self.rl_config_optuna.get(
+            "n_trials", ReforceXY.DEFAULT_OPTUNA_N_TRIALS
+        )
+        self.optuna_n_startup_trials: int = self.rl_config_optuna.get(
+            "n_startup_trials", ReforceXY.DEFAULT_OPTUNA_N_STARTUP_TRIALS
+        )
         self.optuna_purge_period: int = int(
             self.rl_config_optuna.get("purge_period", ReforceXY.DEFAULT_OPTUNA_PURGE_PERIOD)
         )
@@ -1630,7 +1644,7 @@ class ReforceXY(BaseReinforcementLearningModel):
                 check_env(_train_env_check)
             finally:
                 _train_env_check.close()
-            if self.data_split_parameters.get("test_size", 0.1) > 0:
+            if self.data_split_parameters.get("test_size", ReforceXY.DEFAULT_TEST_SIZE) > 0:
                 _eval_env_check = MyRLEnv(
                     df=test_df,
                     prices=prices_test,
@@ -1666,7 +1680,7 @@ class ReforceXY(BaseReinforcementLearningModel):
             if isinstance(lr, (int, float)):
                 lr = float(lr)
                 model_params["learning_rate"] = get_schedule(
-                    cast("ScheduleTypeKnown", ReforceXY._SCHEDULE_TYPES[0]), lr
+                    cast("ScheduleTypeKnown", ReforceXY._SCHEDULE_LINEAR), lr
                 )
                 logger.info(
                     "Config [global]: learning rate linear schedule enabled, initial=%.6f",
@@ -1679,7 +1693,7 @@ class ReforceXY(BaseReinforcementLearningModel):
             if isinstance(cr, (int, float)):
                 cr = float(cr)
                 model_params["clip_range"] = get_schedule(
-                    cast("ScheduleTypeKnown", ReforceXY._SCHEDULE_TYPES[0]), cr
+                    cast("ScheduleTypeKnown", ReforceXY._SCHEDULE_LINEAR), cr
                 )
                 logger.info(
                     "Config [global]: clip range linear schedule enabled, initial=%.2f",
@@ -3014,17 +3028,17 @@ class ReforceXY(BaseReinforcementLearningModel):
         storage_dir = self.full_path
         storage_filename = f"optuna-{pair.split('/')[0]}"
         storage_backend: StorageBackend = self.rl_config_optuna.get(
-            "storage", ReforceXY._STORAGE_BACKENDS[0]
+            "storage", ReforceXY._STORAGE_SQLITE
         )  # "sqlite"
         # "sqlite"
-        if storage_backend == ReforceXY._STORAGE_BACKENDS[0]:
+        if storage_backend == ReforceXY._STORAGE_SQLITE:
             storage = RDBStorage(
                 url=f"sqlite:///{storage_dir}/{storage_filename}.sqlite",
                 heartbeat_interval=60,
                 failed_trial_callback=RetryFailedTrialCallback(max_retry=3),
             )
         # "file"
-        elif storage_backend == ReforceXY._STORAGE_BACKENDS[1]:
+        elif storage_backend == ReforceXY._STORAGE_FILE:
             storage = ReforceXY._create_recovered_journal_storage(
                 storage_dir / f"{storage_filename}.log"
             )
@@ -3053,7 +3067,7 @@ class ReforceXY(BaseReinforcementLearningModel):
                 f"Valid: {', '.join(ReforceXY._SAMPLERS)}"
             )
         sampler = cast("SamplerType", sampler_value)
-        seed = self.rl_config_optuna.get("seed", ReforceXY.DEFAULT_OPTUNA_SEED)
+        seed = self.rl_config_optuna.get("seed", ReforceXY.DEFAULT_SEED)
         match sampler:
             case ReforceXY._SAMPLERS.tpe:
                 logger.info(
@@ -3633,7 +3647,9 @@ class ReforceXY(BaseReinforcementLearningModel):
                 env_info=env_info,
             )
             for i in range(
-                self.n_eval_envs if self.data_split_parameters.get("test_size", 0.1) > 0 else 0
+                self.n_eval_envs
+                if self.data_split_parameters.get("test_size", ReforceXY.DEFAULT_TEST_SIZE) > 0
+                else 0
             )
         ]
 
@@ -3902,9 +3918,9 @@ class ReforceXY(BaseReinforcementLearningModel):
         """Evaluate a schedule value at the current progress."""
         schedule_type, _, _ = get_schedule_type(schedule)
         try:
-            if schedule_type == ReforceXY._SCHEDULE_TYPES[0]:  # "linear"
+            if schedule_type == ReforceXY._SCHEDULE_LINEAR:  # "linear"
                 return float(schedule(progress_remaining))
-            if schedule_type == ReforceXY._SCHEDULE_TYPES[1]:  # "constant"
+            if schedule_type == ReforceXY._SCHEDULE_CONSTANT:  # "constant"
                 if callable(schedule):
                     return float(schedule(0.0))
                 if isinstance(schedule, (int, float)):
@@ -3936,7 +3952,7 @@ class ReforceXY(BaseReinforcementLearningModel):
                 raise ValueError(f"Hyperopt [{model_type}]: missing '{param}' in params")
         cr = optuna_params.get("clip_range")
         cr = get_schedule(
-            optuna_params.get("cr_schedule", ReforceXY._SCHEDULE_TYPES[1]),
+            optuna_params.get("cr_schedule", ReforceXY._SCHEDULE_CONSTANT),
             float(cr),
         )  # default: "constant"
 
@@ -5428,33 +5444,6 @@ class MyRLEnv(Base5ActionRLEnv):
     def action_masks(self) -> NDArray[np.bool_]:
         return ReforceXY.get_action_masks(self.can_short, self._position)
 
-    def get_feature_value(
-        self,
-        name: str,
-        period: int = 0,
-        shift: int = 0,
-        pair: str = "",
-        timeframe: str = "",
-        raw: bool = True,
-    ) -> float:
-        """
-        Get feature value
-        """
-        feature_parts = [name]
-        if period:
-            feature_parts.append(f"_{period}")
-        if shift:
-            feature_parts.append(f"_shift-{shift}")
-        if pair:
-            feature_parts.append(f"_{pair.replace(':', '')}")
-        if timeframe:
-            feature_parts.append(f"_{timeframe}")
-        feature_col = "".join(feature_parts)
-
-        if not raw:
-            return self.signal_features[feature_col].iloc[self._current_tick]
-        return self.raw_features[feature_col].iloc[self._current_tick]
-
     def get_idle_duration(self) -> int:
         if self._position != Positions.Neutral:
             return 0
@@ -6259,38 +6248,38 @@ def get_schedule_type(
     if isinstance(schedule, (int, float)):
         try:
             schedule = float(schedule)
-            return ReforceXY._SCHEDULE_TYPES[1], schedule, schedule  # "constant"
+            return ReforceXY._SCHEDULE_CONSTANT, schedule, schedule  # "constant"
         except Exception:
-            return ReforceXY._SCHEDULE_TYPES[1], np.nan, np.nan  # "constant"
+            return ReforceXY._SCHEDULE_CONSTANT, np.nan, np.nan  # "constant"
     elif isinstance(schedule, ConstantSchedule):
         try:
             return (
-                ReforceXY._SCHEDULE_TYPES[1],
+                ReforceXY._SCHEDULE_CONSTANT,
                 schedule(1.0),
                 schedule(0.0),
             )  # "constant"
         except Exception:
-            return ReforceXY._SCHEDULE_TYPES[1], np.nan, np.nan  # "constant"
+            return ReforceXY._SCHEDULE_CONSTANT, np.nan, np.nan  # "constant"
     elif isinstance(schedule, SimpleLinearSchedule):
         try:
             return (
-                ReforceXY._SCHEDULE_TYPES[0],
+                ReforceXY._SCHEDULE_LINEAR,
                 schedule(1.0),
                 schedule(0.0),
             )  # "linear"
         except Exception:
-            return ReforceXY._SCHEDULE_TYPES[0], np.nan, np.nan  # "linear"
+            return ReforceXY._SCHEDULE_LINEAR, np.nan, np.nan  # "linear"
 
-    return ReforceXY._SCHEDULE_TYPES[2], np.nan, np.nan  # "unknown"
+    return ReforceXY._SCHEDULE_UNKNOWN, np.nan, np.nan
 
 
 def get_schedule(
     schedule_type: ScheduleTypeKnown,
     initial_value: float,
 ) -> Callable[[float], float]:
-    if schedule_type == ReforceXY._SCHEDULE_TYPES[0]:  # "linear"
+    if schedule_type == ReforceXY._SCHEDULE_LINEAR:  # "linear"
         return SimpleLinearSchedule(initial_value)
-    elif schedule_type == ReforceXY._SCHEDULE_TYPES[1]:  # "constant"
+    elif schedule_type == ReforceXY._SCHEDULE_CONSTANT:  # "constant"
         return ConstantSchedule(initial_value)
     else:
         return ConstantSchedule(initial_value)
@@ -6340,7 +6329,7 @@ def convert_optuna_params_to_model_params(
     if lr is None:
         raise ValueError(f"Hyperopt [{model_type}]: missing 'learning_rate' in params")
     lr = get_schedule(
-        optuna_params.get("lr_schedule", ReforceXY._SCHEDULE_TYPES[1]), float(lr)
+        optuna_params.get("lr_schedule", ReforceXY._SCHEDULE_CONSTANT), float(lr)
     )  # default: "constant"
 
     if ReforceXY._MODEL_TYPE_PPO in model_type:  # "PPO"
@@ -6358,6 +6347,19 @@ def convert_optuna_params_to_model_params(
 
     model_params["policy_kwargs"] = policy_kwargs
     return model_params
+
+
+def _common_model_optuna_params(trial: Trial) -> dict[str, Any]:
+    """Network architecture suggestions shared by PPO and DQN samplers."""
+    return {
+        "net_arch": trial.suggest_categorical("net_arch", list(ReforceXY._NET_ARCH_SIZES)),
+        "activation_fn": trial.suggest_categorical(
+            "activation_fn", list(ReforceXY._ACTIVATION_FUNCTIONS)
+        ),
+        "optimizer_class": trial.suggest_categorical(
+            "optimizer_class", list(ReforceXY._OPTIMIZER_CLASSES_OPTUNA)
+        ),
+    }
 
 
 def get_common_ppo_optuna_params(trial: Trial) -> dict[str, Any]:
@@ -6384,13 +6386,7 @@ def get_common_ppo_optuna_params(trial: Trial) -> dict[str, Any]:
             "target_kl", [None, 0.003, 0.01, 0.015, 0.02, 0.03, 0.04, 0.1]
         ),
         "ortho_init": trial.suggest_categorical("ortho_init", [True, False]),
-        "net_arch": trial.suggest_categorical("net_arch", list(ReforceXY._NET_ARCH_SIZES)),
-        "activation_fn": trial.suggest_categorical(
-            "activation_fn", list(ReforceXY._ACTIVATION_FUNCTIONS)
-        ),
-        "optimizer_class": trial.suggest_categorical(
-            "optimizer_class", list(ReforceXY._OPTIMIZER_CLASSES_OPTUNA)
-        ),
+        **_common_model_optuna_params(trial),
     }
 
 
@@ -6458,13 +6454,7 @@ def get_common_dqn_optuna_params(trial: Trial) -> dict[str, Any]:
         "learning_starts": trial.suggest_categorical(
             "learning_starts", [500, 1000, 2000, 5000, 10000, 25000, 50000]
         ),
-        "net_arch": trial.suggest_categorical("net_arch", list(ReforceXY._NET_ARCH_SIZES)),
-        "activation_fn": trial.suggest_categorical(
-            "activation_fn", list(ReforceXY._ACTIVATION_FUNCTIONS)
-        ),
-        "optimizer_class": trial.suggest_categorical(
-            "optimizer_class", list(ReforceXY._OPTIMIZER_CLASSES_OPTUNA)
-        ),
+        **_common_model_optuna_params(trial),
     }
 
 
