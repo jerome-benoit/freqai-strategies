@@ -1331,6 +1331,8 @@ def _resolve_reward_targets(
         profit_aim = _get_float_param(params, "profit_aim", float(profit_aim))
     if "risk_reward_ratio" in params:
         risk_reward_ratio = _get_float_param(params, "risk_reward_ratio", float(risk_reward_ratio))
+    elif "rr" in params:
+        risk_reward_ratio = _get_float_param(params, "rr", float(risk_reward_ratio))
     return (
         base_factor,
         profit_aim,
@@ -3799,6 +3801,7 @@ def distribution_diagnostics(
     df: pd.DataFrame,
     *,
     independent_observations: bool = False,
+    seed: int | None = None,
     strict_diagnostics: bool = False,
 ) -> dict[str, Any]:
     """Return moments and normality diagnostics for available numeric columns.
@@ -4841,6 +4844,7 @@ def _compute_enhanced_statistics(
     )
     dist_diagnostics = distribution_diagnostics(
         df,
+        seed=test_seed,
         strict_diagnostics=strict_diagnostics,
         independent_observations=independent_observations,
     )
@@ -5098,7 +5102,7 @@ def _write_relationship_stats(f: Any, ctx: _ReportContext) -> None:
         f.write(_df_to_md(exit_df, index_name=exit_df.index.name, ndigits=6))
 
     f.write("### 3.4 Correlation Matrix\n\n")
-    f.write("Pearson correlation coefficients between key metrics:\n\n")
+    f.write("Spearman rank correlation coefficients between key metrics:\n\n")
     corr_df = relationship_stats["correlation"].copy()
     if corr_df.index.name is None:
         corr_df.index.name = "feature"
