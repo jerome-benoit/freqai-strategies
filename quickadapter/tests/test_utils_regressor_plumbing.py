@@ -1,7 +1,6 @@
 """Regressor refit, evaluation-set, CatBoost and NGBoost plumbing contracts; requires the Freqtrade QA image."""
 
 import unittest
-from pathlib import Path
 from typing import Any
 from unittest import mock
 

@@ -1,7 +1,6 @@
 """Unit tests for the implementation fingerprint identity helper."""
 
 import unittest
-from pathlib import Path
 from unittest import mock
 
 import BacktestIdentity

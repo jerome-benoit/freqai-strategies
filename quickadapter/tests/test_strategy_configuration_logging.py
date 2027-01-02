@@ -3,7 +3,7 @@
 import unittest
 from typing import Any
 
-from qa_support import QaTestCase, temporary_directory, model_config, temporary_directory
+from qa_support import QaTestCase, model_config, temporary_directory
 from QuickAdapterV3 import (
     COMBINED_AGGREGATIONS,
     FILL_BANDWIDTHS,
