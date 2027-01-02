@@ -387,7 +387,7 @@ class _EnumValidator:
     def __call__(self, value: Any) -> bool:
         return value in self.valid_values
 
-    def message(self, param: str) -> str:  # param required by validator interface
+    def message(self, _param: str) -> str:
         return f"supported values are {', '.join(self.valid_values)}"
 
 
@@ -426,7 +426,7 @@ class _NumericValidator:
             return False
         return not self._above_maximum(value)
 
-    def message(self, param: str) -> str:  # param required by validator interface
+    def message(self, _param: str) -> str:
         parts = []
         if self.require_int:
             parts.append("must be an integer")
@@ -457,7 +457,7 @@ class _RangeValidator:
             return False
         return not (self.max_bound is not None and value[1] > self.max_bound)
 
-    def message(self, param: str) -> str:  # param required by validator interface
+    def message(self, _param: str) -> str:
         if self.min_bound is not None and self.max_bound is not None:
             return f"must be (low, high) with {self.min_bound} <= low < high <= {self.max_bound}"
         return "must be (low, high) with low < high"
@@ -470,7 +470,7 @@ class _DictValidator:
     def __call__(self, value: Any) -> bool:
         return isinstance(value, dict)
 
-    def message(self, param: str) -> str:  # param required by validator interface
+    def message(self, _param: str) -> str:
         return "must be a mapping"
 
 
@@ -479,7 +479,7 @@ class _BoolValidator:
     def __call__(self, value: Any) -> bool:
         return isinstance(value, bool)
 
-    def message(self, param: str) -> str:  # param required by validator interface
+    def message(self, _param: str) -> str:
         return "must be a boolean"
 
 
