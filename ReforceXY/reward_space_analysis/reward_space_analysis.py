@@ -2312,7 +2312,7 @@ def simulate_samples(
     return df
 
 
-def _check_masked_action_invariants(df: pd.DataFrame) -> None:
+def _validate_masked_action_invariants(df: pd.DataFrame) -> None:
     """Masked sampling must only emit actions legal for the current position."""
     illegal = [
         (
@@ -2348,7 +2348,7 @@ def _check_masked_action_invariants(df: pd.DataFrame) -> None:
             raise AssertionError(f"Sim: {len(violations)} {label}")
 
 
-def _check_unmasked_position_invariants(df: pd.DataFrame) -> None:
+def _validate_unmasked_position_invariants(df: pd.DataFrame) -> None:
     """Invalid unmasked actions must not change position before liquidation."""
     changed_on_invalid = df[
         df["is_invalid"].eq(1.0)
@@ -2359,7 +2359,7 @@ def _check_unmasked_position_invariants(df: pd.DataFrame) -> None:
         raise AssertionError(f"Sim: {len(changed_on_invalid)} invalid actions changed position")
 
 
-def _check_duration_and_pnl_invariants(df: pd.DataFrame, eps_pnl: float) -> None:
+def _validate_duration_and_pnl_invariants(df: pd.DataFrame, eps_pnl: float) -> None:
     """Duration and neutral-state PnL invariants."""
     neutral_with_trade = df[
         (df["position"] == Positions.Neutral.value) & (df["trade_duration"] > 0)
@@ -2378,7 +2378,7 @@ def _check_duration_and_pnl_invariants(df: pd.DataFrame, eps_pnl: float) -> None
         raise AssertionError(f"Sim: {len(neutral_with_pnl)} Neutral positions with non-zero pnl")
 
 
-def _check_exit_reward_invariants(df: pd.DataFrame, eps_reward: float) -> None:
+def _validate_exit_reward_invariants(df: pd.DataFrame, eps_reward: float) -> None:
     """Exit rewards belong to voluntary exits or proven terminal liquidations."""
     voluntary_exit = (
         df["position"].eq(Positions.Long.value) & df["action"].eq(Actions.Long_exit.value)
@@ -2407,7 +2407,7 @@ def _check_exit_reward_invariants(df: pd.DataFrame, eps_reward: float) -> None:
         )
 
 
-def _check_bounded_pnl_invariant(df: pd.DataFrame, thr_extreme: float, eps_pnl: float) -> None:
+def _validate_bounded_pnl_invariant(df: pd.DataFrame, thr_extreme: float, eps_pnl: float) -> None:
     """Fee-adjusted prices can differ from the nominal fee product by a few ULPs."""
     extreme_pnl = df[df["pnl"].abs() > thr_extreme + eps_pnl]
     if len(extreme_pnl) > 0:
@@ -2427,12 +2427,12 @@ def _validate_simulation_invariants(df: pd.DataFrame, params: RewardParams) -> N
         (1.0 + entry_fee_rate) * (1.0 + exit_fee_rate) - 1.0,
     )
     if _get_bool_param(params, "action_masking", True):
-        _check_masked_action_invariants(df)
+        _validate_masked_action_invariants(df)
     else:
-        _check_unmasked_position_invariants(df)
-    _check_duration_and_pnl_invariants(df, eps_pnl)
-    _check_exit_reward_invariants(df, eps_reward)
-    _check_bounded_pnl_invariant(df, thr_extreme, eps_pnl)
+        _validate_unmasked_position_invariants(df)
+    _validate_duration_and_pnl_invariants(df, eps_pnl)
+    _validate_exit_reward_invariants(df, eps_reward)
+    _validate_bounded_pnl_invariant(df, thr_extreme, eps_pnl)
 
 
 def _compute_summary_stats(df: pd.DataFrame) -> dict[str, Any]:
@@ -4898,14 +4898,7 @@ class _ReportContext:
     risk_reward_ratio: float
     real_df: pd.DataFrame | None
     independent_observations: bool
-    adjust_method: str
-    stats_seed: int | None
-    strict_diagnostics: bool
-    bootstrap_resamples: int
-    skip_partial_dependence: bool
-    skip_feature_analysis: bool
-    rf_n_jobs: int
-    perm_n_jobs: int
+    options: _StatisticalReportOptions
     reward_params: RewardParams
     classification_metadata_available: bool
     classification_metadata_valid: bool
@@ -4969,14 +4962,14 @@ def _write_run_configuration(f: Any, ctx: _ReportContext) -> None:
         ctx.reward_params, max_trade_duration_candles=ctx.max_trade_duration_candles
     )
     f.write(f"| max_idle_duration_candles | {Decimal(max_idle_duration_candles)} |\n")
-    f.write(f"| strict_diagnostics | {ctx.strict_diagnostics} |\n")
-    f.write(f"| skip_feature_analysis | {ctx.skip_feature_analysis} |\n")
-    f.write(f"| skip_partial_dependence | {ctx.skip_partial_dependence} |\n")
-    f.write(f"| rf_n_jobs | {ctx.rf_n_jobs} |\n")
-    f.write(f"| perm_n_jobs | {ctx.perm_n_jobs} |\n")
+    f.write(f"| strict_diagnostics | {ctx.options.strict_diagnostics} |\n")
+    f.write(f"| skip_feature_analysis | {ctx.options.skip_feature_analysis} |\n")
+    f.write(f"| skip_partial_dependence | {ctx.options.skip_partial_dependence} |\n")
+    f.write(f"| rf_n_jobs | {ctx.options.rf_n_jobs} |\n")
+    f.write(f"| perm_n_jobs | {ctx.options.perm_n_jobs} |\n")
     if ctx.independent_observations:
-        f.write(f"| bootstrap_resamples | {ctx.bootstrap_resamples} |\n")
-        f.write(f"| pvalue_adjust_method | {ctx.adjust_method} |\n")
+        f.write(f"| bootstrap_resamples | {ctx.options.bootstrap_resamples} |\n")
+        f.write(f"| pvalue_adjust_method | {ctx.options.adjust_method} |\n")
     f.write("|  |  |\n")
 
 
@@ -5442,8 +5435,8 @@ def _pbrs_invariance_note(
 def _write_feature_importance(f: Any, ctx: _ReportContext) -> None:
     """Section 4: feature importance analysis."""
     df = ctx.df
-    skip_feature_analysis = ctx.skip_feature_analysis
-    skip_partial_dependence = ctx.skip_partial_dependence
+    skip_feature_analysis = ctx.options.skip_feature_analysis
+    skip_partial_dependence = ctx.options.skip_partial_dependence
     importance_df = ctx.importance_df
     analysis_stats = ctx.analysis_stats
     computed_partial_dependence = ctx.computed_partial_dependence
@@ -5558,7 +5551,7 @@ def _write_hypothesis_tests(f: Any, ctx: _ReportContext) -> None:
 def _write_bootstrap_ci(f: Any, ctx: _ReportContext) -> None:
     """Section 5.2: bootstrap confidence intervals."""
     bootstrap_ci = ctx.bootstrap_ci
-    bootstrap_resamples = ctx.bootstrap_resamples
+    bootstrap_resamples = ctx.options.bootstrap_resamples
 
     # Bootstrap CI
     if bootstrap_ci:
@@ -5668,7 +5661,7 @@ def _write_distribution_diagnostic_column(
 def _write_report_footer(f: Any, ctx: _ReportContext) -> None:
     """Summary and generated-files footer."""
     df = ctx.df
-    skip_feature_analysis = ctx.skip_feature_analysis
+    skip_feature_analysis = ctx.options.skip_feature_analysis
     independent_observations = ctx.independent_observations
     distribution_shift = ctx.distribution_shift
     distribution_shift_unavailable = ctx.distribution_shift_unavailable
@@ -5860,14 +5853,7 @@ def write_complete_statistical_analysis(
         risk_reward_ratio=risk_reward_ratio,
         real_df=real_df,
         independent_observations=independent_observations,
-        adjust_method=adjust_method,
-        stats_seed=stats_seed,
-        strict_diagnostics=strict_diagnostics,
-        bootstrap_resamples=bootstrap_resamples,
-        skip_partial_dependence=skip_partial_dependence,
-        skip_feature_analysis=skip_feature_analysis,
-        rf_n_jobs=rf_n_jobs,
-        perm_n_jobs=perm_n_jobs,
+        options=opts,
         reward_params=reward_params,
         classification_metadata_available=classification_metadata_available,
         classification_metadata_valid=classification_metadata_valid,
