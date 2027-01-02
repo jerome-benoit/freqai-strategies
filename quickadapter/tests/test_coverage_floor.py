@@ -23,7 +23,7 @@ NAMESPACE_PACKAGES = "include_namespace_packages"
 OMIT = "omit"
 # The lowest floor the project will accept. Raising it is free; dropping below this is the
 # silent gate disabling that `.coveragerc` and README.md:532 both forbid.
-MINIMUM_FLOOR = 68.0
+MINIMUM_FLOOR = 80.0
 PRAGMA = re.compile(r"#\s*pragma\s*:?\s*no\s*(?:cover|branch)\b", re.IGNORECASE)
 INCLUDE = "include"
 MEASURED_TREE = REPO_ROOT / "quickadapter" / "user_data"
@@ -380,7 +380,7 @@ class CoverageGuardRegressionTest(QaTestCase):
 
     def test_floor_boundary_uses_actual_guard(self):
         text = COVERAGERC.read_text()
-        for floor, valid in ((67, False), (68, True)):
+        for floor, valid in ((79, False), (80, True)):
             with self.subTest(floor=floor):
                 changed = re.sub(r"(?m)^fail_under\s*=.*$", f"fail_under = {floor}", text)
                 self.assertEqual(self._run_guard(changed, "test_the_floor_is_never_lowered"), valid)
@@ -409,9 +409,9 @@ class CoverageGuardRegressionTest(QaTestCase):
             ("", False),
             ("# measured 76.0%", False),
             ("# measured 2026-10-02", False),
-            ("# measured 2026-10-02 at 67.9%", False),
-            ("# measured 2026-10-02 at 76.0% PROVISIONAL", False),
-            ("# measured 2000-01-01 at 76.0%", True),
+            ("# measured 2026-10-02 at 79.9%", False),
+            ("# measured 2026-10-02 at 89.4% PROVISIONAL", False),
+            ("# measured 2000-01-01 at 80.0%", True),
         ):
             with self.subTest(annotation=annotation):
                 text = "\n".join(
