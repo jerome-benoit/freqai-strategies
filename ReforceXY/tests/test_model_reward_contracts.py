@@ -1,12 +1,11 @@
 """Reward costs, numerical boundaries and the native model-selection objective."""
 
 import math
-import tempfile
 from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
-from qa_support import PAIR, QaTestCase, model_config
+from qa_support import PAIR, QaTestCase, model_config, temporary_directory
 from sb3_contrib.common.maskable.evaluation import evaluate_policy
 
 from ReforceXY.user_data.freqaimodels.ReforceXY import (
@@ -186,7 +185,7 @@ class RewardContractsTest(QaTestCase):
             for stacking in (0, 2):
                 with (
                     self.subTest(ratio=ratio, stacking=stacking),
-                    tempfile.TemporaryDirectory() as temp,
+                    temporary_directory() as temp,
                 ):
                     config = model_config(
                         temp,
@@ -234,7 +233,7 @@ class RewardContractsTest(QaTestCase):
                     model.close_envs()
 
     def test_evaluation_retains_entry_and_terminal_exit_additives(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with temporary_directory() as temp:
             fee = 0.001
             config = model_config(
                 temp,
@@ -274,7 +273,7 @@ class RewardContractsTest(QaTestCase):
         for multiprocessing in (False, True):
             with (
                 self.subTest(multiprocessing=multiprocessing),
-                tempfile.TemporaryDirectory() as temp,
+                temporary_directory() as temp,
             ):
                 base = 2**25
                 small_mark = 150.0 * (1.0 + 1.0 / base)

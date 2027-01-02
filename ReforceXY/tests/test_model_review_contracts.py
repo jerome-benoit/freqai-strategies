@@ -2,7 +2,6 @@
 
 import copy
 import math
-import tempfile
 from datetime import datetime as dt
 from datetime import timedelta, timezone
 from pathlib import Path
@@ -13,7 +12,7 @@ import numpy as np
 import pandas as pd
 from freqtrade.freqai.data_drawer import FreqaiDataDrawer
 from freqtrade.freqai.data_kitchen import FreqaiDataKitchen
-from qa_support import QaTestCase, RecordingPolicy, model_config
+from qa_support import QaTestCase, RecordingPolicy, model_config, temporary_directory
 from sb3_contrib import MaskablePPO
 
 from ReforceXY.user_data.freqaimodels.ReforceXY import (
@@ -27,9 +26,10 @@ from ReforceXY.user_data.freqaimodels.ReforceXY import (
 
 class ReviewContractsTest(QaTestCase):
     def model(self, *, hold=False):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        config = model_config(temp.name)
+        _temp = temporary_directory()
+        directory = _temp.__enter__()
+        self.addCleanup(_temp.__exit__, None, None, None)
+        config = model_config(directory)
         config["freqai"]["rl_config"]["model_reward_parameters"]["hold_potential_enabled"] = hold
         config["freqai"]["continual_learning"] = False
         config["freqai"]["rl_config_optuna"] = {"enabled": False}
@@ -42,7 +42,7 @@ class ReviewContractsTest(QaTestCase):
 
     def test_training_preserves_raw_prices_and_returns_best_checkpoint(self):
         for drop in (False, True):
-            with self.subTest(drop_ohlc_from_features=drop), tempfile.TemporaryDirectory() as temp:
+            with self.subTest(drop_ohlc_from_features=drop), temporary_directory() as temp:
                 config = model_config(temp)
                 config["freqai"]["rl_config"]["drop_ohlc_from_features"] = drop
                 model = ReforceXY(config=config)
@@ -51,7 +51,7 @@ class ReviewContractsTest(QaTestCase):
                 model.get_state_info = lambda pair: (0.5, 0.0, 0)
                 self.addCleanup(model.close_envs)
                 dk = FreqaiDataKitchen(config, live=True, pair="BTC/USDT")
-                dk.data_path = Path(temp) / "fit"
+                dk.data_path = temp / "fit"
                 dk.data_path.mkdir()
                 dk.model_filename = "cb_btc_123"
                 dk.label_list = ["&-action"]
@@ -107,7 +107,7 @@ class ReviewContractsTest(QaTestCase):
                     eval_env.close()
 
     def test_training_without_holdout_keeps_all_rows_and_no_eval_environment(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with temporary_directory() as temp:
             config = model_config(temp)
             config["freqai"]["data_split_parameters"]["test_size"] = 0
             model = ReforceXY(config=config)
@@ -116,7 +116,7 @@ class ReviewContractsTest(QaTestCase):
             model.get_state_info = lambda pair: (0.5, 0.0, 0)
             self.addCleanup(model.close_envs)
             dk = FreqaiDataKitchen(config, live=True, pair="BTC/USDT")
-            dk.data_path = Path(temp) / "fit"
+            dk.data_path = temp / "fit"
             dk.data_path.mkdir()
             dk.model_filename = "cb_btc_no_holdout"
             dk.label_list = ["&-action"]
@@ -307,14 +307,14 @@ class ReviewContractsTest(QaTestCase):
         from optuna import create_study
         from sb3_contrib.common.maskable.evaluation import evaluate_policy
 
-        with tempfile.TemporaryDirectory() as temp:
+        with temporary_directory() as temp:
             config = model_config(temp)
             config["freqai"]["continual_learning"] = True
             config["freqai"]["model_training_parameters"]["gamma"] = 0.91
 
             def kitchen(window):
                 dk = FreqaiDataKitchen(config, live=True, pair="BTC/USDT")
-                dk.data_path = Path(temp) / window
+                dk.data_path = temp / window
                 dk.data_path.mkdir()
                 dk.model_filename = f"cb_btc_{window}"
                 dk.label_list = ["&-action"]

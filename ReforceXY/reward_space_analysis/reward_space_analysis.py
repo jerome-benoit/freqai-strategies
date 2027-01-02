@@ -2861,17 +2861,6 @@ def _perform_feature_analysis(
         Fitted model or None on failure.
     """
 
-    def build_feature_analysis_fallback_result(
-        *, usable_features, dropped_features, n_train, n_test, top_feature_override=None
-    ):
-        return _feature_analysis_fallback_result(
-            usable_features=usable_features,
-            dropped_features=dropped_features,
-            n_train=n_train,
-            n_test=n_test,
-            top_feature_override=top_feature_override,
-        )
-
     if (
         RandomForestRegressor is None
         or train_test_split is None
@@ -2885,7 +2874,7 @@ def _perform_feature_analysis(
         return _empty_feature_analysis_result()
     X, y, usable_features, drop_cols = prepared
     if len(usable_features) < 2 or X.isna().any().any():
-        return build_feature_analysis_fallback_result(
+        return _feature_analysis_fallback_result(
             usable_features=usable_features,
             dropped_features=drop_cols,
             n_train=0,
@@ -2894,7 +2883,7 @@ def _perform_feature_analysis(
     try:
         X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.25, random_state=seed)
     except Exception:
-        return build_feature_analysis_fallback_result(
+        return _feature_analysis_fallback_result(
             usable_features=usable_features,
             dropped_features=drop_cols,
             n_train=0,
@@ -2902,7 +2891,7 @@ def _perform_feature_analysis(
         )
     fitted = _fit_feature_model(X_train, y_train, X_test, y_test, seed=seed, rf_n_jobs=rf_n_jobs)
     if fitted is None:
-        return build_feature_analysis_fallback_result(
+        return _feature_analysis_fallback_result(
             usable_features=usable_features,
             dropped_features=drop_cols,
             n_train=len(X_train),
@@ -5474,6 +5463,8 @@ def _write_skipped_feature_importance(
     if n_samples < 4:
         reason.append("insufficient samples <4")
     f.write("Feature Importance - (skipped)\n\n")
+    if reason:
+        f.write(f"Reason: {', '.join(reason)}\n\n")
     if skip_partial_dependence:
         f.write(
             "_Note: --skip_partial_dependence is redundant when feature analysis is skipped._\n\n"

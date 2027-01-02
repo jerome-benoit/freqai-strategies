@@ -4,7 +4,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 import unittest
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -15,7 +14,7 @@ import optuna
 from optuna.distributions import FloatDistribution
 from optuna.storages import RDBStorage
 from optuna.trial import TrialState
-from qa_support import PAIR, REPO_ROOT, QaTestCase, model_config
+from qa_support import PAIR, REPO_ROOT, QaTestCase, model_config, temporary_directory
 
 from ReforceXY.user_data.freqaimodels.ReforceXY import ReforceXY
 
@@ -25,10 +24,10 @@ MODULE = "ReforceXY.user_data.freqaimodels.ReforceXY"
 class OptunaStorageTest(QaTestCase):
     def setUp(self):
         super().setUp()
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
-        self.model = ReforceXY(config=model_config(temporary.name))
+        _temp = temporary_directory()
+        self.root = _temp.__enter__()
+        self.addCleanup(_temp.__exit__, None, None, None)
+        self.model = ReforceXY(config=model_config(self.root))
         self.addCleanup(self.model.close_envs)
 
     def storage(self, backend="file", pair=PAIR):

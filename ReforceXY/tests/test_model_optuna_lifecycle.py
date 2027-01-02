@@ -1,6 +1,5 @@
 """Study reuse, purge, warm-start and fallback with real local Optuna storage."""
 
-import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -11,7 +10,7 @@ from optuna.distributions import FloatDistribution
 from optuna.exceptions import DuplicatedStudyError
 from optuna.storages import RDBStorage
 from optuna.trial import TrialState
-from qa_support import PAIR, QaTestCase, model_config
+from qa_support import PAIR, QaTestCase, model_config, temporary_directory
 
 from ReforceXY.user_data.freqaimodels.ReforceXY import MaskableTrialEvalCallback, ReforceXY
 
@@ -31,10 +30,11 @@ PPO_PARAMS = {
 
 class OptunaLifecycleTest(QaTestCase):
     def model(self, backend="file", **options):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
+        _temp = temporary_directory()
+        directory = _temp.__enter__()
+        self.addCleanup(_temp.__exit__, None, None, None)
         config = model_config(
-            temporary.name,
+            directory,
             freqai={
                 "model_training_parameters": {"gamma": 0.41, "learning_rate": 0.03},
                 "rl_config_optuna": {

@@ -1,15 +1,13 @@
 """PBRS transitions, boundary identities and discount resolution in the real RL runtime."""
 
 import math
-import tempfile
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
 import pandas as pd
-from qa_support import QaTestCase, model_config
+from qa_support import QaTestCase, model_config, temporary_directory
 from sb3_contrib import MaskablePPO
 from sb3_contrib.common.maskable.evaluation import evaluate_policy
 
@@ -470,10 +468,11 @@ class PbrsTransitionsTest(QaTestCase):
 
 class DiscountResolutionTest(QaTestCase):
     def model(self, **parameters):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
+        _temp = temporary_directory()
+        directory = _temp.__enter__()
+        self.addCleanup(_temp.__exit__, None, None, None)
         model = ReforceXY(
-            config=model_config(temp.name, freqai={"model_training_parameters": parameters})
+            config=model_config(directory, freqai={"model_training_parameters": parameters})
         )
         model.live = True
         self.addCleanup(model.close_envs)
@@ -566,7 +565,7 @@ class DiscountResolutionTest(QaTestCase):
         self.assertGreater(learner._n_updates, 0)
 
     def test_persisted_numpy_learner_discount_overrides_finite_and_null_base(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with temporary_directory() as temp:
             gamma = np.float32(0.79)
             prices = pd.DataFrame({"open": [100.0] * 16})
             for base in (0.95, None):
@@ -585,7 +584,7 @@ class DiscountResolutionTest(QaTestCase):
                         device="cpu",
                     )
                     learner.learn(8)
-                    archive = Path(temp) / f"learner-{base}"
+                    archive = temp / f"learner-{base}"
                     learner.save(archive)
                     loaded = MaskablePPO.load(archive)
                     self.assertIsInstance(loaded.gamma, np.floating)
@@ -603,7 +602,7 @@ class DiscountResolutionTest(QaTestCase):
                         return evaluate_policy(policy, environment, **parameters)
 
                     data = {"train_features": prices.copy(), "test_features": prices.copy()}
-                    kitchen = SimpleNamespace(pair="BTC/USDT", data_path=Path(temp) / f"fit-{base}")
+                    kitchen = SimpleNamespace(pair="BTC/USDT", data_path=temp / f"fit-{base}")
                     kitchen.data_path.mkdir()
                     with mock.patch(
                         "ReforceXY.user_data.freqaimodels.ReforceXY.evaluate_policy",
