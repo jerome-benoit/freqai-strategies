@@ -434,7 +434,7 @@ SamplerType = Literal["tpe", "auto"]
 _StorageFactory = Callable[[Path], JournalStorage]
 
 
-class _Samplers(NamedTuple):
+class _OptunaSamplers(NamedTuple):
     tpe: Literal["tpe"] = "tpe"
     auto: Literal["auto"] = "auto"
 
@@ -956,7 +956,7 @@ class ReforceXY(BaseReinforcementLearningModel):
     DEFAULT_BASE_FACTOR: Final[float] = 100.0
     DEFAULT_DISCOUNT_GAMMA: Final[float] = 0.95
     DEFAULT_SEED: Final[int] = 42
-    DEFAULT_OPTUNA_SEED: Final[int] = 42
+    DEFAULT_OPTUNA_SEED: Final[int] = DEFAULT_SEED
     DEFAULT_N_ENVS: Final[int] = 1
     DEFAULT_N_EVAL_ENVS: Final[int] = 1
     DEFAULT_FRAME_STACKING: Final[int] = 0
@@ -1067,7 +1067,7 @@ class ReforceXY(BaseReinforcementLearningModel):
     }
     _NET_ARCH_SIZES: Final[tuple[NetArchSize, ...]] = tuple(_NET_ARCH_WIDTHS)
     _STORAGE_BACKENDS: Final[tuple[StorageBackend, ...]] = ("sqlite", "file")
-    _SAMPLERS: Final[_Samplers] = _Samplers()
+    _SAMPLERS: Final[_OptunaSamplers] = _OptunaSamplers()
     _JOURNAL_TAIL_PROBE_BYTES: Final[int] = 64 * 1024
     _JOURNAL_OP_CODE_KEY: Final[str] = "op_code"
     _JOURNAL_OPERATION_CODES: Final[frozenset[int]] = frozenset(range(10))
@@ -2843,7 +2843,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         return DataFrame(dict.fromkeys(dk.label_list, actions_df["action"]))
 
     @staticmethod
-    def delete_study(study_name: str, storage: BaseStorage) -> None:
+    def optuna_delete_study(study_name: str, storage: BaseStorage) -> None:
         try:
             delete_study(study_name=study_name, storage=storage)
         except Exception as e:
@@ -2909,7 +2909,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         return pair_count
 
     @staticmethod
-    def _journal_has_corrupt_tail(journal_path: Path) -> bool:
+    def _optuna_journal_has_corrupt_tail(journal_path: Path) -> bool:
         try:
             if not journal_path.exists():
                 return False
@@ -2956,7 +2956,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         storage_factory: _StorageFactory | None = None,
     ) -> JournalStorage:
         build_storage = storage_factory or ReforceXY._create_journal_storage
-        if ReforceXY._journal_has_corrupt_tail(journal_path):
+        if ReforceXY._optuna_journal_has_corrupt_tail(journal_path):
             ReforceXY._quarantine_journal(
                 journal_path,
                 ValueError("trailing journal record is truncated or malformed JSON"),
@@ -3036,7 +3036,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         return storage
 
     @staticmethod
-    def study_has_best_trial(study: Study | None) -> bool:
+    def optuna_study_has_best_trial(study: Study | None) -> bool:
         if study is None:
             return False
         try:
@@ -3130,7 +3130,7 @@ class ReforceXY(BaseReinforcementLearningModel):
     ) -> None:
         """Delete the study for continuous mode or on the configured retrain purge period."""
         if continuous or pair_purge_triggered:
-            ReforceXY.delete_study(study_name, storage)
+            ReforceXY.optuna_delete_study(study_name, storage)
             if continuous and not pair_purge_triggered:
                 logger.info(
                     "Hyperopt [%s]: study deleted (continuous mode)",
@@ -3168,7 +3168,7 @@ class ReforceXY(BaseReinforcementLearningModel):
                 ReforceXY._OPTUNA_OBJECTIVE_IDENTITY,
                 stacklevel=2,
             )
-            ReforceXY.delete_study(study_name, storage)
+            ReforceXY.optuna_delete_study(study_name, storage)
             # Fail closed if deletion failed rather than reload incompatible trials.
             return False
         return True
@@ -3212,7 +3212,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         time_spent: float,
     ) -> dict[str, Any] | None:
         """Resolve the best params, falling back to the saved file when optimization failed."""
-        study_has_best_trial = ReforceXY.study_has_best_trial(study)
+        study_has_best_trial = ReforceXY.optuna_study_has_best_trial(study)
         if not study_has_best_trial:
             logger.error(
                 "Hyperopt [%s]: no best trial found after %.2f secs",
@@ -3654,7 +3654,7 @@ class ReforceXY(BaseReinforcementLearningModel):
                 eval_env.close()
             raise
 
-    def get_optuna_params(self, trial: Trial) -> dict[str, Any]:
+    def sample_optuna_params(self, trial: Trial) -> dict[str, Any]:
         # "RecurrentPPO"
         if ReforceXY._MODEL_TYPE_RECURRENT_PPO in self.model_type:
             return sample_params_recurrentppo(
@@ -3856,7 +3856,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         study_name = trial.study.study_name
         logger.info("Hyperopt [%s]: starting trial #%d", study_name, trial.number)
 
-        params = self.get_optuna_params(trial)
+        params = self.sample_optuna_params(trial)
 
         self._prune_infeasible_params(params, study_name, total_timesteps)
 

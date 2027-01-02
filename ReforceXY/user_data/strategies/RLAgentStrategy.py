@@ -55,6 +55,9 @@ class RLAgentStrategy(IStrategy):
     INTERFACE_VERSION = 3
 
     _TRADING_MODES: Final[tuple[TradingMode, ...]] = ("margin", "futures", "spot")
+    _TRADING_MODE_MARGIN: Final[str] = _TRADING_MODES[0]  # "margin"
+    _TRADING_MODE_FUTURES: Final[str] = _TRADING_MODES[1]  # "futures"
+    _TRADING_MODE_SPOT: Final[str] = _TRADING_MODES[2]  # "spot"
     _TRADE_DIRECTIONS: Final[tuple[LongShort, ...]] = ("long", "short")
     _ACTION_ENTER_LONG: Final[int] = Actions.Long_enter.value
     _ACTION_EXIT_LONG: Final[int] = Actions.Long_exit.value
@@ -234,12 +237,12 @@ class RLAgentStrategy(IStrategy):
         trading_mode = self.config.get("trading_mode")
         # "margin", "futures"
         if trading_mode in {
-            RLAgentStrategy._TRADING_MODES[0],
-            RLAgentStrategy._TRADING_MODES[1],
+            RLAgentStrategy._TRADING_MODE_MARGIN,
+            RLAgentStrategy._TRADING_MODE_FUTURES,
         }:
             return True
         # "spot"
-        elif trading_mode == RLAgentStrategy._TRADING_MODES[2]:
+        elif trading_mode == RLAgentStrategy._TRADING_MODE_SPOT:
             return False
         else:
             raise ValueError(

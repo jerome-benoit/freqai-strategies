@@ -7113,10 +7113,10 @@ def soft_extremum(series: pd.Series, alpha: float) -> float:
 def get_min_max_label_period_candles(
     fit_live_predictions_candles: int,
     candles_step: int,
-    min_label_period_candles: int = 12,
-    max_label_period_candles: int = 24,
-    min_label_period_candles_fallback: int = 12,
-    max_label_period_candles_fallback: int = 24,
+    min_label_period_candles: int = DEFAULT_MIN_LABEL_PERIOD_CANDLES,
+    max_label_period_candles: int = DEFAULT_MAX_LABEL_PERIOD_CANDLES,
+    min_label_period_candles_fallback: int = DEFAULT_MIN_LABEL_PERIOD_CANDLES,
+    max_label_period_candles_fallback: int = DEFAULT_MAX_LABEL_PERIOD_CANDLES,
     max_period_candles: int = 48,
     max_horizon_fraction: float = 1.0 / 3.0,
 ) -> tuple[int, int, int]:

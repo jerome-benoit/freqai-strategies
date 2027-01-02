@@ -59,23 +59,23 @@ class OptunaStorageTest(QaTestCase):
                 self.assertEqual(len(reopened.trials), 2)
                 self.assertEqual(other.best_value, 2.0)
                 self.assertEqual(len(other.trials), 1)
-                ReforceXY.delete_study("BTC/USDT", self.storage(backend))
+                ReforceXY.optuna_delete_study("BTC/USDT", self.storage(backend))
                 storage = self.storage(backend)
                 with self.assertRaises(KeyError):
                     optuna.load_study(study_name="BTC/USDT", storage=storage)
-                ReforceXY.delete_study("BTC/USDT", self.storage(backend))
+                ReforceXY.optuna_delete_study("BTC/USDT", self.storage(backend))
                 self.assertEqual(other.best_params, {"gamma": 0.83})
 
     def test_only_complete_trials_make_a_best_trial_available(self):
         storage = self.storage()
         study = optuna.create_study(storage=storage, study_name="availability")
-        self.assertFalse(ReforceXY.study_has_best_trial(None))
-        self.assertFalse(ReforceXY.study_has_best_trial(study))
+        self.assertFalse(ReforceXY.optuna_study_has_best_trial(None))
+        self.assertFalse(ReforceXY.optuna_study_has_best_trial(study))
         study.add_trial(optuna.create_trial(state=TrialState.FAIL))
         study.add_trial(optuna.create_trial(state=TrialState.PRUNED))
-        self.assertFalse(ReforceXY.study_has_best_trial(study))
+        self.assertFalse(ReforceXY.optuna_study_has_best_trial(study))
         study.add_trial(optuna.create_trial(value=3.0))
-        self.assertTrue(ReforceXY.study_has_best_trial(study))
+        self.assertTrue(ReforceXY.optuna_study_has_best_trial(study))
         self.assertEqual(study.best_value, 3.0)
 
     def test_retrain_counters_survive_restart_and_recover_invalid_payloads(self):
@@ -135,7 +135,7 @@ class OptunaStorageTest(QaTestCase):
         records = path.read_bytes().splitlines(keepends=True)
         corrupt = records[0] + b"{invalid}\n" + b"".join(records[1:])
         path.write_bytes(corrupt)
-        self.assertFalse(ReforceXY._journal_has_corrupt_tail(path))
+        self.assertFalse(ReforceXY._optuna_journal_has_corrupt_tail(path))
         recovered = self.storage()
         with self.assertRaises(KeyError):
             optuna.load_study(study_name="winner", storage=recovered)

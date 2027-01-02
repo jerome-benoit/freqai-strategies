@@ -225,7 +225,9 @@ class TestOptunaBestParamsEdges(QaTestCase):
             def unlink(self, missing_ok=False):
                 raise OSError("cannot unlink")
 
-        self.assertIsNotNone(Utils._discard_optuna_temporary_best_params(BrokenPath()))
+        error = Utils._discard_optuna_temporary_best_params(BrokenPath())
+        self.assertIsInstance(error, OSError)
+        self.assertEqual(str(error), "cannot unlink")
 
     def test_discard_temporary_file_success_returns_none(self):
         class QuietPath:

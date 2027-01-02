@@ -263,7 +263,7 @@ def test_hold_penalty_short_duration_returns_zero():
         action=Actions.Neutral,
     )
     params: RewardParams = {"max_trade_duration_candles": DEFAULT_MAX_TRADE_DURATION_CANDLES}
-    penalty = _hold_penalty(context, hold_factor=1.0, params=params)
+    penalty = _hold_penalty(context, idle_factor=1.0, params=params)
     assert penalty == 0.0
 
 

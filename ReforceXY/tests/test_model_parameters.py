@@ -136,7 +136,7 @@ class ModelParametersTest(QaTestCase):
                 if family == "RecurrentPPO":
                     policy_kwargs["shared_lstm"] = shared
                 model = self.model(family, parameters={"policy_kwargs": policy_kwargs})
-                sampled = model.get_optuna_params(FixedTrial(ppo))
+                sampled = model.sample_optuna_params(FixedTrial(ppo))
                 sampled["policy_kwargs"].update(policy_kwargs if shared else {})
                 learner = self.learner(model, sampled)
                 self.assertAlmostEqual(learner.lr_schedule(0.5), 0.0005)
@@ -172,7 +172,7 @@ class ModelParametersTest(QaTestCase):
                     "n_quantiles": 10,
                 }
                 model = self.model(family, parameters={"policy_kwargs": {"net_arch": [8]}})
-                learner = self.learner(model, model.get_optuna_params(FixedTrial(raw)))
+                learner = self.learner(model, model.sample_optuna_params(FixedTrial(raw)))
                 self.assertAlmostEqual(
                     learner.exploration_schedule(1 - fraction / 2), (initial + final) / 2
                 )

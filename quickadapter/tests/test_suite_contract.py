@@ -47,7 +47,7 @@ def _source_files_under(root: Path) -> list[tuple[str, Path]]:
 
 
 class SuiteContractTest(QaTestCase):
-    def test_only_the_restore_observer_bypasses_the_shared_base_case(self):
+    def test_every_test_case_derives_from_qa_test_case(self):
         # `cls.__module__ == module.__name__` is the attribution rule that separates a class
         # defined here from one merely imported here: without it, `from unittest import
         # TestCase` or a re-exported base would be reported as a bypass.
