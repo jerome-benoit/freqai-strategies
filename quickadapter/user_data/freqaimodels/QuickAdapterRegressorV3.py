@@ -3686,7 +3686,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             validation_features,
             train_labels,
             validation_labels,
-        ) = train_test_split(  # NOSONAR temporal split: shuffle=False is intentional
+        ) = train_test_split(  # temporal split: shuffle=False is intentional
             data_dictionary["train_features"],
             data_dictionary["train_labels"],
             test_size=validation_size,
@@ -4282,8 +4282,8 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         X_test = data_dictionary.get("test_features")
         y_test = data_dictionary.get("test_labels")
         test_weights = data_dictionary.get("test_weights")
-        X_validation = data_dictionary.get("validation_features")  # NOSONAR ML naming
-        y_validation = data_dictionary.get("validation_labels")
+        validation_features = data_dictionary.get("validation_features")
+        validation_labels = data_dictionary.get("validation_labels")
         validation_weights = data_dictionary.get("validation_weights")
         validation_size = self._get_validation_size()
 
@@ -4293,7 +4293,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
         selection_init_model = None if validation_size != 0 else deployment_init_model
 
         validation = _ValidationSplit(
-            X_validation, y_validation, validation_weights, validation_size
+            validation_features, validation_labels, validation_weights, validation_size
         )
 
         start_time = time.time()
@@ -4327,8 +4327,8 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
                 }
 
         eval_set, eval_weights = make_test_set_and_weights(
-            X_validation,
-            y_validation,
+            validation_features,
+            validation_labels,
             validation_weights,
             validation_size,
         )
@@ -6891,12 +6891,12 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
 
 
 def hp_objective(
-    trial: optuna.trial.Trial,  # NOSONAR public objective signature kept backward compatible
+    trial: optuna.trial.Trial,  # public objective signature kept backward compatible
     regressor: Regressor,
     X: pd.DataFrame,
     y: pd.DataFrame,
     train_weights: NDArray[np.floating],
-    X_validation: pd.DataFrame,  # NOSONAR public parameter name kept as-is
+    X_validation: pd.DataFrame,  # public parameter name kept as-is
     y_validation: pd.DataFrame,
     validation_weights: NDArray[np.floating],
     validation_size: float,

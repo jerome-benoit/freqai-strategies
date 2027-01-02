@@ -271,7 +271,7 @@ def safe_divide(
     valid_mask = (
         np.isfinite(numerator_arr)
         & np.isfinite(denominator_arr)
-        & (denominator_arr != 0.0)  # NOSONAR zero denominators are filtered before the division
+        & (denominator_arr != 0.0)  # zero denominators are filtered before the division
     )
     with np.errstate(divide="ignore", invalid="ignore"):
         result = np.divide(
@@ -385,7 +385,7 @@ class _EnumValidator:
     def __call__(self, value: Any) -> bool:
         return value in self.valid_values
 
-    def message(self, param: str) -> str:  # NOSONAR param required by validator interface
+    def message(self, param: str) -> str:  # param required by validator interface
         return f"supported values are {', '.join(self.valid_values)}"
 
 
@@ -424,7 +424,7 @@ class _NumericValidator:
             return False
         return not self._above_maximum(value)
 
-    def message(self, param: str) -> str:  # NOSONAR param required by validator interface
+    def message(self, param: str) -> str:  # param required by validator interface
         parts = []
         if self.require_int:
             parts.append("must be an integer")
@@ -455,7 +455,7 @@ class _RangeValidator:
             return False
         return not (self.max_bound is not None and value[1] > self.max_bound)
 
-    def message(self, param: str) -> str:  # NOSONAR param required by validator interface
+    def message(self, param: str) -> str:  # param required by validator interface
         if self.min_bound is not None and self.max_bound is not None:
             return f"must be (low, high) with {self.min_bound} <= low < high <= {self.max_bound}"
         return "must be (low, high) with low < high"
@@ -468,7 +468,7 @@ class _DictValidator:
     def __call__(self, value: Any) -> bool:
         return isinstance(value, dict)
 
-    def message(self, param: str) -> str:  # NOSONAR param required by validator interface
+    def message(self, param: str) -> str:  # param required by validator interface
         return "must be a mapping"
 
 
@@ -477,7 +477,7 @@ class _BoolValidator:
     def __call__(self, value: Any) -> bool:
         return isinstance(value, bool)
 
-    def message(self, param: str) -> str:  # NOSONAR param required by validator interface
+    def message(self, param: str) -> str:  # param required by validator interface
         return "must be a boolean"
 
 
@@ -2680,7 +2680,7 @@ def _gaussian_fill_weights(
         pivot_sigmas,
         strict=False,
     ):
-        if pivot_weight == 0.0:  # NOSONAR zero pivot weight is handled explicitly below
+        if pivot_weight == 0.0:  # zero pivot weight is handled explicitly below
             continue
         start = max(0, int(pivot) - support_radius)
         stop = min(n_values, int(pivot) + support_radius + 1)
@@ -5454,7 +5454,7 @@ def _fit_histgradientboosting(fit: _RegressorFit) -> Any:
 
     _apply_verbosity_alias(parameters)
 
-    X_val = None  # NOSONAR None is valid while fit.has_eval_set is False
+    X_val = None  # None is valid while fit.has_eval_set is False
     y_val = None
     if fit.has_eval_set:
         X_val, y_val = fit.eval_set[0]
@@ -5464,7 +5464,7 @@ def _fit_histgradientboosting(fit: _RegressorFit) -> Any:
     if fit.eval_weights is not None and len(fit.eval_weights) > 0:
         sample_weight_val = fit.eval_weights[0]
 
-    model = HistGradientBoostingRegressor(  # NOSONAR backend keyword arguments are explicit
+    model = HistGradientBoostingRegressor(  # backend keyword arguments are explicit
         early_stopping=early_stopping,
         scoring="neg_root_mean_squared_error",
         **parameters,
@@ -5473,9 +5473,9 @@ def _fit_histgradientboosting(fit: _RegressorFit) -> Any:
         X=fit.X,
         y=fit.y.to_numpy().ravel(),
         sample_weight=fit.train_weights,
-        X_val=X_val,  # NOSONAR optional validation features, forwarded when present
-        y_val=y_val,  # NOSONAR optional validation targets, forwarded when present
-        sample_weight_val=sample_weight_val,  # NOSONAR optional validation weights, forwarded when present
+        X_val=X_val,  # optional validation features, forwarded when present
+        y_val=y_val,  # optional validation targets, forwarded when present
+        sample_weight_val=sample_weight_val,  # optional validation weights, forwarded when present
     )
     return model
 
