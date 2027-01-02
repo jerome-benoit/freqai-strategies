@@ -271,7 +271,9 @@ def safe_divide(
     valid_mask = (
         np.isfinite(numerator_arr)
         & np.isfinite(denominator_arr)
-        & (denominator_arr != 0.0)  # NOSONAR(S1244) zero denominators are filtered before the division
+        & (
+            denominator_arr != 0.0
+        )  # NOSONAR(S1244) zero denominators are filtered before the division
     )
     with np.errstate(divide="ignore", invalid="ignore"):
         result = np.divide(
