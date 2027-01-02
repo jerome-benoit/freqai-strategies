@@ -66,6 +66,12 @@ class SafeDivideTest(QaTestCase):
         self.assertTrue(math.isnan(safe_divide(1.0, 0.0, fallback=np.nan)))
         self.assertEqual(safe_divide(1.0, 0.0, fallback=-1.0), -1.0)
 
+    def test_zero_and_infinite_denominators_fall_back_per_element(self):
+        result = safe_divide(np.array([1.0, 2.0, 3.0]), np.array([0.0, 2.0, np.inf]))
+        self.assertTrue(np.isnan(result[0]))
+        self.assertEqual(result[1], 1.0)
+        self.assertTrue(np.isnan(result[2]))
+
     def test_a_subnormal_denominator_passes_through(self):
         # Satoshi-scale price quotes divide fine; the guard is on exactly zero, not on
         # magnitude, so a 1e-8 denominator still yields its true quotient.

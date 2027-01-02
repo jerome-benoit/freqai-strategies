@@ -245,21 +245,21 @@ class TestAPIAndHelpers(RewardSpaceTestBase):
         )
         self.assertGreater(len(df), 0)
         any_exit = df[df["reward_exit"] != 0].head(1)
-        if not any_exit.empty:
-            row = any_exit.iloc[0]
-            unrealized_pad = PARAMS.PNL_SMALL / 2
-            pnl = float(row["pnl"])
-            ctx = self.make_ctx(
-                pnl=pnl,
-                trade_duration=int(row["trade_duration"]),
-                idle_duration=int(row["idle_duration"]),
-                max_unrealized_profit=pnl + unrealized_pad,
-                min_unrealized_profit=pnl - unrealized_pad,
-                position=Positions.Long,
-                action=Actions.Long_exit,
-            )
-            breakdown = calculate_reward_with_defaults(ctx, self.DEFAULT_PARAMS)
-            self.assertFinite(breakdown.total)
+        self.assertFalse(any_exit.empty, "expected at least one exit row in simulated samples")
+        row = any_exit.iloc[0]
+        unrealized_pad = PARAMS.PNL_SMALL / 2
+        pnl = float(row["pnl"])
+        ctx = self.make_ctx(
+            pnl=pnl,
+            trade_duration=int(row["trade_duration"]),
+            idle_duration=int(row["idle_duration"]),
+            max_unrealized_profit=pnl + unrealized_pad,
+            min_unrealized_profit=pnl - unrealized_pad,
+            position=Positions.Long,
+            action=Actions.Long_exit,
+        )
+        breakdown = calculate_reward_with_defaults(ctx, self.DEFAULT_PARAMS)
+        self.assertFinite(breakdown.total)
 
     def test_simulate_samples_singleton_terminal_neutral_transition(self):
         """Return a valid terminal neutral row for a singleton simulation."""
@@ -553,8 +553,10 @@ class TestAPIAndHelpers(RewardSpaceTestBase):
             )
             main_report = output_path / "statistical_analysis.md"
             self.assertTrue(main_report.exists(), "Main statistical analysis should be created")
+            self.assertIn("## 1.", main_report.read_text())
             feature_file = output_path / "feature_importance.csv"
             self.assertTrue(feature_file.exists(), "Feature importance should be created")
+            self.assertGreater(len(feature_file.read_text().splitlines()), 1)
 
 
 class TestPrivateFunctions(RewardSpaceTestBase):

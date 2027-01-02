@@ -1866,14 +1866,11 @@ def get_causal_mode(config: dict[str, Any], logger: Logger) -> bool:
 def get_label_horizon_candles(
     config: dict[str, Any], logger: Logger, *, warning_messages: set[str] | None = None
 ) -> int:
-    def _is_positive_int(value: Any) -> bool:
-        return not isinstance(value, bool) and isinstance(value, (int, np.integer)) and value >= 1
-
     fallback = config.get("label_period_candles", 1)
-    if not _is_positive_int(fallback):
+    if not _is_positive_integer(fallback):
         fallback = 1
     label_horizon_candles = config.get("label_horizon_candles", fallback)
-    if not _is_positive_int(label_horizon_candles):
+    if not _is_positive_integer(label_horizon_candles):
         message = (
             f"Invalid label_horizon_candles value {label_horizon_candles!r}: "
             f"must be int >= 1, using {fallback!r}"
@@ -5234,6 +5231,8 @@ _NGBOOST_DISTRIBUTIONS: Final[tuple[str, ...]] = (
     "t",
 )
 _CATBOOST_TASK_TYPES: Final[tuple[str, ...]] = ("CPU", "GPU")
+_CATBOOST_TASK_CPU: Final[str] = _CATBOOST_TASK_TYPES[0]  # "CPU"
+_CATBOOST_TASK_GPU: Final[str] = _CATBOOST_TASK_TYPES[1]  # "GPU"
 _CATBOOST_DEFAULT_LOSS: Final[str] = "RMSE"
 _CATBOOST_BOOTSTRAP_TYPES: Final[tuple[str, ...]] = ("Bayesian", "Bernoulli", "MVS")
 _CATBOOST_BOOSTING_TYPES: Final[tuple[str, ...]] = ("Plain", "Ordered")
@@ -5607,9 +5606,9 @@ def _fit_catboost(fit: _RegressorFit) -> Any:
 
     _set_default_catboost_train_dir(parameters, fit.model_path, trial)
 
-    task_type = parameters.get("task_type", _CATBOOST_TASK_TYPES[0])  # "CPU"
+    task_type = parameters.get("task_type", _CATBOOST_TASK_CPU)  # "CPU"
     loss_function = parameters.get("loss_function", _CATBOOST_DEFAULT_LOSS)
-    if task_type == _CATBOOST_TASK_TYPES[1]:  # "GPU"
+    if task_type == _CATBOOST_TASK_GPU:  # "GPU"
         _prepare_catboost_gpu_parameters(parameters, loss_function)
         # CatBoost init_model is CPU-only and raises on GPU; drop it so
         # continual_learning cold-starts there instead.
@@ -5622,7 +5621,7 @@ def _fit_catboost(fit: _RegressorFit) -> Any:
     _apply_verbosity_alias(parameters)
 
     pruning_callback = None
-    if trial is not None and fit.has_eval_set and task_type != _CATBOOST_TASK_TYPES[1]:  # "GPU"
+    if trial is not None and fit.has_eval_set and task_type != _CATBOOST_TASK_GPU:  # "GPU"
         pruning_callback = optuna.integration.CatBoostPruningCallback(trial, _CATBOOST_DEFAULT_LOSS)
         fit.fit_callbacks.append(pruning_callback)
 
@@ -6849,10 +6848,10 @@ def _catboost_trial_parameters(
 ) -> dict[str, Any]:
 
     # Parameter order: boosting -> tree structure -> regularization -> sampling
-    task_type = model_training_parameters.get("task_type", _CATBOOST_TASK_TYPES[0])  # "CPU"
+    task_type = model_training_parameters.get("task_type", _CATBOOST_TASK_CPU)  # "CPU"
     loss_function = model_training_parameters.get("loss_function", _CATBOOST_DEFAULT_LOSS)
 
-    if task_type == _CATBOOST_TASK_TYPES[1]:  # "GPU"
+    if task_type == _CATBOOST_TASK_GPU:  # "GPU"
         gpu_vram_gb = model_training_parameters.get("gpu_vram_gb", _CATBOOST_GPU_VRAM_DEFAULT)
         matched_vram_gb = max(
             (v for v in _CATBOOST_GPU_VRAM_PARAM_RANGES if v <= gpu_vram_gb),
@@ -6973,7 +6972,7 @@ def _catboost_trial_parameters(
     }
 
     if (
-        task_type == _CATBOOST_TASK_TYPES[0]  # "CPU"
+        task_type == _CATBOOST_TASK_CPU  # "CPU"
         or loss_function in _CATBOOST_GPU_RSM_LOSS_FUNCTIONS
     ):
         params["rsm"] = trial.suggest_float(
@@ -6996,7 +6995,7 @@ def _catboost_trial_parameters(
             ranges["subsample"][1],
         )
 
-    if task_type == _CATBOOST_TASK_TYPES[1]:  # "GPU"
+    if task_type == _CATBOOST_TASK_GPU:  # "GPU"
         params["border_count"] = _optuna_suggest_int_from_range(
             trial, "border_count", ranges["border_count"], min_val=1
         )

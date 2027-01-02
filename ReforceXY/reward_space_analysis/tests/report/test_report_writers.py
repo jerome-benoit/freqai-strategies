@@ -66,17 +66,17 @@ class TestReportWriters(RewardSpaceTestBase):
         f = io.StringIO()
         m._write_distribution_shift(f, _ctx(distribution_shift=shift))
         out = f.getvalue()
-        assert "5.4 Distribution Shift Analysis" in out
-        assert "| pnl | 0.1000 | 0.0500 | 0.0200 | 0.1000 | 0.2 |" in out
-        assert "KS p-value" in out
+        self.assertIn("5.4 Distribution Shift Analysis", out)
+        self.assertIn("| pnl | 0.1000 | 0.0500 | 0.0200 | 0.1000 | 0.2 |", out)
+        self.assertIn("KS p-value", out)
 
     def test_distribution_shift_writer_without_real_data(self) -> None:
         """Section 5.4 shows the not-performed placeholder without real data."""
         f = io.StringIO()
         m._write_distribution_shift(f, _ctx(distribution_shift=None))
         out = f.getvalue()
-        assert "_Not performed (no real data)._" in out
-        assert "| Feature |" not in out
+        self.assertIn("_Not performed (no real data)._", out)
+        self.assertNotIn("| Feature |", out)
 
     def test_distribution_diagnostic_column_renders_full_table(self) -> None:
         """Full per-column diagnostic table covers normal, constant, and missing branches."""
@@ -95,16 +95,16 @@ class TestReportWriters(RewardSpaceTestBase):
         f = io.StringIO()
         m._write_distribution_diagnostic_column(f, "reward", diag)
         out = f.getvalue()
-        assert "#### Reward" in out
-        assert "| Mean | 0.1000 |" in out
-        assert "Shapiro-Wilk" in out
-        assert "Anderson-Darling" in out
-        assert "Q-Q Plot R" in out
+        self.assertIn("#### Reward", out)
+        self.assertIn("| Mean | 0.1000 |", out)
+        self.assertIn("Shapiro-Wilk", out)
+        self.assertIn("Anderson-Darling", out)
+        self.assertIn("Q-Q Plot R", out)
 
         # Missing column -> no output.
         empty = io.StringIO()
         m._write_distribution_diagnostic_column(empty, "pnl", diag)
-        assert empty.getvalue() == ""
+        self.assertEqual(empty.getvalue(), "")
 
         # Constant distribution + N/A moments.
         const_diag = {
@@ -116,7 +116,7 @@ class TestReportWriters(RewardSpaceTestBase):
         }
         f2 = io.StringIO()
         m._write_distribution_diagnostic_column(f2, "pnl", const_diag)
-        assert "N/A (constant distribution)" in f2.getvalue()
+        self.assertIn("N/A (constant distribution)", f2.getvalue())
 
     def test_pbrs_invariance_note_noncanonical(self) -> None:
         """Note covers non-canonical mode and enabled additives."""
@@ -137,8 +137,8 @@ class TestReportWriters(RewardSpaceTestBase):
             [],
             {"verified": True, "reason": "verified"},
         )
-        assert "exit_potential_mode='flexible'" in note
-        assert "additives=['entry']" in note
+        self.assertIn("exit_potential_mode='flexible'", note)
+        self.assertIn("additives=['entry']", note)
 
     def test_pbrs_invariance_note_missing_configuration(self) -> None:
         """Note reports missing configuration evidence when unavailable."""
@@ -152,7 +152,7 @@ class TestReportWriters(RewardSpaceTestBase):
             [],
             {"verified": False, "reason": "skipped"},
         )
-        assert "Reward configuration evidence is missing or incomplete." in note
+        self.assertIn("Reward configuration evidence is missing or incomplete.", note)
 
     def test_pbrs_invariance_note_invalid_mode(self) -> None:
         """Note reports invalid exit_potential_mode when metadata is invalid."""
@@ -173,7 +173,7 @@ class TestReportWriters(RewardSpaceTestBase):
             [],
             {"verified": False, "reason": "skipped"},
         )
-        assert "invalid exit_potential_mode='bad'." in note
+        self.assertIn("invalid exit_potential_mode='bad'.", note)
 
     def test_pbrs_invariance_note_observed_additive_issues(self) -> None:
         """Note reports observed additive issues in canonical mode."""
@@ -194,7 +194,7 @@ class TestReportWriters(RewardSpaceTestBase):
             ["reward_entry_additive contains non-zero values"],
             {"verified": True, "reason": "verified"},
         )
-        assert "Observed additive components invalid" in note
+        self.assertIn("Observed additive components invalid", note)
 
     def test_pbrs_invariance_note_suppressed_canonical(self) -> None:
         """Note reports suppressed additives in canonical mode."""
@@ -215,4 +215,4 @@ class TestReportWriters(RewardSpaceTestBase):
             [],
             {"verified": True, "reason": "verified"},
         )
-        assert "Additives are suppressed in canonical mode." in note
+        self.assertIn("Additives are suppressed in canonical mode.", note)

@@ -44,15 +44,14 @@ for _name in PRODUCTION_NAMES:
 
 
 def _source_files_under(root: Path) -> list[tuple[str, Path]]:
-    """Registered modules whose `__file__` is a `.py` under `root`, as (name, resolved path)."""
+    """Return module registrations by resolved file, independently of import spelling."""
     found = []
     for name, module in list(sys.modules.items()):
         raw = getattr(module, "__file__", None)
-        if not raw:
-            continue
-        path = Path(raw).resolve()
-        if path.suffix == ".py" and path.is_relative_to(root):
-            found.append((name, path))
+        if raw:
+            path = Path(raw).resolve()
+            if path.suffix == ".py" and path.is_relative_to(root.resolve()):
+                found.append((name, path))
     return sorted(found)
 
 

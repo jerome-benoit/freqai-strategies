@@ -59,6 +59,8 @@ class RLAgentStrategy(IStrategy):
     _TRADING_MODE_FUTURES: Final[str] = _TRADING_MODES[1]  # "futures"
     _TRADING_MODE_SPOT: Final[str] = _TRADING_MODES[2]  # "spot"
     _TRADE_DIRECTIONS: Final[tuple[LongShort, ...]] = ("long", "short")
+    _TRADE_LONG: Final[LongShort] = _TRADE_DIRECTIONS[0]  # "long"
+    _TRADE_SHORT: Final[LongShort] = _TRADE_DIRECTIONS[1]  # "short"
     _ACTION_ENTER_LONG: Final[int] = Actions.Long_enter.value
     _ACTION_EXIT_LONG: Final[int] = Actions.Long_exit.value
     _ACTION_ENTER_SHORT: Final[int] = Actions.Short_enter.value
@@ -144,7 +146,7 @@ class RLAgentStrategy(IStrategy):
         dataframe.loc[
             reduce(lambda x, y: x & y, enter_long_conditions),
             ["enter_long", "enter_tag"],
-        ] = (1, RLAgentStrategy._TRADE_DIRECTIONS[0])  # "long"
+        ] = (1, RLAgentStrategy._TRADE_LONG)  # "long"
 
         enter_short_conditions = [
             dataframe.get("do_predict") == 1,
@@ -153,7 +155,7 @@ class RLAgentStrategy(IStrategy):
         dataframe.loc[
             reduce(lambda x, y: x & y, enter_short_conditions),
             ["enter_short", "enter_tag"],
-        ] = (1, RLAgentStrategy._TRADE_DIRECTIONS[1])  # "short"
+        ] = (1, RLAgentStrategy._TRADE_SHORT)  # "short"
 
         return dataframe
 

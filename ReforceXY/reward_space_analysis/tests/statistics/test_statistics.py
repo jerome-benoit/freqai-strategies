@@ -103,7 +103,7 @@ class TestStatistics(RewardSpaceTestBase):
         self.assertEqual(result.iloc[-1]["mean"], 6.5)
 
     def test_ordinary_duration_relationship_bins_retain_candle_units(self):
-        """The normal configured scale keeps the existing candle-valued intervals."""
+        """Idle bins use the idle-duration cap (4x the trade cap), not the trade cap."""
         df = simulate_samples_with_defaults(
             self.base_params(max_trade_duration_candles=128),
             num_samples=32,
@@ -113,8 +113,8 @@ class TestStatistics(RewardSpaceTestBase):
         self.assertEqual(stats.index.name, "bin")
         first_upper = float(stats.index[0].split(",")[1].rstrip("]"))
         last_upper = float(stats.index[-1].split(",")[1].rstrip("]"))
-        self.assertEqual(first_upper, 128 / 4)
-        self.assertEqual(last_upper, 3 * 128)
+        self.assertEqual(first_upper, 4 * 128 / 4)
+        self.assertEqual(last_upper, 3 * 4 * 128)
         self.assertEqual(stats["count"].sum(), len(df))
 
     def test_statistics_feature_analysis_skip_partial_dependence(self):
@@ -442,6 +442,7 @@ class TestStatistics(RewardSpaceTestBase):
                     flags.append(bool(v["significant_adj"]))
                 elif "significant" in v:
                     flags.append(bool(v["significant"]))
+        self.assertTrue(flags, "BH correction produced no significance flags")
         if flags:
             rate = sum(flags) / len(flags)
             self.assertLess(

@@ -117,6 +117,7 @@ class TestMigrateConfigEdges(QaTestCase):
 
 class TestOptunaBestParamsEdges(QaTestCase):
     def setUp(self):
+        super().setUp()
         self._temp = temporary_directory()
         self.root = self._temp.__enter__()
         self.storage = self.root / "storage"

@@ -93,6 +93,7 @@ INTERNAL_GUARDS: dict[str, float] = {
     "histogram_epsilon": 1e-10,
     "efficiency_min_range_epsilon": 1e-6,
     "efficiency_min_range_fraction": 0.01,
+    "idle_correlation_bootstrap": 1000,
 }
 
 # PBRS constants
@@ -1330,8 +1331,6 @@ def _resolve_reward_targets(
         profit_aim = _get_float_param(params, "profit_aim", float(profit_aim))
     if "risk_reward_ratio" in params:
         risk_reward_ratio = _get_float_param(params, "risk_reward_ratio", float(risk_reward_ratio))
-    elif "rr" in params:
-        risk_reward_ratio = _get_float_param(params, "rr", float(risk_reward_ratio))
     return (
         base_factor,
         profit_aim,
@@ -1897,9 +1896,13 @@ def parse_overrides(overrides: Iterable[str]) -> RewardParams:
                 f"CLI: unknown or unsupported reward parameter '{key}' in override '{override}'"
             )
         try:
-            parsed[key] = float(value)
+            parsed_value = float(value)
         except ValueError:
             parsed[key] = value
+        else:
+            if not math.isfinite(parsed_value):
+                raise ValueError(f"CLI: non-finite override '{override}' is not allowed")
+            parsed[key] = parsed_value
     return parsed
 
 
@@ -2096,7 +2099,7 @@ def simulate_samples(
     """Simulate synthetic samples for reward analysis.
 
     The synthetic generator produces a *coherent trajectory* (state carried across samples)
-    so PJRS/PBRS stored-potential mechanics can be exercised realistically.
+    so PBRS stored-potential mechanics can be exercised realistically.
 
     Notes
     -----
@@ -2568,7 +2571,12 @@ def _compute_relationship_stats(df: pd.DataFrame) -> dict[str, Any]:
     pnl_bins = np.linspace(pnl_min, pnl_max, 13)
 
     idle_stats = _duration_binned_stats(
-        df, "idle_duration", "reward_idle", max_trade_duration_candles
+        df,
+        "idle_duration",
+        "reward_idle",
+        get_max_idle_duration_candles(
+            reward_params, max_trade_duration_candles=max_trade_duration_candles
+        ),
     )
     hold_stats = _duration_binned_stats(
         df, "trade_duration", "reward_hold", max_trade_duration_candles
@@ -2597,7 +2605,7 @@ def _compute_relationship_stats(df: pd.DataFrame) -> dict[str, Any]:
         numeric_subset = df[correlation_fields]
         constant_cols = [c for c in numeric_subset.columns if numeric_subset[c].nunique() <= 1]
         filtered = numeric_subset.drop(columns=constant_cols) if constant_cols else numeric_subset
-        correlation = filtered.corr().round(4)
+        correlation = filtered.corr(method="spearman").round(4)
 
     return {
         "idle_stats": idle_stats,
@@ -3523,7 +3531,7 @@ def _idle_correlation_test(df: pd.DataFrame, seed: int) -> dict[str, Any] | None
     # Bootstrap CI: resample pairs to preserve bivariate structure
     bootstrap_rhos = []
     rng = np.random.default_rng(seed)
-    for _ in range(1000):
+    for _ in range(int(INTERNAL_GUARDS["idle_correlation_bootstrap"])):
         idx = rng.choice(len(idle_dur), size=len(idle_dur), replace=True)
         boot_rho, _ = stats.spearmanr(idle_dur.iloc[idx], idle_rew.iloc[idx])
         # Handle NaN case if all values identical in bootstrap sample
@@ -3791,7 +3799,6 @@ def distribution_diagnostics(
     df: pd.DataFrame,
     *,
     independent_observations: bool = False,
-    seed: int | None = None,
     strict_diagnostics: bool = False,
 ) -> dict[str, Any]:
     """Return moments and normality diagnostics for available numeric columns.
@@ -3802,7 +3809,6 @@ def distribution_diagnostics(
     and omit tests and Q-Q fits in both strict and relaxed modes.
     """
     diagnostics: dict[str, Any] = {}
-    _ = seed  # placeholder to keep signature for future reproducibility extensions
     for col in ["reward", "pnl", "trade_duration", "idle_duration"]:
         if col not in df.columns:
             continue
@@ -3934,7 +3940,7 @@ def _apply_transform_clip(value: float) -> float:
     return float(np.clip(value, -1.0, 1.0))
 
 
-def apply_transform(transform_name: TransformFunction | str, value: float, **kwargs: Any) -> float:
+def apply_transform(transform_name: TransformFunction | str, value: float) -> float:
     """Apply named transform; unknown names fallback to tanh with warning."""
     transforms = {
         "tanh": _apply_transform_tanh,
@@ -3954,7 +3960,7 @@ def apply_transform(transform_name: TransformFunction | str, value: float, **kwa
             stacklevel=2,
         )
         return _apply_transform_tanh(value)
-    return transforms[transform_name](value, **kwargs)
+    return transforms[transform_name](value)
 
 
 # === PBRS HELPER FUNCTIONS ===
@@ -4260,6 +4266,7 @@ def compute_pbrs_components(
     entry_pnl: float,
     is_exit: bool = False,
     is_entry: bool = False,
+    next_position: Positions | None = None,
 ) -> tuple[float, float, float, float, float]:
     """Compute potential-based reward shaping (PBRS) components.
 
@@ -4322,6 +4329,11 @@ def compute_pbrs_components(
 
     if is_exit:
         next_potential = _compute_exit_potential(prev_potential, params, gamma, mode=exit_mode)
+        pbrs_delta = gamma * next_potential - prev_potential
+        reward_shaping = pbrs_delta
+    elif next_position is Positions.Neutral:
+        # Neutral self-loop: retain potential, as the model does.
+        next_potential = prev_potential
         pbrs_delta = gamma * next_potential - prev_potential
         reward_shaping = pbrs_delta
     else:
@@ -4552,7 +4564,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--action_masking",
         dest="action_masking",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=True,
         help="Enable action masking simulation (default: enabled).",
     )
@@ -4578,6 +4590,11 @@ def build_argument_parser() -> argparse.ArgumentParser:
         help="Path to real episodes pickle for distribution shift analysis (optional).",
     )
     parser.add_argument(
+        "--independent_observations",
+        action="store_true",
+        help="Treat simulated samples as independent observations for inferential tests.",
+    )
+    parser.add_argument(
         "--strict_diagnostics",
         action="store_true",
         help=(
@@ -4588,7 +4605,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--strict_validation",
         dest="strict_validation",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=True,
         help="Enable strict parameter validation (raise on out-of-bounds or non-finite reward parameters). Default: enabled.",
     )
@@ -4824,7 +4841,6 @@ def _compute_enhanced_statistics(
     )
     dist_diagnostics = distribution_diagnostics(
         df,
-        seed=test_seed,
         strict_diagnostics=strict_diagnostics,
         independent_observations=independent_observations,
     )
@@ -5589,7 +5605,7 @@ def _write_distribution_shift(f: Any, ctx: _ReportContext) -> None:
         f.write("**Interpretation Guide:**\n\n")
         f.write("| Metric | Threshold | Meaning |\n")
         f.write("|--------|-----------|--------|\n")
-        f.write("| KL Divergence | < 0.3 | ✅ Yes: Good representativeness |\n")
+        f.write("| KL Divergence | < 0.3 | ✅ Yes: Good representativity |\n")
         f.write("| JS Distance | < 0.2 | ✅ Yes: Similar distributions |\n")
         if independent_observations:
             f.write(
@@ -5966,6 +5982,7 @@ def main() -> None:
         risk_reward_ratio=risk_reward_ratio,
         seed=args.seed,
         real_df=real_df,
+        independent_observations=bool(getattr(args, "independent_observations", False)),
         options=_StatisticalReportOptions(
             strict_diagnostics=bool(getattr(args, "strict_diagnostics", False)),
             skip_partial_dependence=bool(getattr(args, "skip_partial_dependence", False)),

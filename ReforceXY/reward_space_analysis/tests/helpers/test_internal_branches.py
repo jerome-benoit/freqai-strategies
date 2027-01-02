@@ -21,8 +21,8 @@ class TestInternalBranches(RewardSpaceTestBase):
         """
         params_none: RewardParams = {"check_invariants": None}
         # None should coerce to False (coverage for _to_bool None path)
-        assert _get_bool_param(params_none, "check_invariants", True) is False
+        self.assertIs(_get_bool_param(params_none, "check_invariants", True), False)
 
         params_invalid: RewardParams = {"check_invariants": "not_a_bool"}
         # Invalid literal triggers ValueError in _to_bool; fallback returns default (True)
-        assert _get_bool_param(params_invalid, "check_invariants", True) is True
+        self.assertIs(_get_bool_param(params_invalid, "check_invariants", True), True)
