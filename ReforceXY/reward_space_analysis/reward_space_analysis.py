@@ -5393,6 +5393,21 @@ def _pbrs_invariance_status(
     return "Not verified"
 
 
+def _non_canonical_invariance_reasons(config: _PbrsConfiguration) -> list[str]:
+    """Reasons a PBRS configuration departs from the canonical form."""
+    reasons = []
+    if config.exit_potential_mode not in ("canonical", "non_canonical"):
+        reasons.append(f"exit_potential_mode='{config.exit_potential_mode}'")
+    if config.entry_additive_effective or config.exit_additive_effective:
+        additive_types = []
+        if config.entry_additive_effective:
+            additive_types.append("entry")
+        if config.exit_additive_effective:
+            additive_types.append("exit")
+        reasons.append(f"additives={additive_types}")
+    return reasons
+
+
 def _pbrs_invariance_note(
     classification_metadata_available: bool,
     classification_metadata_valid: bool,
@@ -5412,16 +5427,7 @@ def _pbrs_invariance_note(
             f"invalid exit_potential_mode={raw_exit_potential_mode!r}."
         )
     elif not canonical_configuration:
-        reasons = []
-        if config.exit_potential_mode not in ("canonical", "non_canonical"):
-            reasons.append(f"exit_potential_mode='{config.exit_potential_mode}'")
-        if config.entry_additive_effective or config.exit_additive_effective:
-            additive_types = []
-            if config.entry_additive_effective:
-                additive_types.append("entry")
-            if config.exit_additive_effective:
-                additive_types.append("exit")
-            reasons.append(f"additives={additive_types}")
+        reasons = _non_canonical_invariance_reasons(config)
         invariance_note += f" Modified for flexibility: {', '.join(reasons)}"
     elif observed_additive_issues:
         invariance_note += (
