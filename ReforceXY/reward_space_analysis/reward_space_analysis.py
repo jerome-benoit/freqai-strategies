@@ -1189,7 +1189,7 @@ def _compute_efficiency_coefficient(
     efficiency_coefficient = 1.0
     efficiency_weight = _get_float_param(params, "efficiency_weight")
     efficiency_center = _get_float_param(params, "efficiency_center")
-    if efficiency_weight != 0.0 and not np.isclose(pnl, 0.0):
+    if efficiency_weight != 0.0 and not np.isclose(pnl, 0.0):  # NOSONAR(S1244) exact zero guard
         max_pnl = max(context.max_unrealized_profit, pnl)
         min_pnl = min(context.min_unrealized_profit, pnl)
         range_pnl = max_pnl - min_pnl

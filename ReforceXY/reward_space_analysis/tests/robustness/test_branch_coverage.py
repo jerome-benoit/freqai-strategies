@@ -10,6 +10,9 @@ from reward_space_analysis import (
     RewardContext,
     RewardDiagnosticsWarning,
     RewardParams,
+    _compute_exit_potential,
+    _compute_hold_potential,
+    _compute_pnl_duration_signal,
     _get_exit_factor,
     _hold_penalty,
     validate_reward_parameters,
@@ -370,3 +373,81 @@ def test_exit_factor_invariant_suite_grouped():
         },
     ]
     assert_exit_factor_invariant_suite(_PyTestAdapter(), suite, _get_exit_factor)
+
+
+@pytest.mark.robustness
+class FailSafelyGuardTest(_PyTestAdapter):
+    """Disabled / invalid / non-finite PBRS guards return exactly 0.0."""
+
+    def test_hold_potential_disabled_returns_zero(self):
+        self.assertEqual(
+            _compute_hold_potential(
+                0.5,
+                0.03,
+                0.3,
+                2.0,
+                {"hold_potential_enabled": False},
+                1.0,
+            ),
+            0.0,
+        )
+
+    def test_exit_potential_canonical_modes_return_zero(self):
+        for mode in ("canonical", "non_canonical"):
+            with self.subTest(mode=mode):
+                self.assertEqual(
+                    _compute_exit_potential(1.5, {}, 0.95, mode=mode),
+                    0.0,
+                )
+
+    def test_exit_potential_unknown_mode_returns_zero(self):
+        with pytest.warns(RewardDiagnosticsWarning):
+            self.assertEqual(
+                _compute_exit_potential(1.5, {}, 0.95, mode="not_a_mode"),
+                0.0,
+            )
+
+    def test_exit_potential_non_finite_result_returns_zero(self):
+        self.assertEqual(
+            _compute_exit_potential(float("inf"), {}, 0.95, mode="retain_previous"),
+            0.0,
+        )
+
+    def _duration_signal(self, **overrides):
+        kwargs = {
+            "pnl": 0.5,
+            "pnl_target": 0.03,
+            "duration_ratio": 0.3,
+            "params": {
+                "ratio": 1.0,
+                "gain": 1.0,
+                "transform_pnl": "tanh",
+                "transform_duration": "tanh",
+            },
+            "scale_key": "ratio",
+            "gain_key": "gain",
+            "transform_pnl_key": "transform_pnl",
+            "transform_dur_key": "transform_duration",
+            "base_factor": 1.0,
+        }
+        kwargs.update(overrides)
+        return _compute_pnl_duration_signal(**kwargs)
+
+    def test_duration_signal_non_finite_inputs_return_zero(self):
+        for field in ("pnl", "pnl_target", "duration_ratio"):
+            with self.subTest(field=field):
+                self.assertEqual(self._duration_signal(**{field: float("nan")}), 0.0)
+
+    def test_duration_signal_non_positive_target_returns_zero(self):
+        for target in (0.0, -0.01):
+            with self.subTest(pnl_target=target):
+                self.assertEqual(self._duration_signal(pnl_target=target), 0.0)
+
+    def test_duration_signal_non_finite_value_returns_zero(self):
+        params = {
+            "ratio": float("inf"),
+            "gain": 1.0,
+            "transform_pnl": "tanh",
+            "transform_duration": "tanh",
+        }
+        self.assertEqual(self._duration_signal(params=params), 0.0)
