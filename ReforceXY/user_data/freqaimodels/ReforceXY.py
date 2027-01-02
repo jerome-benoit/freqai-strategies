@@ -141,7 +141,7 @@ def _update_eval_best_reward(callback: Any, mean_reward: float, model: Any) -> N
 
 
 _DATE_PRED_DEDUP_SENTINEL = "_freqai_strategies_date_pred_repair_patched"
-_PRODUCED_COLUMN = "_freqai_strategies_produced"
+_PRODUCED_PREDICTION_COLUMN = "_freqai_strategies_produced"
 
 
 def _get_native_archive_strategy_file(config: dict[str, Any]) -> Path | None:
@@ -202,8 +202,8 @@ def _recorded_prediction_rank(frame: pd.DataFrame) -> NDArray[np.int8]:
         recorded &= status.ne(2).fillna(True).to_numpy(dtype=bool)
     rank = recorded.astype(np.int8)
     rank[_legacy_produced_prediction_mask(frame)] = 2
-    if _PRODUCED_COLUMN in frame:
-        marker = frame[_PRODUCED_COLUMN]
+    if _PRODUCED_PREDICTION_COLUMN in frame:
+        marker = frame[_PRODUCED_PREDICTION_COLUMN]
         proven = marker.eq(True).fillna(False).to_numpy(dtype=bool)
         if status is not None:
             proven = proven & status.ne(2).fillna(True).to_numpy(dtype=bool)
@@ -215,8 +215,8 @@ def _recorded_prediction_rank(frame: pd.DataFrame) -> NDArray[np.int8]:
 def _produced_prediction_mask(frame: pd.DataFrame) -> NDArray[np.bool_]:
     """Select real model outputs, excluding bootstrap and expired-model placeholders."""
     produced = _legacy_produced_prediction_mask(frame)
-    if _PRODUCED_COLUMN in frame:
-        marker = frame[_PRODUCED_COLUMN]
+    if _PRODUCED_PREDICTION_COLUMN in frame:
+        marker = frame[_PRODUCED_PREDICTION_COLUMN]
         produced = np.where(
             marker.notna(), marker.eq(True).fillna(False).to_numpy(dtype=bool), produced
         )
@@ -226,21 +226,23 @@ def _produced_prediction_mask(frame: pd.DataFrame) -> NDArray[np.bool_]:
     return produced
 
 
-def _ensure_prediction_provenance(frame: pd.DataFrame) -> pd.DataFrame:
+def _ensure_produced_prediction_column(frame: pd.DataFrame) -> pd.DataFrame:
     """Infer proven legacy outputs without turning ambiguous zeros into placeholders."""
     inferred = pd.Series(np.nan, index=frame.index, dtype=object)
     inferred.loc[_legacy_produced_prediction_mask(frame)] = True
     if "do_predict" in frame:
         inferred.loc[pd.to_numeric(frame["do_predict"], errors="coerce").eq(2)] = False
-    if _PRODUCED_COLUMN not in frame:
+    if _PRODUCED_PREDICTION_COLUMN not in frame:
         result = frame.copy()
-        result[_PRODUCED_COLUMN] = inferred
+        result[_PRODUCED_PREDICTION_COLUMN] = inferred
         return result
-    missing = frame[_PRODUCED_COLUMN].isna() & inferred.notna()
+    missing = frame[_PRODUCED_PREDICTION_COLUMN].isna() & inferred.notna()
     if not missing.any():
         return frame
     result = frame.copy()
-    result[_PRODUCED_COLUMN] = frame[_PRODUCED_COLUMN].where(~missing, inferred)
+    result[_PRODUCED_PREDICTION_COLUMN] = frame[_PRODUCED_PREDICTION_COLUMN].where(
+        ~missing, inferred
+    )
     return result
 
 
@@ -293,8 +295,10 @@ def _align_historic_predictions(history: pd.DataFrame, dataframe: pd.DataFrame) 
         aligned["do_predict"] = aligned["do_predict"].where(~missing, 0)
     else:
         aligned["do_predict"] = 0
-    if _PRODUCED_COLUMN in aligned:
-        aligned[_PRODUCED_COLUMN] = aligned[_PRODUCED_COLUMN].where(~missing, False)
+    if _PRODUCED_PREDICTION_COLUMN in aligned:
+        aligned[_PRODUCED_PREDICTION_COLUMN] = aligned[_PRODUCED_PREDICTION_COLUMN].where(
+            ~missing, False
+        )
     return aligned
 
 
@@ -1165,7 +1169,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         """Extend restored history without inventing past observations or metadata."""
         if pair not in self.dd.historic_predictions:
             return
-        history = _ensure_prediction_provenance(self.dd.historic_predictions[pair])
+        history = _ensure_produced_prediction_column(self.dd.historic_predictions[pair])
         columns = dict.fromkeys(dk.label_list + dk.unique_class_list, np.nan)
         for label in dk.label_list + dk.unique_class_list:
             columns[f"{label}_mean"] = np.nan
@@ -1195,7 +1199,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         def migrate() -> None:
             for pair, history in drawer.historic_predictions.items():
                 if "date_pred" in history:
-                    drawer.historic_predictions[pair] = _ensure_prediction_provenance(history)
+                    drawer.historic_predictions[pair] = _ensure_produced_prediction_column(history)
 
         @wraps(load)
         def load_with_provenance() -> bool:
@@ -1208,7 +1212,7 @@ class ReforceXY(BaseReinforcementLearningModel):
             pair: str, pred_df: pd.DataFrame, dataframe: pd.DataFrame
         ) -> None:
             history = _dedupe_historic_predictions_on_date_pred(
-                _ensure_prediction_provenance(drawer.historic_predictions[pair]), pair
+                _ensure_produced_prediction_column(drawer.historic_predictions[pair]), pair
             )
             drawer.historic_predictions[pair] = history
             missing = history.set_index("date_pred").isna()
@@ -1217,7 +1221,9 @@ class ReforceXY(BaseReinforcementLearningModel):
             old_missing = missing.reindex(pd.DatetimeIndex(result["date_pred"]), fill_value=False)
             old_missing.index = result.index
             result[missing.columns] = result[missing.columns].mask(old_missing)
-            result.loc[~result["date_pred"].isin(missing.index), _PRODUCED_COLUMN] = False
+            result.loc[~result["date_pred"].isin(missing.index), _PRODUCED_PREDICTION_COLUMN] = (
+                False
+            )
             drawer.model_return_values[pair] = _align_historic_predictions(
                 drawer.historic_predictions[pair], dataframe
             )
@@ -1234,7 +1240,7 @@ class ReforceXY(BaseReinforcementLearningModel):
             old_dates = pd.DatetimeIndex(drawer.historic_predictions[pair]["date_pred"])
             append(pair, predictions, do_preds, dk, strat_df)
             history = drawer.historic_predictions[pair]
-            history.loc[~history["date_pred"].isin(old_dates), _PRODUCED_COLUMN] = False
+            history.loc[~history["date_pred"].isin(old_dates), _PRODUCED_PREDICTION_COLUMN] = False
             # The native writer may return without writing an older candle.
             if (
                 not history.empty
@@ -1243,14 +1249,16 @@ class ReforceXY(BaseReinforcementLearningModel):
                 == pd.to_datetime(strat_df["date"].iloc[-1], utc=True)
             ):
                 produced = dk.__dict__.get("_reforcexy_prediction_produced")
-                history.at[history.index[-1], _PRODUCED_COLUMN] = bool(
+                history.at[history.index[-1], _PRODUCED_PREDICTION_COLUMN] = bool(
                     do_preds[-1] != 2 and (produced is None or produced[-1])
                 )
             drawer.model_return_values[pair] = _align_historic_predictions(history, strat_df)
 
         @wraps(attach)
         def attach_without_provenance(pair: str, dataframe: pd.DataFrame) -> pd.DataFrame:
-            return attach(pair, dataframe).drop(columns=_PRODUCED_COLUMN, errors="ignore")
+            return attach(pair, dataframe).drop(
+                columns=_PRODUCED_PREDICTION_COLUMN, errors="ignore"
+            )
 
         migrate()
         drawer.load_historic_predictions_from_disk = load_with_provenance
@@ -2417,7 +2425,7 @@ class ReforceXY(BaseReinforcementLearningModel):
     ) -> None:
         """Keep Freqtrade's full-frame bootstrap out of live prediction statistics."""
         super().set_initial_historic_predictions(pred_df, dk, pair, strat_df)
-        self.dd.historic_predictions[pair][_PRODUCED_COLUMN] = False
+        self.dd.historic_predictions[pair][_PRODUCED_PREDICTION_COLUMN] = False
 
     @staticmethod
     def _label_finite_stats(raw_label: pd.Series) -> tuple[float, float] | None:
