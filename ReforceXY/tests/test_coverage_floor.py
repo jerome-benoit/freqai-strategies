@@ -23,7 +23,7 @@ NAMESPACE_PACKAGES = "include_namespace_packages"
 OMIT = "omit"
 INCLUDE = "include"
 # Minimum accepted branch-inclusive coverage over the complete measured tree.
-MINIMUM_FLOOR = 70.0
+MINIMUM_FLOOR = 80.0
 EXCLUSION_KEYS = (
     OMIT,
     INCLUDE,
@@ -372,11 +372,11 @@ class CoverageProvenanceRegressionTest(QaTestCase):
             ("", False),
             ("# measured 76.0%", False),
             ("# measured 2026-10-02", False),
-            ("# measured 2026-10-02 at 69.9%", False),
-            ("# measured 2026-10-02 at 76.0% PROVISIONAL", False),
-            ("# measured 2026-10-02 at 70.0%", True),
-            ("# measured 2026-10-02 at 76.0%", True),
-            ("# measured 2000-01-01 at 76.0%", True),
+            ("# measured 2026-10-02 at 79.9%", False),
+            ("# measured 2026-10-02 at 91.6% PROVISIONAL", False),
+            ("# measured 2026-10-02 at 80.0%", True),
+            ("# measured 2026-10-02 at 91.6%", True),
+            ("# measured 2000-01-01 at 80.0%", True),
         )
         for annotation, valid in cases:
             with self.subTest(annotation=annotation), temporary_directory() as directory:

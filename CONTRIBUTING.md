@@ -62,8 +62,8 @@ configurations:
 
 | Suite        | Coverage source                                      | Minimum |
 | ------------ | ---------------------------------------------------- | ------- |
-| QuickAdapter | [`quickadapter/user_data`](quickadapter/.coveragerc) | 68%     |
-| ReforceXY    | [`ReforceXY/user_data`](ReforceXY/.coveragerc)       | 70%     |
+| QuickAdapter | [`quickadapter/user_data`](quickadapter/.coveragerc) | 80%     |
+| ReforceXY    | [`ReforceXY/user_data`](ReforceXY/.coveragerc)       | 80%     |
 
 Each strategy denominator excludes tests, the analytical package and the other
 strategy. The standalone analysis suite has a separate 85% gate; see
@@ -113,7 +113,7 @@ with real line and branch hits on success, and is not written on any failing run
 On pushes to `main` in `jerome-benoit/freqai-strategies` and same-repository
 non-Dependabot pull requests, the `SonarQube Scan` step sends that XML to
 SonarQube Cloud (`sonarcloud.io`). `Sonar way` adds `new_coverage<80` on new
-code; local 68%/70% floors guard the full tree and do not imply 80% on new code.
+code; the local 80% floors guard the full tree at the same threshold.
 Those scans require a reachable `sonar-baseline-*` tag on `main` to set
 `sonar.projectVersion`; see `.github/workflows/quality.yml`.
 
