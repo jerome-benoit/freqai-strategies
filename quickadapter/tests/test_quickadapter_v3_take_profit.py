@@ -215,6 +215,10 @@ class TestFinalTakeProfitStateEdges(QaTestCase):
         )
         self.assertIsNotNone(state)
         self.assertFalse(changed)
+        self.assertEqual(state["trade_direction"], "short")
+        self.assertEqual(state["best_rate"], 90.0)
+        self.assertEqual(state["exit_stage"], 2)
+        self.assertEqual(state["boundary_candle_date"], "2026-12-30T04:00:00+00:00")
 
 
 def state_base(**overrides):

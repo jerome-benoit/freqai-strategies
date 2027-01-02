@@ -210,6 +210,8 @@ class ShuffleSplitRowsTest(QaTestCase):
             )
             for seed in range(8)
         }
+        for order in orders:
+            self.assertEqual(sorted(order), list(range(8)))
         self.assertGreater(len(orders), 1)
 
 

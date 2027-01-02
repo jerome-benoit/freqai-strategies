@@ -88,7 +88,7 @@ class TestLabelMethodConfigDispatch(QaTestCase):
                 config = _stub(label_method=method)._resolve_label_method_config(method)
                 self.assertEqual(config["category"], category)
                 self.assertEqual(config["method"], method)
-                self.assertGreater(len(config), 2)
+                self.assertGreaterEqual(len(config), 3)
 
     def test_density_aggregation_params(self) -> None:
         density = "knn"

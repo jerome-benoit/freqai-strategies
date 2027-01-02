@@ -1002,25 +1002,43 @@ class QuickAdapterV3(IStrategy):
         dataframe["%-hour_of_day"] = (dates.dt.hour + 1) / 25
         return dataframe
 
+    def _resolve_label_value(
+        self,
+        pair: str,
+        key: str,
+        default: Any,
+        *,
+        integer: bool = False,
+        dataframe: DataFrame | None = None,
+        candle_idx: int = -1,
+    ) -> Any:
+        """Resolve a label tunable: dataframe column, then per-pair params, then feature_parameters."""
+        positive = (lambda v: int(v) > 0) if integer else (lambda v: float(v) > 0.0)
+        if dataframe is not None:
+            series = dataframe.get(key)
+            if series is not None and not series.empty:
+                value = series.iloc[candle_idx]
+                if is_finite_number(value) and positive(value):
+                    return value
+        value = self._label_params.get(pair, {}).get(key)
+        if is_finite_number(value) and positive(value):
+            return value
+        return self.freqai_info.get("feature_parameters", {}).get(key, default)
+
     def get_label_period_candles(
         self,
         pair: str,
         dataframe: DataFrame | None = None,
         candle_idx: int = -1,
     ) -> int:
-        if dataframe is not None:
-            period_series = dataframe.get("label_period_candles")
-            if period_series is not None and not period_series.empty:
-                period = period_series.iloc[candle_idx]
-                if is_finite_number(period) and int(period) > 0:
-                    return int(period)
-        period = self._label_params.get(pair, {}).get("label_period_candles")
-        if is_finite_number(period) and int(period) > 0:
-            return int(period)
         return int(
-            self.freqai_info.get("feature_parameters", {}).get(
+            self._resolve_label_value(
+                pair,
                 "label_period_candles",
                 self._label_defaults[0],
+                integer=True,
+                dataframe=dataframe,
+                candle_idx=candle_idx,
             )
         )
 
@@ -1046,18 +1064,13 @@ class QuickAdapterV3(IStrategy):
         dataframe: DataFrame | None = None,
         candle_idx: int = -1,
     ) -> float:
-        if dataframe is not None:
-            multiplier_series = dataframe.get("label_natr_multiplier")
-            if multiplier_series is not None and not multiplier_series.empty:
-                multiplier = multiplier_series.iloc[candle_idx]
-                if is_finite_number(multiplier) and float(multiplier) > 0.0:
-                    return float(multiplier)
-        multiplier = self._label_params.get(pair, {}).get("label_natr_multiplier")
-        if is_finite_number(multiplier) and float(multiplier) > 0.0:
-            return float(multiplier)
         return float(
-            self.freqai_info.get("feature_parameters", {}).get(
-                "label_natr_multiplier", self._label_defaults[1]
+            self._resolve_label_value(
+                pair,
+                "label_natr_multiplier",
+                self._label_defaults[1],
+                dataframe=dataframe,
+                candle_idx=candle_idx,
             )
         )
 
@@ -1561,13 +1574,10 @@ class QuickAdapterV3(IStrategy):
     def get_stoploss_factor(trade_duration_candles: int) -> float:
         return 2.75 / (1.2675 + math.atan(0.25 * trade_duration_candles))
 
-    def get_stoploss_distance(
-        self,
-        df: DataFrame,
-        trade: Trade,
-        current_rate: float,
-        natr_multiplier_fraction: float,
-    ) -> float | None:
+    def _trade_distance_inputs(
+        self, df: DataFrame, trade: Trade, natr_multiplier_fraction: float
+    ) -> tuple[int, float] | None:
+        """Validate the fraction and resolve (duration, NATR); None when the distance is undefined."""
         if not (0.0 <= natr_multiplier_fraction <= 1.0):
             raise ValueError(
                 f"Invalid natr_multiplier_fraction value {natr_multiplier_fraction!r}: must be in range [0, 1]"
@@ -1578,6 +1588,19 @@ class QuickAdapterV3(IStrategy):
         trade_natr = self.get_trade_natr(df, trade, trade_duration_candles)
         if isna(trade_natr) or trade_natr < 0:
             return None
+        return trade_duration_candles, trade_natr
+
+    def get_stoploss_distance(
+        self,
+        df: DataFrame,
+        trade: Trade,
+        current_rate: float,
+        natr_multiplier_fraction: float,
+    ) -> float | None:
+        inputs = self._trade_distance_inputs(df, trade, natr_multiplier_fraction)
+        if inputs is None:
+            return None
+        trade_duration_candles, trade_natr = inputs
         return (
             current_rate
             * (trade_natr / 100.0)
@@ -1595,16 +1618,10 @@ class QuickAdapterV3(IStrategy):
     def get_take_profit_distance(
         self, df: DataFrame, trade: Trade, natr_multiplier_fraction: float
     ) -> float | None:
-        if not (0.0 <= natr_multiplier_fraction <= 1.0):
-            raise ValueError(
-                f"Invalid natr_multiplier_fraction value {natr_multiplier_fraction!r}: must be in range [0, 1]"
-            )
-        trade_duration_candles = self.get_trade_duration_candles(df, trade)
-        if not QuickAdapterV3.is_trade_duration_valid(trade_duration_candles):
+        inputs = self._trade_distance_inputs(df, trade, natr_multiplier_fraction)
+        if inputs is None:
             return None
-        trade_natr = self.get_trade_natr(df, trade, trade_duration_candles)
-        if isna(trade_natr) or trade_natr < 0:
-            return None
+        trade_duration_candles, trade_natr = inputs
         return (
             trade.open_rate
             * (trade_natr / 100.0)

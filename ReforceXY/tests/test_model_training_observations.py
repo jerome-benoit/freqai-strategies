@@ -211,7 +211,7 @@ class TrainingObservationsTest(QaTestCase):
                     with (
                         mock.patch.object(
                             model,
-                            "get_optuna_params",
+                            "sample_optuna_params",
                             return_value={
                                 **params,
                                 "learning_starts": starts,
@@ -227,7 +227,7 @@ class TrainingObservationsTest(QaTestCase):
                             dk.data_dictionary["train_prices"],
                             dk.data_dictionary["test_prices"],
                         )
-                with mock.patch.object(model, "get_optuna_params", return_value=params):
+                with mock.patch.object(model, "sample_optuna_params", return_value=params):
                     score = model.objective(
                         trial,
                         dk,

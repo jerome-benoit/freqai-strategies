@@ -124,32 +124,25 @@ class TestDeploymentArtifactStaleness(QaTestCase):
             "model_filename": "cb_btc_1700000000",
             "trained_timestamp": 1700000000,
         }
-        self.assertTrue(
-            QuickAdapterRegressorV3._deployment_artifact_is_ineligible(previous, PAIR, None)
-        )
-        self.assertTrue(
-            QuickAdapterRegressorV3._deployment_artifact_is_ineligible(
-                dict(previous, trained_timestamp=""), PAIR, 1700000001
-            )
-        )
-        self.assertTrue(
-            QuickAdapterRegressorV3._deployment_artifact_is_ineligible(
-                dict(previous, model_filename="cb_btc"), PAIR, 1700000001
-            )
-        )
-        self.assertTrue(
-            QuickAdapterRegressorV3._deployment_artifact_is_ineligible(
-                dict(previous, model_filename="cb_eth_1700000000"), PAIR, 1700000001
-            )
-        )
-        self.assertTrue(
-            QuickAdapterRegressorV3._deployment_artifact_is_ineligible(
-                dict(previous, model_filename="cb_btc_abc"), PAIR, 1700000001
-            )
-        )
-        self.assertTrue(
-            QuickAdapterRegressorV3._deployment_artifact_is_ineligible(previous, PAIR, 1700000000)
-        )
+        cases = [
+            ("missing-trained-timestamp", previous, None),
+            ("empty-trained-timestamp", dict(previous, trained_timestamp=""), 1700000001),
+            ("missing-timestamp-suffix", dict(previous, model_filename="cb_btc"), 1700000001),
+            (
+                "mismatched-pair-suffix",
+                dict(previous, model_filename="cb_eth_1700000000"),
+                1700000001,
+            ),
+            ("non-numeric-timestamp", dict(previous, model_filename="cb_btc_abc"), 1700000001),
+            ("equal-trained-timestamp", previous, 1700000000),
+        ]
+        for guard, artifact, trained_timestamp in cases:
+            with self.subTest(guard=guard):
+                self.assertTrue(
+                    QuickAdapterRegressorV3._deployment_artifact_is_ineligible(
+                        artifact, PAIR, trained_timestamp
+                    )
+                )
 
     def test_covered_artifact_is_not_stale(self):
         previous = {

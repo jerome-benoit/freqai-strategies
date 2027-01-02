@@ -387,7 +387,7 @@ class ReviewContractsTest(QaTestCase):
 
             def optimize_once(current_dk, total_timesteps, prices_train, prices_test):
                 trial = create_study(direction="maximize").ask()
-                with mock.patch.object(model, "get_optuna_params", return_value=selected_params):
+                with mock.patch.object(model, "sample_optuna_params", return_value=selected_params):
                     score = model.objective(
                         trial, current_dk, total_timesteps, prices_train, prices_test
                     )

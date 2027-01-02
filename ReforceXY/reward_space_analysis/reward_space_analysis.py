@@ -579,9 +579,8 @@ def _is_short_allowed(trading_mode: str) -> bool:
     )
 
 
-def _fail_safely(reason: str) -> float:
+def _fail_safely() -> float:
     """Return 0.0 on numeric failure."""
-    _ = reason
     return 0.0
 
 
@@ -628,7 +627,7 @@ def validate_reward_parameters(
     sanitized = dict(params)
     adjustments: dict[str, dict[str, Any]] = {}
     _coerce_bool_keys(sanitized, adjustments, strict=strict)
-    _resolve_exit_potential_mode_param(sanitized, adjustments, strict=strict)
+    _sanitize_exit_potential_mode(sanitized, adjustments, strict=strict)
     for key, bounds in _PARAMETER_BOUNDS.items():
         if key in sanitized:
             _sanitize_numeric_key(sanitized, adjustments, key, bounds, strict=strict)
@@ -670,7 +669,7 @@ def _coerce_bool_keys(
                 )
 
 
-def _resolve_exit_potential_mode_param(
+def _sanitize_exit_potential_mode(
     sanitized: RewardParams, adjustments: dict[str, dict[str, Any]], *, strict: bool
 ) -> None:
     """Resolve exit_potential_mode, raising or falling back in relaxed mode."""
@@ -1082,7 +1081,7 @@ def _get_exit_factor(
         or not np.isfinite(pnl_target)
         or not np.isfinite(duration_ratio)
     ):
-        return _fail_safely("non_finite_exit_factor_inputs")
+        return _fail_safely()
 
     exit_factor = (
         base_factor
@@ -1101,7 +1100,7 @@ def _get_exit_factor(
         "check_invariants",
     ):
         if not np.isfinite(exit_factor):
-            return _fail_safely("non_finite_exit_factor_after_kernel")
+            return _fail_safely()
         if exit_factor < 0.0 and pnl >= 0.0:
             exit_factor = 0.0
         exit_factor_threshold = _get_float_param(params, "exit_factor_threshold")
@@ -1190,7 +1189,7 @@ def _compute_efficiency_coefficient(
     efficiency_coefficient = 1.0
     efficiency_weight = _get_float_param(params, "efficiency_weight")
     efficiency_center = _get_float_param(params, "efficiency_center")
-    if not np.isclose(efficiency_weight, 0.0) and not np.isclose(pnl, 0.0):
+    if efficiency_weight != 0.0 and not np.isclose(pnl, 0.0):  # NOSONAR(S1244) exact zero guard
         max_pnl = max(context.max_unrealized_profit, pnl)
         min_pnl = min(context.min_unrealized_profit, pnl)
         range_pnl = max_pnl - min_pnl
@@ -1276,7 +1275,7 @@ def _idle_penalty(context: RewardContext, idle_factor: float, params: RewardPara
     return -idle_factor * idle_penalty_ratio * idle_duration_ratio**idle_penalty_power
 
 
-def _hold_penalty(context: RewardContext, hold_factor: float, params: RewardParams) -> float:
+def _hold_penalty(context: RewardContext, idle_factor: float, params: RewardParams) -> float:
     """Compute hold penalty."""
     hold_penalty_ratio = _get_float_param(params, "hold_penalty_ratio")
     hold_penalty_power = _get_float_param(params, "hold_penalty_power")
@@ -1284,9 +1283,9 @@ def _hold_penalty(context: RewardContext, hold_factor: float, params: RewardPara
     duration_ratio = _compute_duration_ratio(context.trade_duration, max_trade_duration_candles)
 
     if duration_ratio < 1.0:
-        return _fail_safely("hold_penalty_duration_ratio_lt_1")
+        return _fail_safely()
 
-    return -hold_factor * hold_penalty_ratio * (duration_ratio - 1.0) ** hold_penalty_power
+    return -idle_factor * hold_penalty_ratio * (duration_ratio - 1.0) ** hold_penalty_power
 
 
 def _compute_exit_reward(
@@ -3345,7 +3344,8 @@ def compute_distribution_shift_metrics(
 ) -> dict[str, float]:
     """Compute distribution shift metrics between synthetic and real samples.
 
-    Returns KL divergence, JS distance, Wasserstein distance, and KS test
+    KL divergence is directed: ``KL(synthetic || real)``. Returns KL divergence,
+    JS distance, Wasserstein distance, and KS test
     results for continuous features (pnl, trade_duration, idle_duration).
     The inferential KS p-value is reported only with
     ``independent_observations=True``; the descriptive KS statistic is always
@@ -3594,8 +3594,8 @@ def _pnl_sign_test(df: pd.DataFrame) -> dict[str, Any] | None:
         "statistic": float(u_stat),
         "p_value": float(p_val),
         "significant": bool(p_val < 0.05),
-        "median_pnl_positive": float(pnl_positive.median()),
-        "median_pnl_negative": float(pnl_negative.median()),
+        "median_reward_positive": float(pnl_positive.median()),
+        "median_reward_negative": float(pnl_negative.median()),
         "effect_size_rank_biserial": float(rb) if np.isfinite(rb) else np.nan,
     }
 
@@ -4134,10 +4134,9 @@ def _compute_hold_potential(
 ) -> float:
     """Compute PBRS hold potential Φ(s)."""
     if not _get_bool_param(params, "hold_potential_enabled"):
-        return _fail_safely("hold_potential_disabled")
+        return _fail_safely()
 
     return _compute_pnl_duration_signal(
-        kind="hold_potential",
         pnl=pnl,
         pnl_target=pnl_target,
         duration_ratio=duration_ratio,
@@ -4146,7 +4145,6 @@ def _compute_hold_potential(
         gain_key="hold_potential_gain",
         transform_pnl_key="hold_potential_transform_pnl",
         transform_dur_key="hold_potential_transform_duration",
-        non_finite_key="non_finite_hold_potential",
         risk_reward_ratio=risk_reward_ratio,
         base_factor=base_factor,
     )
@@ -4160,9 +4158,8 @@ def _compute_entry_additive(
     base_factor: float,
 ) -> float:
     if not _get_bool_param(params, "entry_additive_enabled"):
-        return _fail_safely("entry_additive_disabled")
+        return _fail_safely()
     return _compute_pnl_duration_signal(
-        kind="entry_additive",
         pnl=pnl,
         pnl_target=pnl_target,
         duration_ratio=duration_ratio,
@@ -4171,7 +4168,6 @@ def _compute_entry_additive(
         gain_key="entry_additive_gain",
         transform_pnl_key="entry_additive_transform_pnl",
         transform_dur_key="entry_additive_transform_duration",
-        non_finite_key="non_finite_entry_additive",
         base_factor=base_factor,
     )
 
@@ -4184,9 +4180,8 @@ def _compute_exit_additive(
     base_factor: float,
 ) -> float:
     if not _get_bool_param(params, "exit_additive_enabled"):
-        return _fail_safely("exit_additive_disabled")
+        return _fail_safely()
     return _compute_pnl_duration_signal(
-        kind="exit_additive",
         pnl=pnl,
         pnl_target=pnl_target,
         duration_ratio=duration_ratio,
@@ -4195,7 +4190,6 @@ def _compute_exit_additive(
         gain_key="exit_additive_gain",
         transform_pnl_key="exit_additive_transform_pnl",
         transform_dur_key="exit_additive_transform_duration",
-        non_finite_key="non_finite_exit_additive",
         base_factor=base_factor,
     )
 
@@ -4243,7 +4237,7 @@ def _compute_exit_potential(
         stacklevel=3,
     )
     if mode == "canonical" or mode == "non_canonical":
-        return _fail_safely("canonical_exit_potential")
+        return _fail_safely()
 
     if mode == "progressive_release":
         next_potential = prev_potential * (1.0 - _clamp_exit_potential_decay(params))
@@ -4254,10 +4248,10 @@ def _compute_exit_potential(
     elif mode == "retain_previous":
         next_potential = prev_potential
     else:
-        return _fail_safely("invalid_exit_potential_mode")
+        return _fail_safely()
 
     if not np.isfinite(next_potential):
-        next_potential = _fail_safely("non_finite_next_exit_potential")
+        next_potential = _fail_safely()
     return float(next_potential)
 
 
@@ -4441,7 +4435,6 @@ def apply_potential_shaping(
 
 
 def _compute_pnl_duration_signal(
-    kind: str,
     pnl: float,
     pnl_target: float,
     duration_ratio: float,
@@ -4450,16 +4443,15 @@ def _compute_pnl_duration_signal(
     gain_key: str,
     transform_pnl_key: str,
     transform_dur_key: str,
-    non_finite_key: str,
     *,
     base_factor: float,
     risk_reward_ratio: float | None = None,
 ) -> float:
     """Generic helper for (pnl, duration) bi-component transforms."""
     if not (np.isfinite(pnl) and np.isfinite(pnl_target) and np.isfinite(duration_ratio)):
-        return _fail_safely(non_finite_key)
+        return _fail_safely()
     if pnl_target <= 0.0:
-        return _fail_safely(f"{kind}_invalid_pnl_target")
+        return _fail_safely()
 
     pnl_ratio = float(pnl / pnl_target)
     duration_ratio = float(max(0.0, duration_ratio))
@@ -4481,7 +4473,7 @@ def _compute_pnl_duration_signal(
     pnl_sign = np.sign(pnl_ratio) if not np.isclose(pnl_ratio, 0.0) else 0.0
     value = scale * 0.5 * (t_pnl + pnl_sign * duration_multiplier * t_dur)
     if not np.isfinite(value):
-        return _fail_safely(non_finite_key)
+        return _fail_safely()
     return float(value)
 
 
@@ -5310,7 +5302,7 @@ def _read_pbrs_configuration(ctx: _ReportContext) -> _PbrsConfiguration:
     )
 
 
-def _check_observed_additive_issues(df: pd.DataFrame) -> list[str]:
+def _find_observed_additive_issues(df: pd.DataFrame) -> list[str]:
     """Issues when observed additive columns are missing or non-zero."""
     observed_additive_issues = []
     for column in ("reward_entry_additive", "reward_exit_additive"):
@@ -5344,7 +5336,7 @@ def _assess_pbrs_invariance(ctx: _ReportContext) -> _PbrsInvarianceAssessment:
         config.exit_potential_mode in ("canonical", "non_canonical")
         and not (config.entry_additive_effective or config.exit_additive_effective)
     )
-    observed_additive_issues = _check_observed_additive_issues(df)
+    observed_additive_issues = _find_observed_additive_issues(df)
     canonical_observations = not observed_additive_issues
     status = _pbrs_invariance_status(
         classification_metadata_available,

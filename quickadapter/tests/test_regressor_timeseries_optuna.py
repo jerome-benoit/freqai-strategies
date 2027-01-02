@@ -18,7 +18,7 @@ from quickadapter.user_data.freqaimodels.QuickAdapterRegressorV3 import (
 LABEL_METHOD = QuickAdapterRegressorV3.LABEL_METHOD_DEFAULT
 
 
-class RecordingLogger(logging.Logger):
+class SplitRecordingLogger(logging.Logger):
     def __init__(self, name):
         super().__init__(name, level=logging.DEBUG)
         self.records = []
@@ -108,7 +108,7 @@ def split_data(rows=20):
 class TestTimeseriesSplitEdges(QaTestCase):
     def run_split(self, model, rows=20, with_label=True, unfiltered=None):
         frame, labels = split_data(rows)
-        logger = RecordingLogger("split")
+        logger = SplitRecordingLogger("split")
         with mock.patch.object(MODULE, "logger", logger, create=True):
             result = model._make_timeseries_split_datasets(
                 frame,
@@ -121,7 +121,7 @@ class TestTimeseriesSplitEdges(QaTestCase):
 
     def run_train_test_split(self, model, rows=6, with_label=True):
         frame, labels = split_data(rows)
-        logger = RecordingLogger("split")
+        logger = SplitRecordingLogger("split")
         with mock.patch.object(MODULE, "logger", logger, create=True):
             result = model._make_train_test_split_datasets(
                 frame,
@@ -223,7 +223,7 @@ class TestTimeseriesSplitEdges(QaTestCase):
         model = split_model(causal=True, gap=0, label_horizon=2)
         frame, labels = split_data(rows=20)
         with (
-            mock.patch.object(MODULE, "logger", RecordingLogger("split"), create=True),
+            mock.patch.object(MODULE, "logger", SplitRecordingLogger("split"), create=True),
             mock.patch.object(MODULE, "_log_known_at_none_once") as log_none,
         ):
             result = model._make_timeseries_split_datasets(
@@ -370,7 +370,7 @@ class TestOptunaOptimiseEdges(QaTestCase):
             return_value=self.FakeMultiTrial(), side_effect=multi_error
         )
         model.optuna_create_study = mock.Mock(return_value=study)
-        logger = RecordingLogger("optuna")
+        logger = SplitRecordingLogger("optuna")
         with (
             mock.patch.object(MODULE, "logger", logger, create=True),
             mock.patch.object(
