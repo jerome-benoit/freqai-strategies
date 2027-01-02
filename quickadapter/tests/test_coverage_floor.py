@@ -41,11 +41,23 @@ EXCLUSION_KEYS = (
 
 
 def _branch_counts(parser: PythonParser) -> dict[int, int]:
-    """Count the branch units that coverage actually includes in its denominator."""
-    return {line: count for line, count in parser.exit_counts().items() if count > 1}
+    """Exactly what Analysis._total_branches() sums — coverage/results.py:148-150.
+
+    `arcs()` is built from the AST alone and never consults `excluded`, so an arc-set
+    comparison on it is identically green in every scenario. `exit_counts()` is that set
+    with excluded endpoints dropped, and the raw dict differs at count-1 entries, so the
+    `> 1` filter is both necessary and sufficient.
+    """
+    return {line: n for line, n in parser.exit_counts().items() if n > 1}
 
 
 def _legal_options(section: str) -> set[str]:
+    """Option names coverage binds in `section`, read from its own option table.
+
+    `spec[1]` is `"section:option"`; `spec[0]` is the ATTRIBUTE name and differs for five
+    of the eight exclusion keys (`run_include` vs `include`, `exclude_list` vs
+    `exclude_lines`, …). Reading `spec[0]` would falsely red any legal `omit`.
+    """
     return {
         spec[1].split(":")[1]
         for spec in CoverageConfig.CONFIG_FILE_OPTIONS
