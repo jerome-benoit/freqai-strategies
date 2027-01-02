@@ -3686,7 +3686,7 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
             validation_features,
             train_labels,
             validation_labels,
-        ) = train_test_split(  # temporal split: shuffle=False is intentional
+        ) = train_test_split(  # NOSONAR(S6709) temporal split: shuffle=False is intentional
             data_dictionary["train_features"],
             data_dictionary["train_labels"],
             test_size=validation_size,
@@ -6891,12 +6891,12 @@ class QuickAdapterRegressorV3(BaseRegressionModel):
 
 
 def hp_objective(
-    trial: optuna.trial.Trial,  # public objective signature kept backward compatible
+    trial: optuna.trial.Trial,  # NOSONAR(S107) public objective signature kept backward compatible
     regressor: Regressor,
     X: pd.DataFrame,
     y: pd.DataFrame,
     train_weights: NDArray[np.floating],
-    X_validation: pd.DataFrame,  # public parameter name kept as-is
+    X_validation: pd.DataFrame,  # NOSONAR(S117) public parameter name kept as-is
     y_validation: pd.DataFrame,
     validation_weights: NDArray[np.floating],
     validation_size: float,
