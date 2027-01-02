@@ -1,10 +1,9 @@
 """Strategy configuration logging contract; requires the Freqtrade QA image."""
 
-import tempfile
 import unittest
 from typing import Any
 
-from qa_support import QaTestCase, model_config
+from qa_support import QaTestCase, model_config, temporary_directory
 from QuickAdapterV3 import (
     COMBINED_AGGREGATIONS,
     FILL_BANDWIDTHS,
@@ -46,7 +45,7 @@ class StrategyConfigurationLoggingTest(QaTestCase):
     """The configuration log keeps its order, warnings and attribution."""
 
     def capture(self, *, rich: bool) -> tuple[list[Any], QuickAdapterV3]:
-        with tempfile.TemporaryDirectory() as directory:
+        with temporary_directory() as directory:
             config = model_config(directory)
             freqai = config.setdefault("freqai", {})
             freqai["label_weighting"] = (

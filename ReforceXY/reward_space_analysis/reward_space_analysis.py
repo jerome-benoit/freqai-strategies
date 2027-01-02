@@ -4937,7 +4937,7 @@ def _write_report_header(f: Any, ctx: _ReportContext) -> None:
     f.write(f"| Total Samples | {len(ctx.df):,} |\n")
     f.write(f"| Random Seed | {ctx.seed} |\n")
     _write_run_configuration(f, ctx)
-    overrides_pairs = _render_override_pairs(ctx.reward_params)
+    overrides_pairs = _format_override_pairs(ctx.reward_params)
     if overrides_pairs:
         f.write(f"| Overrides | {', '.join(sorted(overrides_pairs))} |\n")
     else:
@@ -4980,7 +4980,7 @@ def _write_run_configuration(f: Any, ctx: _ReportContext) -> None:
     f.write("|  |  |\n")
 
 
-def _render_override_pairs(reward_params: RewardParams) -> list[str]:
+def _format_override_pairs(reward_params: RewardParams) -> list[str]:
     """`key=value` pairs for tunables differing from defaults."""
     overrides_pairs: list[str] = []
     if not reward_params:
@@ -5200,20 +5200,21 @@ def _write_pbrs_invariance_summary(
     f.write("|-------|-------|\n")
     f.write(f"| Invariance Status | {assessment.status} |\n")
     f.write(f"| Analysis Note | {assessment.note} |\n")
+    config = assessment.config
     f.write(
-        f"| Exit Potential Mode | {assessment.exit_potential_mode if assessment.exit_potential_mode is not None else 'unknown'} |\n"
+        f"| Exit Potential Mode | {config.exit_potential_mode if config.exit_potential_mode is not None else 'unknown'} |\n"
     )
     f.write(
-        f"| Entry Additive Enabled | {bool(assessment.entry_additive_enabled_raw) if assessment.entry_additive_enabled_raw is not None else 'unknown'} |\n"
+        f"| Entry Additive Enabled | {bool(config.entry_additive_enabled_raw) if config.entry_additive_enabled_raw is not None else 'unknown'} |\n"
     )
     f.write(
-        f"| Exit Additive Enabled | {bool(assessment.exit_additive_enabled_raw) if assessment.exit_additive_enabled_raw is not None else 'unknown'} |\n"
+        f"| Exit Additive Enabled | {bool(config.exit_additive_enabled_raw) if config.exit_additive_enabled_raw is not None else 'unknown'} |\n"
     )
     f.write(
-        f"| Entry Additive Effective | {bool(assessment.entry_additive_effective) if ctx.classification_metadata_valid else 'unknown'} |\n"
+        f"| Entry Additive Effective | {bool(config.entry_additive_effective) if ctx.classification_metadata_valid else 'unknown'} |\n"
     )
     f.write(
-        f"| Exit Additive Effective | {bool(assessment.exit_additive_effective) if ctx.classification_metadata_valid else 'unknown'} |\n"
+        f"| Exit Additive Effective | {bool(config.exit_additive_effective) if ctx.classification_metadata_valid else 'unknown'} |\n"
     )
     f.write(f"| Σ Shaping Reward | {total_shaping:.6f} |\n")
     f.write(f"| Abs Σ Shaping Reward | {abs(total_shaping):.6e} |\n")
@@ -5268,19 +5269,6 @@ def _write_pbrs_metrics(f: Any, df: pd.DataFrame) -> None:
 
 
 @dataclasses.dataclass
-class _PbrsInvarianceAssessment:
-    """PBRS invariance classification for the invariance summary table."""
-
-    status: str
-    note: str
-    exit_potential_mode: str | None
-    entry_additive_enabled_raw: bool | None
-    exit_additive_enabled_raw: bool | None
-    entry_additive_effective: bool
-    exit_additive_effective: bool
-
-
-@dataclasses.dataclass
 class _PbrsConfiguration:
     """Resolved PBRS configuration evidence."""
 
@@ -5290,6 +5278,15 @@ class _PbrsConfiguration:
     entry_additive_effective: bool
     exit_additive_effective: bool
     additives_suppressed: bool
+
+
+@dataclasses.dataclass
+class _PbrsInvarianceAssessment:
+    """PBRS invariance classification for the invariance summary table."""
+
+    status: str
+    note: str
+    config: _PbrsConfiguration
 
 
 def _read_pbrs_configuration(ctx: _ReportContext) -> _PbrsConfiguration:
@@ -5383,15 +5380,7 @@ def _assess_pbrs_invariance(ctx: _ReportContext) -> _PbrsInvarianceAssessment:
         observed_additive_issues,
         evidence,
     )
-    return _PbrsInvarianceAssessment(
-        status=status,
-        note=invariance_note,
-        exit_potential_mode=config.exit_potential_mode,
-        entry_additive_enabled_raw=config.entry_additive_enabled_raw,
-        exit_additive_enabled_raw=config.exit_additive_enabled_raw,
-        entry_additive_effective=config.entry_additive_effective,
-        exit_additive_effective=config.exit_additive_effective,
-    )
+    return _PbrsInvarianceAssessment(status=status, note=invariance_note, config=config)
 
 
 def _pbrs_invariance_status(

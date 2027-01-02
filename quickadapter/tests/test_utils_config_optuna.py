@@ -3,13 +3,11 @@
 import json
 import os
 import stat
-import tempfile
 import unittest
-from pathlib import Path
 from unittest import mock
 
 import Utils
-from qa_support import QaTestCase
+from qa_support import QaTestCase, temporary_directory
 from Utils import CONFIG_DEPRECATIONS, migrate_config, optuna_save_best_params
 
 PAIR = "BTC/USDT"
@@ -119,12 +117,12 @@ class TestMigrateConfigEdges(QaTestCase):
 
 class TestOptunaBestParamsEdges(QaTestCase):
     def setUp(self):
-        self._temp = tempfile.TemporaryDirectory()
-        self.root = Path(self._temp.name)
+        self._temp = temporary_directory()
+        self.root = self._temp.__enter__()
         self.storage = self.root / "storage"
 
     def tearDown(self):
-        self._temp.cleanup()
+        self._temp.__exit__(None, None, None)
 
     def best_params_path(self, namespace=HP_NAMESPACE):
         return Utils._optuna_best_params_path(self.storage, PAIR, namespace)

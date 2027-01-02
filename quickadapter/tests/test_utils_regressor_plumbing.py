@@ -1,8 +1,6 @@
 """Regressor refit, evaluation-set, CatBoost and NGBoost plumbing contracts; requires the Freqtrade QA image."""
 
-import tempfile
 import unittest
-from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -10,7 +8,7 @@ import numpy as np
 import optuna
 import pandas as pd
 from EnumErrors import enum_error_message
-from qa_support import QaTestCase
+from qa_support import QaTestCase, temporary_directory
 from Utils import (
     _EARLY_STOPPING_ROUNDS_DEFAULT,
     _NGBOOST_DISTRIBUTIONS,
@@ -534,7 +532,7 @@ class UtilsRegressorEvaluationTest(QaTestCase):
                 # require non-constant training targets.
                 if regressor in {"xgboost", "lightgbm", "histgradientboostingregressor"}:
                     y = pd.DataFrame({"y": np.zeros(30)})
-                with tempfile.TemporaryDirectory() as directory:
+                with temporary_directory() as directory:
                     model = fit_regressor(
                         regressor,
                         X,
@@ -543,7 +541,7 @@ class UtilsRegressorEvaluationTest(QaTestCase):
                         [(X_val, y_val)],
                         [np.ones(10)],
                         parameters,
-                        model_path=Path(directory),
+                        model_path=directory,
                     )
                 self.assertEqual(model.predict(X).shape, (30,))
                 if regressor == "xgboost":
@@ -629,7 +627,7 @@ class UtilsRegressorEvaluationTest(QaTestCase):
 
     def test_catboost_fits_with_evaluation_set(self):
         X, y, X_val, y_val = constant_evaluation_frames(19)
-        with tempfile.TemporaryDirectory() as directory:
+        with temporary_directory() as directory:
             model = fit_regressor(
                 "catboost",
                 X,
@@ -638,7 +636,7 @@ class UtilsRegressorEvaluationTest(QaTestCase):
                 [(X_val, y_val)],
                 [np.ones(10)],
                 {"iterations": 50, "early_stopping_rounds": 2, "verbose": False},
-                model_path=Path(directory),
+                model_path=directory,
             )
         self.assertEqual(model.predict(X).shape, (30,))
         self.assertGreaterEqual(model.best_iteration_, 0)
@@ -662,35 +660,35 @@ class UtilsCatBoostTrainingTest(QaTestCase):
         self.assertNotIn("rsm", parameters)
 
     def test_catboost_train_dir_is_scoped_per_trial(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with temporary_directory() as directory:
             parameters: dict[str, Any] = {}
             trial = recording_trial()
             trial.number = 3  # type: ignore[attr-defined]
-            _set_default_catboost_train_dir(parameters, Path(directory), trial)
-            trial_dir = Path(directory) / "hp_trial_3"
+            _set_default_catboost_train_dir(parameters, directory, trial)
+            trial_dir = directory / "hp_trial_3"
             self.assertTrue(trial_dir.is_dir())
             self.assertEqual(parameters["train_dir"], str(trial_dir / "catboost_info"))
 
             other_trial = recording_trial()
             other_trial.number = 7  # type: ignore[attr-defined]
             other_parameters: dict[str, Any] = {}
-            _set_default_catboost_train_dir(other_parameters, Path(directory), other_trial)
-            self.assertTrue((Path(directory) / "hp_trial_7").is_dir())
+            _set_default_catboost_train_dir(other_parameters, directory, other_trial)
+            self.assertTrue((directory / "hp_trial_7").is_dir())
             self.assertEqual(
                 other_parameters["train_dir"],
-                str(Path(directory) / "hp_trial_7" / "catboost_info"),
+                str(directory / "hp_trial_7" / "catboost_info"),
             )
             self.assertNotEqual(parameters["train_dir"], other_parameters["train_dir"])
 
             plain: dict[str, Any] = {}
-            _set_default_catboost_train_dir(plain, Path(directory), None)
-            self.assertEqual(plain["train_dir"], str(Path(directory) / "catboost_info"))
+            _set_default_catboost_train_dir(plain, directory, None)
+            self.assertEqual(plain["train_dir"], str(directory / "catboost_info"))
 
     def test_explicit_catboost_train_dir_is_preserved(self):
-        with tempfile.TemporaryDirectory() as directory:
-            parameters: dict[str, Any] = {"train_dir": str(Path(directory) / "explicit")}
-            _set_default_catboost_train_dir(parameters, Path(directory), None)
-            self.assertEqual(parameters["train_dir"], str(Path(directory) / "explicit"))
+        with temporary_directory() as directory:
+            parameters: dict[str, Any] = {"train_dir": str(directory / "explicit")}
+            _set_default_catboost_train_dir(parameters, directory, None)
+            self.assertEqual(parameters["train_dir"], str(directory / "explicit"))
 
 
 class UtilsNgboostValidationTest(QaTestCase):

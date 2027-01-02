@@ -1,15 +1,13 @@
 """Unit tests for the implementation fingerprint identity helper."""
 
-import tempfile
 import unittest
-from pathlib import Path
 from unittest import mock
 
 import BacktestIdentity
 import freqtrade
 from BacktestIdentity import implementation_fingerprint
 from freqtrade.exceptions import OperationalException
-from qa_support import QaTestCase
+from qa_support import QaTestCase, temporary_directory
 
 
 class _PlainStrategy:
@@ -34,8 +32,8 @@ class ImplementationFingerprintTest(QaTestCase):
 
     def test_fingerprint_skips_builtin_modules(self):
         skipped = type("Dyn", (), {"__module__": "sys"})
-        with tempfile.TemporaryDirectory() as directory:
-            local = Path(directory) / "local_source.py"
+        with temporary_directory() as directory:
+            local = directory / "local_source.py"
             local.write_text("value = 1\n")
             with_file = type("Dyn", (), {"__module__": "sys", "__file__": str(local)})
             self.assertIsInstance(implementation_fingerprint({"strategy": skipped}), str)
@@ -47,8 +45,8 @@ class ImplementationFingerprintTest(QaTestCase):
             )
 
     def test_fingerprint_skips_installed_library_sources(self):
-        with tempfile.TemporaryDirectory() as directory:
-            local = Path(directory) / "local_source.py"
+        with temporary_directory() as directory:
+            local = directory / "local_source.py"
             local.write_text("value = 1\n")
             installed = type("Dyn", (), {"__file__": freqtrade.__file__})
             local_source = type("Dyn", (), {"__file__": str(local)})
@@ -69,8 +67,8 @@ class ImplementationFingerprintTest(QaTestCase):
         self.assertIn("cannot locate Python source", str(caught.exception))
 
     def test_fingerprint_raises_for_non_python_source(self):
-        with tempfile.TemporaryDirectory() as directory:
-            artifact = Path(directory) / "model.so"
+        with temporary_directory() as directory:
+            artifact = directory / "model.so"
             artifact.write_bytes(b"\x00")
 
             class _Native:
