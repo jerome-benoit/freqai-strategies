@@ -3045,6 +3045,10 @@ class ReforceXY(BaseReinforcementLearningModel):
         except (ValueError, KeyError):
             return False
 
+    # Backward-compatible aliases for the pre-harmonization public names.
+    delete_study = optuna_delete_study
+    study_has_best_trial = optuna_study_has_best_trial
+
     def create_sampler(self) -> BaseSampler:
         sampler_value = self.rl_config_optuna.get("sampler", ReforceXY._SAMPLERS.tpe)
         if sampler_value not in ReforceXY._SAMPLERS:
