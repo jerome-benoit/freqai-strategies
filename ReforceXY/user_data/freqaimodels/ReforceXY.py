@@ -849,7 +849,7 @@ def _training_hyperparameter_records(
     except Exception:
         pass
 
-    if ReforceXY._MODEL_TYPES[0] in callback.model.__class__.__name__:  # "PPO"
+    if ReforceXY._MODEL_TYPE_PPO in callback.model.__class__.__name__:  # "PPO"
         try:
             cr = getattr(callback.model, "clip_range", None)
             cr = ReforceXY._evaluate_schedule_value(cr, progress_remaining)
@@ -858,7 +858,7 @@ def _training_hyperparameter_records(
         except Exception:
             pass
 
-    if ReforceXY._MODEL_TYPES[3] in callback.model.__class__.__name__:  # "DQN"
+    if ReforceXY._MODEL_TYPE_DQN in callback.model.__class__.__name__:  # "DQN"
         try:
             er = getattr(callback.model, "exploration_rate", None)
             if _is_finite_number(er):
@@ -1001,12 +1001,17 @@ class ReforceXY(BaseReinforcementLearningModel):
     DEFAULT_EFFICIENCY_MIN_RANGE_EPSILON: Final[float] = 1e-6
     DEFAULT_EFFICIENCY_MIN_RANGE_FRACTION: Final[float] = 0.01
 
+    _MODEL_TYPE_PPO: Final[ModelType] = "PPO"
+    _MODEL_TYPE_RECURRENT_PPO: Final[ModelType] = "RecurrentPPO"
+    _MODEL_TYPE_MASKABLE_PPO: Final[ModelType] = "MaskablePPO"
+    _MODEL_TYPE_DQN: Final[ModelType] = "DQN"
+    _MODEL_TYPE_QRDQN: Final[ModelType] = "QRDQN"
     _MODEL_TYPES: Final[tuple[ModelType, ...]] = (
-        "PPO",
-        "RecurrentPPO",
-        "MaskablePPO",
-        "DQN",
-        "QRDQN",
+        _MODEL_TYPE_PPO,
+        _MODEL_TYPE_RECURRENT_PPO,
+        _MODEL_TYPE_MASKABLE_PPO,
+        _MODEL_TYPE_DQN,
+        _MODEL_TYPE_QRDQN,
     )
     _MODEL_TYPES_SET: Final[frozenset[ModelType]] = frozenset(_MODEL_TYPES)
     _SCHEDULE_TYPES_KNOWN: Final[tuple[ScheduleTypeKnown, ...]] = ("linear", "constant")
@@ -1109,10 +1114,14 @@ class ReforceXY(BaseReinforcementLearningModel):
                 "Config [global]: missing 'pair_whitelist' in exchange section "
                 "or StaticPairList method not defined in pairlists configuration"
             )
-        self.action_masking: bool = self.model_type == ReforceXY._MODEL_TYPES[2]  # "MaskablePPO"
+        self.action_masking: bool = (
+            self.model_type == ReforceXY._MODEL_TYPE_MASKABLE_PPO
+        )  # "MaskablePPO"
         self.rl_config.setdefault("action_masking", self.action_masking)
         self.inference_masking: bool = self.rl_config.get("inference_masking", True)
-        self.recurrent: bool = self.model_type == ReforceXY._MODEL_TYPES[1]  # "RecurrentPPO"
+        self.recurrent: bool = (
+            self.model_type == ReforceXY._MODEL_TYPE_RECURRENT_PPO
+        )  # "RecurrentPPO"
         self.lr_schedule: bool = self.rl_config.get("lr_schedule", False)
         self.cr_schedule: bool = self.rl_config.get("cr_schedule", False)
         self.n_envs: int = self.rl_config.get("n_envs", ReforceXY.DEFAULT_N_ENVS)
@@ -1393,26 +1402,28 @@ class ReforceXY(BaseReinforcementLearningModel):
         return ReforceXY._action_masks_cache[cache_key]
 
     @staticmethod
-    def _warn_unsupported(message: str, *args: Any) -> None:
+    def _warn_unsupported(message: str, *args: Any, stacklevel: int = 3) -> None:
         """Report unsupported configuration from the ``unset_unsupported`` caller."""
-        logger.warning(message, *args, stacklevel=3)
+        logger.warning(message, *args, stacklevel=stacklevel)
+
+    def _reset_invalid_int_attr(
+        self, attr: str, default: int, *, minimum: int, label: str | None = None
+    ) -> None:
+        """Reset an integer attribute to its default when not an int or below `minimum`."""
+        value = getattr(self, attr)
+        if not isinstance(value, int) or value < minimum:
+            ReforceXY._warn_unsupported(
+                f"Config [global]: {label or attr}=%r invalid; defaulting to %d",
+                value,
+                default,
+                stacklevel=4,
+            )
+            setattr(self, attr, default)
 
     def _unset_invalid_env_counts(self) -> None:
         """Reset n_envs and n_eval_envs to their defaults when they are not positive integers."""
-        if not isinstance(self.n_envs, int) or self.n_envs < 1:
-            ReforceXY._warn_unsupported(
-                "Config [global]: n_envs=%r invalid; defaulting to %d",
-                self.n_envs,
-                ReforceXY.DEFAULT_N_ENVS,
-            )
-            self.n_envs = ReforceXY.DEFAULT_N_ENVS
-        if not isinstance(self.n_eval_envs, int) or self.n_eval_envs < 1:
-            ReforceXY._warn_unsupported(
-                "Config [global]: n_eval_envs=%r invalid; defaulting to %d",
-                self.n_eval_envs,
-                ReforceXY.DEFAULT_N_EVAL_ENVS,
-            )
-            self.n_eval_envs = ReforceXY.DEFAULT_N_EVAL_ENVS
+        self._reset_invalid_int_attr("n_envs", ReforceXY.DEFAULT_N_ENVS, minimum=1)
+        self._reset_invalid_int_attr("n_eval_envs", ReforceXY.DEFAULT_N_EVAL_ENVS, minimum=1)
 
     def _normalize_parallelism_flags(self) -> None:
         """Disable parallelism that cannot run with a single environment or with plotting."""
@@ -1436,13 +1447,7 @@ class ReforceXY(BaseReinforcementLearningModel):
 
     def _normalize_frame_stacking(self) -> None:
         """Reset invalid frame stacking and drop the redundant single-frame setting."""
-        if not isinstance(self.frame_stacking, int) or self.frame_stacking < 0:
-            ReforceXY._warn_unsupported(
-                "Config [global]: frame_stacking=%r invalid; defaulting to %d",
-                self.frame_stacking,
-                ReforceXY.DEFAULT_FRAME_STACKING,
-            )
-            self.frame_stacking = ReforceXY.DEFAULT_FRAME_STACKING
+        self._reset_invalid_int_attr("frame_stacking", ReforceXY.DEFAULT_FRAME_STACKING, minimum=0)
         if self.frame_stacking == 1:
             ReforceXY._warn_unsupported(
                 "Config [global]: frame_stacking=1 equivalent to no stacking; defaulting to 0"
@@ -1451,27 +1456,16 @@ class ReforceXY(BaseReinforcementLearningModel):
 
     def _unset_invalid_trial_budgets(self) -> None:
         """Reset invalid evaluation and optuna purge budgets to their defaults."""
-        if not isinstance(self.n_eval_steps, int) or self.n_eval_steps <= 0:
-            ReforceXY._warn_unsupported(
-                "Config [global]: n_eval_steps=%r invalid; defaulting to %d",
-                self.n_eval_steps,
-                ReforceXY.DEFAULT_N_EVAL_STEPS,
-            )
-            self.n_eval_steps = ReforceXY.DEFAULT_N_EVAL_STEPS
-        if not isinstance(self.n_eval_episodes, int) or self.n_eval_episodes <= 0:
-            ReforceXY._warn_unsupported(
-                "Config [global]: n_eval_episodes=%r invalid; defaulting to %d",
-                self.n_eval_episodes,
-                ReforceXY.DEFAULT_N_EVAL_EPISODES,
-            )
-            self.n_eval_episodes = ReforceXY.DEFAULT_N_EVAL_EPISODES
-        if not isinstance(self.optuna_purge_period, int) or self.optuna_purge_period < 0:
-            ReforceXY._warn_unsupported(
-                "Config [global]: purge_period=%r invalid; defaulting to %d",
-                self.optuna_purge_period,
-                ReforceXY.DEFAULT_OPTUNA_PURGE_PERIOD,
-            )
-            self.optuna_purge_period = ReforceXY.DEFAULT_OPTUNA_PURGE_PERIOD
+        self._reset_invalid_int_attr("n_eval_steps", ReforceXY.DEFAULT_N_EVAL_STEPS, minimum=1)
+        self._reset_invalid_int_attr(
+            "n_eval_episodes", ReforceXY.DEFAULT_N_EVAL_EPISODES, minimum=1
+        )
+        self._reset_invalid_int_attr(
+            "optuna_purge_period",
+            ReforceXY.DEFAULT_OPTUNA_PURGE_PERIOD,
+            minimum=0,
+            label="purge_period",
+        )
         if self.rl_config_optuna.get("continuous", False) and self.optuna_purge_period > 0:
             ReforceXY._warn_unsupported(
                 "Config [global]: purge_period has no effect when continuous=True; defaulting to 0"
@@ -1680,7 +1674,7 @@ class ReforceXY(BaseReinforcementLearningModel):
                     stacklevel=2,
                 )
         # "PPO"
-        if not self.hyperopt and ReforceXY._MODEL_TYPES[0] in self.model_type and self.cr_schedule:
+        if not self.hyperopt and ReforceXY._MODEL_TYPE_PPO in self.model_type and self.cr_schedule:
             cr = model_params.get("clip_range", 0.2)
             if isinstance(cr, (int, float)):
                 cr = float(cr)
@@ -1696,7 +1690,7 @@ class ReforceXY(BaseReinforcementLearningModel):
     def _apply_dqn_gradient_defaults(self, model_params: dict[str, Any]) -> None:
         """Derive gradient steps for DQN families and drop the unused subsample hint."""
         # "DQN"
-        if ReforceXY._MODEL_TYPES[3] in self.model_type:
+        if ReforceXY._MODEL_TYPE_DQN in self.model_type:
             if model_params.get("gradient_steps") is None:
                 model_params["gradient_steps"] = compute_gradient_steps(
                     model_params.get("train_freq"), model_params.get("subsample_steps")
@@ -1794,7 +1788,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         ).get("net_arch", default_net_arch)
 
         # "PPO"
-        if ReforceXY._MODEL_TYPES[0] in self.model_type:
+        if ReforceXY._MODEL_TYPE_PPO in self.model_type:
             model_params["policy_kwargs"]["net_arch"] = ReforceXY._resolve_ppo_net_arch(
                 self.model_type, net_arch, default_net_arch
             )
@@ -1846,7 +1840,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         max_n_calls = max(1, total_timesteps // n_envs)
 
         # "PPO"
-        if ReforceXY._MODEL_TYPES[0] in self.model_type:
+        if ReforceXY._MODEL_TYPE_PPO in self.model_type:
             eval_freq: int | None = None
             if model_params:
                 n_steps = model_params.get("n_steps")
@@ -3254,7 +3248,7 @@ class ReforceXY(BaseReinforcementLearningModel):
                 study.best_trial.value,
                 stacklevel=2,
             )
-        if self.model_type == ReforceXY._MODEL_TYPES[1] and self.get_model_params().get(
+        if self.model_type == ReforceXY._MODEL_TYPE_RECURRENT_PPO and self.get_model_params().get(
             "policy_kwargs", {}
         ).get("shared_lstm", False):
             best_trial_params = {**best_trial_params, "enable_critic_lstm": False}
@@ -3293,7 +3287,7 @@ class ReforceXY(BaseReinforcementLearningModel):
 
         reduction_factor = 3
         n_envs = self.n_envs
-        if ReforceXY._MODEL_TYPES[0] in self.model_type:  # "PPO"
+        if ReforceXY._MODEL_TYPE_PPO in self.model_type:  # "PPO"
             min_resource, max_resource = ReforceXY._ppo_resources(
                 total_timesteps, n_envs, reduction_factor
             )
@@ -3662,7 +3656,7 @@ class ReforceXY(BaseReinforcementLearningModel):
 
     def get_optuna_params(self, trial: Trial) -> dict[str, Any]:
         # "RecurrentPPO"
-        if ReforceXY._MODEL_TYPES[1] in self.model_type:
+        if ReforceXY._MODEL_TYPE_RECURRENT_PPO in self.model_type:
             return sample_params_recurrentppo(
                 trial,
                 shared_lstm=self.get_model_params()
@@ -3670,13 +3664,13 @@ class ReforceXY(BaseReinforcementLearningModel):
                 .get("shared_lstm", False),
             )
         # "PPO"
-        elif ReforceXY._MODEL_TYPES[0] in self.model_type:
+        elif ReforceXY._MODEL_TYPE_PPO in self.model_type:
             return sample_params_ppo(trial)
         # "QRDQN"
-        elif ReforceXY._MODEL_TYPES[4] in self.model_type:
+        elif ReforceXY._MODEL_TYPE_QRDQN in self.model_type:
             return sample_params_qrdqn(trial)
         # "DQN"
-        elif ReforceXY._MODEL_TYPES[3] in self.model_type:
+        elif ReforceXY._MODEL_TYPE_DQN in self.model_type:
             return sample_params_dqn(trial)
         else:
             raise NotImplementedError(
@@ -3688,7 +3682,7 @@ class ReforceXY(BaseReinforcementLearningModel):
     ) -> None:
         """Prune trials whose sampled parameters cannot train the requested model type."""
         # "PPO"
-        if ReforceXY._MODEL_TYPES[0] in self.model_type:
+        if ReforceXY._MODEL_TYPE_PPO in self.model_type:
             n_steps = params.get("n_steps")
             if n_steps * self.n_envs > total_timesteps:
                 raise TrialPruned(
@@ -3701,7 +3695,7 @@ class ReforceXY(BaseReinforcementLearningModel):
                 )
 
         # "DQN"
-        if ReforceXY._MODEL_TYPES[3] in self.model_type:
+        if ReforceXY._MODEL_TYPE_DQN in self.model_type:
             gradient_steps = params.get("gradient_steps")
             if isinstance(gradient_steps, int) and gradient_steps <= 0:
                 raise TrialPruned(
@@ -3877,7 +3871,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         # before any pruning logic can run, so the merged trial parameters
         # never carry the incompatible pair.
         if (
-            ReforceXY._MODEL_TYPES[1] in self.model_type  # "RecurrentPPO"
+            ReforceXY._MODEL_TYPE_RECURRENT_PPO in self.model_type  # "RecurrentPPO"
             and bool((params.get("policy_kwargs") or {}).get("shared_lstm", False))
         ):
             params.setdefault("policy_kwargs", {})["enable_critic_lstm"] = False
@@ -3963,7 +3957,7 @@ class ReforceXY(BaseReinforcementLearningModel):
         if "target_kl" in optuna_params:
             target_kl = optuna_params["target_kl"]
             model_params["target_kl"] = None if target_kl is None else float(target_kl)
-        if ReforceXY._MODEL_TYPES[1] in model_type:  # "RecurrentPPO"
+        if ReforceXY._MODEL_TYPE_RECURRENT_PPO in model_type:  # "RecurrentPPO"
             policy_kwargs["lstm_hidden_size"] = int(optuna_params.get("lstm_hidden_size"))
             policy_kwargs["n_lstm_layers"] = int(optuna_params.get("n_lstm_layers"))
             if optuna_params.get("enable_critic_lstm") is not None:
@@ -4012,7 +4006,8 @@ class ReforceXY(BaseReinforcementLearningModel):
             }
         )
         if (
-            ReforceXY._MODEL_TYPES[4] in model_type and optuna_params.get("n_quantiles") is not None
+            ReforceXY._MODEL_TYPE_QRDQN in model_type
+            and optuna_params.get("n_quantiles") is not None
         ):  # "QRDQN"
             policy_kwargs["n_quantiles"] = int(optuna_params["n_quantiles"])
         return model_params, policy_kwargs
@@ -5788,7 +5783,7 @@ class InfoMetricsCallback(TensorboardCallback):
 
     def _ppo_hparams(self) -> dict[str, Any]:
         """Collect PPO and RecurrentPPO hyperparameters for the snapshot."""
-        if ReforceXY._MODEL_TYPES[0] not in self.model.__class__.__name__:  # "PPO"
+        if ReforceXY._MODEL_TYPE_PPO not in self.model.__class__.__name__:  # "PPO"
             return {}
         hparam_dict: dict[str, Any] = {}
         cr = getattr(self.model, "clip_range", None)
@@ -5808,7 +5803,7 @@ class InfoMetricsCallback(TensorboardCallback):
         )
         if getattr(self.model, "target_kl", None) is not None:
             hparam_dict["target_kl"] = float(self.model.target_kl)
-        if ReforceXY._MODEL_TYPES[1] in self.model.__class__.__name__:  # "RecurrentPPO"
+        if ReforceXY._MODEL_TYPE_RECURRENT_PPO in self.model.__class__.__name__:  # "RecurrentPPO"
             policy = getattr(self.model, "policy", None)
             if policy is not None:
                 lstm_actor = getattr(policy, "lstm_actor", None)
@@ -5823,7 +5818,7 @@ class InfoMetricsCallback(TensorboardCallback):
 
     def _dqn_hparams(self) -> dict[str, Any]:
         """Collect DQN and QRDQN hyperparameters for the snapshot."""
-        if ReforceXY._MODEL_TYPES[3] not in self.model.__class__.__name__:  # "DQN"
+        if ReforceXY._MODEL_TYPE_DQN not in self.model.__class__.__name__:  # "DQN"
             return {}
         hparam_dict: dict[str, Any] = {
             "buffer_size": int(self.model.buffer_size),
@@ -5838,14 +5833,14 @@ class InfoMetricsCallback(TensorboardCallback):
         train_freq = _build_train_freq(getattr(self.model, "train_freq", None))
         if train_freq is not None:
             hparam_dict["train_freq"] = train_freq
-        if ReforceXY._MODEL_TYPES[4] in self.model.__class__.__name__:  # "QRDQN"
+        if ReforceXY._MODEL_TYPE_QRDQN in self.model.__class__.__name__:  # "QRDQN"
             hparam_dict["n_quantiles"] = int(self.model.n_quantiles)
         return hparam_dict
 
     def _family_metrics(self) -> dict[str, float | int]:
         """Collect the PPO and DQN metric keys initialized by the snapshot."""
         metric_dict: dict[str, float | int] = {}
-        if ReforceXY._MODEL_TYPES[0] in self.model.__class__.__name__:  # "PPO"
+        if ReforceXY._MODEL_TYPE_PPO in self.model.__class__.__name__:  # "PPO"
             metric_dict.update(
                 {
                     "train/approx_kl": 0.0,
@@ -5857,7 +5852,7 @@ class InfoMetricsCallback(TensorboardCallback):
                     "train/explained_variance": 0.0,
                 }
             )
-        if ReforceXY._MODEL_TYPES[3] in self.model.__class__.__name__:  # "DQN"
+        if ReforceXY._MODEL_TYPE_DQN in self.model.__class__.__name__:  # "DQN"
             metric_dict.update(
                 {
                     "train/loss": 0.0,
@@ -6306,7 +6301,7 @@ def get_net_arch(model_type: str, net_arch_type: NetArchSize) -> list[int] | dic
     width = ReforceXY._NET_ARCH_WIDTHS.get(
         net_arch_type, ReforceXY._NET_ARCH_WIDTHS[ReforceXY._NET_ARCH_SIZES[0]]
     )
-    if ReforceXY._MODEL_TYPES[0] in model_type:  # "PPO"
+    if ReforceXY._MODEL_TYPE_PPO in model_type:  # "PPO"
         return {"pi": [width, width], "vf": [width, width]}
     return [width, width]
 
@@ -6348,11 +6343,11 @@ def convert_optuna_params_to_model_params(
         optuna_params.get("lr_schedule", ReforceXY._SCHEDULE_TYPES[1]), float(lr)
     )  # default: "constant"
 
-    if ReforceXY._MODEL_TYPES[0] in model_type:  # "PPO"
+    if ReforceXY._MODEL_TYPE_PPO in model_type:  # "PPO"
         model_params, policy_kwargs = ReforceXY._convert_ppo_optuna_params(
             optuna_params, model_type, lr
         )
-    elif ReforceXY._MODEL_TYPES[3] in model_type:  # "DQN"
+    elif ReforceXY._MODEL_TYPE_DQN in model_type:  # "DQN"
         model_params, policy_kwargs = ReforceXY._convert_dqn_optuna_params(
             optuna_params, model_type, lr
         )
@@ -6404,7 +6399,7 @@ def sample_params_ppo(trial: Trial) -> dict[str, Any]:
     Sampler for PPO hyperparams
     """
     return convert_optuna_params_to_model_params(
-        ReforceXY._MODEL_TYPES[0], get_common_ppo_optuna_params(trial)
+        ReforceXY._MODEL_TYPE_PPO, get_common_ppo_optuna_params(trial)
     )
 
 
@@ -6422,7 +6417,9 @@ def sample_params_recurrentppo(trial: Trial, *, shared_lstm: bool = False) -> di
             else trial.suggest_categorical("enable_critic_lstm", [True, False]),
         }
     )
-    return convert_optuna_params_to_model_params(ReforceXY._MODEL_TYPES[1], ppo_optuna_params)
+    return convert_optuna_params_to_model_params(
+        ReforceXY._MODEL_TYPE_RECURRENT_PPO, ppo_optuna_params
+    )
 
 
 def get_common_dqn_optuna_params(trial: Trial) -> dict[str, Any]:
@@ -6476,7 +6473,7 @@ def sample_params_dqn(trial: Trial) -> dict[str, Any]:
     Sampler for DQN hyperparams
     """
     return convert_optuna_params_to_model_params(
-        ReforceXY._MODEL_TYPES[3], get_common_dqn_optuna_params(trial)
+        ReforceXY._MODEL_TYPE_DQN, get_common_dqn_optuna_params(trial)
     )
 
 
@@ -6486,4 +6483,4 @@ def sample_params_qrdqn(trial: Trial) -> dict[str, Any]:
     """
     dqn_optuna_params = get_common_dqn_optuna_params(trial)
     dqn_optuna_params.update({"n_quantiles": trial.suggest_int("n_quantiles", 10, 250)})
-    return convert_optuna_params_to_model_params(ReforceXY._MODEL_TYPES[4], dqn_optuna_params)
+    return convert_optuna_params_to_model_params(ReforceXY._MODEL_TYPE_QRDQN, dqn_optuna_params)

@@ -1,13 +1,12 @@
 """Behavior tests for rl_model_predict; every case must pass before and after the refactor."""
 
 import logging
-import tempfile
 from collections import deque
 from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
-from qa_support import QaTestCase, RecordingPolicy, model_config
+from qa_support import QaTestCase, RecordingPolicy, model_config, temporary_directory
 
 from ReforceXY.user_data.freqaimodels.ReforceXY import Actions, Positions, ReforceXY
 
@@ -56,9 +55,10 @@ class ReforceXYPredictionTests(QaTestCase):
     """rl_model_predict must keep positions, caches and early exits identical."""
 
     def model(self, *, live=True):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        config = model_config(temp.name)
+        _temp = temporary_directory()
+        directory = _temp.__enter__()
+        self.addCleanup(_temp.__exit__, None, None, None)
+        config = model_config(directory)
         config["freqai"]["continual_learning"] = False
         config["freqai"]["rl_config_optuna"] = {"enabled": False}
         model = ReforceXY(config=config)

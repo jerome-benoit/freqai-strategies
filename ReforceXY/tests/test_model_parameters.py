@@ -1,12 +1,11 @@
 """Configuration and sampled parameters exercised by their real SB3 consumers."""
 
-import tempfile
 import unittest
 
 import pandas as pd
 import torch as th
 from optuna.trial import FixedTrial
-from qa_support import PAIR, QaTestCase, model_config
+from qa_support import PAIR, QaTestCase, model_config, temporary_directory
 
 from ReforceXY.user_data.freqaimodels.ReforceXY import (
     MyRLEnv,
@@ -17,9 +16,10 @@ from ReforceXY.user_data.freqaimodels.ReforceXY import (
 
 class ModelParametersTest(QaTestCase):
     def model(self, model_type="MaskablePPO", *, parameters=None, **rl_options):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        config = model_config(temporary.name)
+        _temp = temporary_directory()
+        directory = _temp.__enter__()
+        self.addCleanup(_temp.__exit__, None, None, None)
+        config = model_config(directory)
         config["freqai"]["rl_config"].update(
             {
                 "model_type": model_type,
