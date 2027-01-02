@@ -231,6 +231,8 @@ class TestAPIAndHelpers(RewardSpaceTestBase):
             ["unrealized_pnl=true"],
             ["=5"],
             ["badpair"],
+            ["base_factor=inf"],
+            ["base_factor=nan"],
         ):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 parse_overrides(invalid)
@@ -535,6 +537,30 @@ class TestAPIAndHelpers(RewardSpaceTestBase):
         )
         self.assertEqual(args.num_samples, SCENARIOS.SAMPLE_SIZE_SMALL)
         self.assertEqual(str(args.out_dir), "test_output")
+
+    def test_argument_parser_boolean_optional_actions(self):
+        """--no-action_masking / --no-strict_validation disable the default-on toggles."""
+        parser = build_argument_parser()
+        args = parser.parse_args(
+            [
+                "--num_samples",
+                str(SCENARIOS.SAMPLE_SIZE_SMALL),
+                "--out_dir",
+                "test_output",
+                "--no-action_masking",
+                "--no-strict_validation",
+                "--independent_observations",
+            ]
+        )
+        self.assertIs(args.action_masking, False)
+        self.assertIs(args.strict_validation, False)
+        self.assertIs(args.independent_observations, True)
+        defaults = parser.parse_args(
+            ["--num_samples", str(SCENARIOS.SAMPLE_SIZE_SMALL), "--out_dir", "test_output"]
+        )
+        self.assertIs(defaults.action_masking, True)
+        self.assertIs(defaults.strict_validation, True)
+        self.assertIs(defaults.independent_observations, False)
 
     def test_complete_statistical_analysis_writer(self):
         """Test write_complete_statistical_analysis function."""

@@ -1819,6 +1819,29 @@ class TestPBRS(RewardSpaceTestBase):
             },
         )
 
+    def test_compute_pbrs_components_neutral_self_loop_retains_potential(self):
+        """Neutral self-loops retain potential, mirroring the model."""
+        params = self.base_params(hold_potential_enabled=True)
+        prev_potential = 0.25
+        components = reward_space_analysis.compute_pbrs_components(
+            current_pnl=0.0,
+            pnl_target=PARAMS.PROFIT_AIM * PARAMS.RISK_REWARD_RATIO,
+            current_duration_ratio=0.0,
+            next_pnl=0.0,
+            next_duration_ratio=0.0,
+            params=params,
+            base_factor=PARAMS.BASE_FACTOR,
+            risk_reward_ratio=PARAMS.RISK_REWARD_RATIO,
+            prev_potential=prev_potential,
+            entry_pnl=0.0,
+            next_position=Positions.Neutral,
+        )
+        gamma = reward_space_analysis._get_potential_gamma(params)
+        self.assertEqual(components[1], prev_potential)
+        self.assertAlmostEqual(components[2], gamma * prev_potential - prev_potential)
+        self.assertEqual(components[3], 0.0)
+        self.assertEqual(components[4], 0.0)
+
     def test_compute_pbrs_components_invalid_mode_falls_back_to_canonical(self):
         """Direct PBRS calls warn and suppress additives for an invalid mode."""
         params = self.base_params(
